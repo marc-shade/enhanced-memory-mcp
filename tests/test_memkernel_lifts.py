@@ -827,3 +827,50 @@ def test_server_supersede_refuses_lower_trust_override(tmp_path: Path, monkeypat
     ).fetchone()[0]
     con.close()
     assert sup_by is None
+
+
+def test_z3_invariants_machine_checked() -> None:
+    z3 = pytest.importorskip("z3")
+
+    def _prove(name: str, claim: Any) -> None:
+        s = z3.Solver()
+        s.add(z3.Not(claim))
+        res = s.check()
+        assert res == z3.unsat, f"z3 counterexample for {name}: {s.model()}"
+
+    r_in, r_ex, r1, r2 = z3.Ints("r_in r_ex r1 r2")
+    valid = lambda r: z3.Or(r == 1, r == 2, r == 3)
+    can_ovr = lambda a, b: z3.And(valid(a), valid(b), a >= b)
+    merge_r = z3.If(r1 <= r2, r1, r2)
+    eff_r = z3.If(r_ex >= r_in, r_ex, r_in)
+
+    _prove("trust_monotone_non_decreasing", z3.Implies(can_ovr(r_in, r_ex), eff_r >= r_ex))
+    _prove(
+        "trust_write_down_refused",
+        z3.Implies(z3.And(valid(r_in), valid(r_ex), r_in < r_ex), z3.Not(can_ovr(r_in, r_ex))),
+    )
+    _prove(
+        "trust_merge_non_escalation",
+        z3.Implies(
+            z3.And(valid(r1), valid(r2)),
+            z3.And(
+                merge_r <= r1,
+                merge_r <= r2,
+                valid(merge_r),
+                z3.Implies(z3.Or(r1 < 3, r2 < 3), merge_r < 3),
+            ),
+        ),
+    )
+    _prove("trust_consolidation_only_assistant", z3.Implies(valid(r_ex), can_ovr(1, r_ex) == (r_ex == 1)))
+
+    tau_rel, tau_gate, top1 = z3.Reals("tau_rel tau_gate top1")
+    eff_gate = z3.If(tau_rel >= tau_gate, tau_rel, tau_gate)
+    _prove("zero_inject_no_tau_rel_bypass", z3.Implies(z3.Or(top1 < tau_gate, top1 < tau_rel), top1 < eff_gate))
+
+    m, v = z3.Reals("m v")
+    _prove("facloc_duplicate_invariance", z3.Implies(z3.And(m >= 1, v >= 0), m * (v / m) == v))
+
+    w, d2 = z3.Reals("w d2")
+    d2_new = d2 - (w / (1 + w * d2)) * d2 * d2
+    _prove("woodbury_residual_identity", z3.Implies(z3.And(w > 0, d2 >= 0), d2_new == d2 / (1 + w * d2)))
+    _prove("woodbury_residual_bounds", z3.Implies(z3.And(w > 0, d2 > 0), z3.And(d2_new > 0, d2_new < d2)))

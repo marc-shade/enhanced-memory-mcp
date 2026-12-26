@@ -33,8 +33,14 @@ import sqlite3
 import sys
 
 import httpx
-from qdrant_client import QdrantClient
-from qdrant_client.models import Distance, PointStruct, VectorParams
+try:
+    from qdrant_client import QdrantClient
+    from qdrant_client.models import Distance, PointStruct, VectorParams
+except ImportError:  # pragma: no cover - optional vector backend on core-only installs
+    QdrantClient = None  # type: ignore[assignment,misc]
+    Distance = None  # type: ignore[assignment,misc]
+    PointStruct = None  # type: ignore[assignment,misc]
+    VectorParams = None  # type: ignore[assignment,misc]
 from memory_paths import get_db_path
 from ops.recall_gate_sql import is_hook_eligible_entity_type
 

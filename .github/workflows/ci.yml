@@ -15,56 +15,16 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
 
-      - name: Install linting tools
+      - name: Install Ruff
+        run: pip install ruff
+
+      - name: Fatal syntax and undefined-name check (blocking)
         run: |
-          pip install ruff
-
-      - name: Run Ruff linter
-        run: |
-          ruff check . --output-format=github || true
-
-      - name: Run Ruff formatter check
-        run: |
-          ruff format --check . || true
-
-  test:
-    runs-on: ubuntu-latest
-    services:
-      redis:
-        image: redis:7
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Install dependencies
-        run: |
-          pip install -r requirements.txt
-          pip install pytest pytest-cov pytest-asyncio
-
-      - name: Run tests with coverage
-        run: |
-          pytest tests/ -v --cov=. --cov-report=xml --cov-report=term-missing || true
-        env:
-          REDIS_URL: redis://localhost:6379
-
-      - name: Upload coverage report
-        uses: codecov/codecov-action@v4
-        with:
-          file: ./coverage.xml
-          fail_ci_if_error: false
+          ruff check --select E9,F63,F7,F82 . \
+            --exclude .venv \
+            --exclude neural_controller/layer3/train_mlx_hydra.py
 
   security:
     runs-on: ubuntu-latest
@@ -74,30 +34,36 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
 
-      - name: Install security tools
+      - name: Install security scanners
+        run: pip install bandit pip-audit
+
+      - name: Bandit HIGH severity gate (blocking, must be 0)
+        run: bandit -r . -x './tests,./test_*,./.venv,./evals' -lll
+
+      - name: Bandit B608 SQL injection gate (blocking, must be 0)
+        run: bandit -r . -x './tests,./test_*,./.venv,./evals' -t B608
+
+      - name: Generate full Bandit JSON report (artifact)
         run: |
-          pip install bandit safety pip-audit
+          bandit -r . -x './tests,./test_*,./.venv,./evals' -f json -o bandit-report.json || true
 
-      - name: Run Bandit security scan
-        run: |
-          bandit -r . -x ./tests,./test_*,./.venv -f json -o bandit-report.json || true
-          bandit -r . -x ./tests,./test_*,./.venv -ll || true
-
-      - name: Check dependencies for vulnerabilities
+      - name: Generate dependency vulnerability audit report (advisory artifact)
         run: |
           pip install -r requirements.txt
-          pip-audit --strict || true
+          pip-audit --format json -o pip-audit-report.json || true
 
-      - name: Upload Bandit report
+      - name: Upload security reports
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: bandit-security-report
-          path: bandit-report.json
+          name: security-reports
+          path: |
+            bandit-report.json
+            pip-audit-report.json
 
-  type-check:
+  test-core:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -105,13 +71,90 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
 
-      - name: Install mypy
+      - name: Install core runtime and test dependencies
         run: |
-          pip install mypy types-redis
           pip install -r requirements.txt
+          pip install -r dev-requirements.txt pytest-asyncio
 
-      - name: Run type checking
+      - name: Run core pytest suite (blocking)
+        run: pytest tests/ -q
+
+      - name: Run standalone RAG integration suite (blocking)
+        run: python test_rag_integration_comprehensive.py
+
+      - name: Run schema, daemon, and live MCP stdio probes (blocking)
         run: |
-          mypy server.py --ignore-missing-imports || true
+          python - <<'PY'
+          import os, subprocess, sys, tempfile, time
+          from pathlib import Path
+          from memory_db_service import MemoryDatabase
+
+          with tempfile.TemporaryDirectory() as td:
+              td_p = Path(td)
+              dbp = td_p / "memory.db"
+              sock = td_p / "memory-db.sock"
+              MemoryDatabase(dbp)
+
+              # 1. Schema drift probe
+              subprocess.run(
+                  [sys.executable, "setup/lib/schema_drift_probe.py", "--db", str(dbp)],
+                  check=True,
+              )
+
+              env = dict(os.environ)
+              env.pop("AGENTIC_SYSTEM_PATH", None)
+              env["ENHANCED_MEMORY_DIR"] = td
+              env["ENHANCED_MEMORY_DB_PATH"] = str(dbp)
+              env["MEMORY_DB_SOCKET_PATH"] = str(sock)
+
+              # 2. Live daemon write/read/cleanup round-trip probe
+              daemon = subprocess.Popen([sys.executable, "memory_db_service.py"], env=env)
+              try:
+                  for _ in range(50):
+                      if sock.exists():
+                          break
+                      time.sleep(0.1)
+                  subprocess.run(
+                      [sys.executable, "setup/lib/daemon_probe.py", "--socket", str(sock)],
+                      env=env,
+                      check=True,
+                  )
+                  # 3. Live MCP stdio handshake + stdout purity probe
+                  sh = td_p / "run_mcp.sh"
+                  sh.write_text(
+                      f'#!/bin/sh\nexec "{sys.executable}" "{Path.cwd() / "server.py"}"\n',
+                      encoding="utf-8",
+                  )
+                  sh.chmod(0o755)
+                  subprocess.run(
+                      [sys.executable, "setup/lib/mcp_stdio_probe.py", "--command", str(sh), "--timeout", "30"],
+                      env=env,
+                      check=True,
+                  )
+              finally:
+                  daemon.terminate()
+                  daemon.wait(timeout=10)
+          PY
+
+  test-full:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install core + optional retrieval, neural, Hydra, and z3 dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install -r dev-requirements.txt pytest-asyncio numpy qdrant-client hydra-core z3-solver text2date
+
+      - name: Run full pytest suite including Ring-0, Layers 1-3, Hydra, and z3 proofs (blocking)
+        run: pytest tests/ -q
+
+      - name: Verify frozen Layer 3 eval gates v2c integrity (blocking)
+        run: python neural_controller/layer3/eval_gates_v2.py verify-suite

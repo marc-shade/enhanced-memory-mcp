@@ -14,6 +14,8 @@ from typing import Any
 
 import pytest
 
+pytest.importorskip("numpy")
+
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS = ROOT.parent.parent / "workflows" / "inngest"
 sys.path.insert(0, str(ROOT))

@@ -12,6 +12,7 @@ quality on a real corpus is not tested.
 
 import asyncio
 import hashlib
+import importlib.util
 import json
 import subprocess
 import sys
@@ -31,7 +32,19 @@ from recall_eval.systems import (  # noqa: E402
 
 FIX_Q = EVAL / "fixtures" / "queries.jsonl"
 FIX_C = EVAL / "fixtures" / "corpus"
-PY = "/opt/homebrew/Caskroom/miniconda/base/bin/python3"
+_FALLBACK_HYDRA_PY = Path("/opt/homebrew/Caskroom/miniconda/base/bin/python3")
+
+
+def _hydra_python() -> str:
+    try:
+        hydra_spec = importlib.util.find_spec("hydra")
+    except (ModuleNotFoundError, ValueError):
+        hydra_spec = None
+    if hydra_spec is not None:
+        return sys.executable
+    if _FALLBACK_HYDRA_PY.is_file():
+        return str(_FALLBACK_HYDRA_PY)
+    pytest.skip("hydra-core not installed in active interpreter")
 
 
 def run(coro):
@@ -267,7 +280,7 @@ def test_seed_server_writes_one_entity_per_document():
 def _hydra(tmp_path, *overrides):
     out = tmp_path / "out"
     return subprocess.run(
-        [PY, str(EVAL / "run_eval.py"), f"hydra.run.dir={out}", *overrides],
+        [_hydra_python(), str(EVAL / "run_eval.py"), f"hydra.run.dir={out}", *overrides],
         capture_output=True, text=True, cwd=tmp_path, timeout=120,
     ), out
 
