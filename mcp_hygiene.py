@@ -20,7 +20,8 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any, Optional
+import urllib.parse
+from typing import Any, Mapping, Optional
 
 from mcp.types import ToolAnnotations
 
@@ -273,3 +274,182 @@ def install_mcp_hygiene(app: Any) -> dict[str, int]:
         stats["destructive"],
     )
     return stats
+
+
+# --------------------------------------------------------------------------- #
+# Loopback HTTP DNS-Rebinding & Browser CSRF Guard (ASGI Middleware)
+# --------------------------------------------------------------------------- #
+
+_LOOPBACK_HOSTNAMES: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _parse_host_header(raw_host: str) -> tuple[Optional[str], Optional[int]]:
+    """Parse an HTTP `Host` header into `(hostname_lower, port_or_None)`."""
+    h = (raw_host or "").strip()
+    if not h or any(c.isspace() for c in h) or "/" in h or "@" in h:
+        return None, None
+    try:
+        parsed = urllib.parse.urlsplit(f"http://{h}")
+        if parsed.netloc != h or not parsed.hostname:
+            return None, None
+        return parsed.hostname.lower(), parsed.port
+    except ValueError:
+        return None, None
+
+
+def _is_loopback_origin(raw_origin: str) -> bool:
+    try:
+        parsed = urllib.parse.urlsplit(raw_origin.strip())
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    return (parsed.hostname or "").lower() in _LOOPBACK_HOSTNAMES
+
+
+def validate_loopback_http_headers(
+    headers: Mapping[str, str],
+    *,
+    expected_host: str = "127.0.0.1",
+    expected_port: Optional[int] = None,
+    allow_browser_origins: bool = False,
+) -> tuple[bool, str]:
+    """Fail-closed loopback HTTP header validation against DNS rebinding & CSRF.
+
+    - Requires a valid loopback `Host` header (`127.0.0.1`, `localhost`, `[::1]`)
+      whose port (if present) matches `expected_port`.
+    - Rejects browser-originated headers (`Origin`, `Referer`, `Sec-Fetch-Site`,
+      `Sec-Fetch-Mode`) by default so malicious web pages cannot drive local MCP
+      endpoints over loopback. Setting `allow_browser_origins=True` permits
+      explicitly loopback `Origin` headers while still blocking cross-site requests.
+    """
+    norm: dict[str, str] = {}
+    for k, v in (headers or {}).items():
+        lk = str(k).strip().lower()
+        if lk in norm:
+            # Duplicate security-sensitive headers fail closed.
+            if lk in ("host", "origin", "referer", "sec-fetch-site", "sec-fetch-mode"):
+                return False, f"duplicate_{lk}_header"
+        norm[lk] = str(v).strip()
+
+    raw_host = norm.get("host", "")
+    hostname, port = _parse_host_header(raw_host)
+    if hostname is None or hostname not in _LOOPBACK_HOSTNAMES:
+        return False, f"forbidden_host:{raw_host[:64]}"
+    if expected_port is not None and port is not None and int(port) != int(expected_port):
+        return False, f"forbidden_port:{port}"
+
+    sec_fetch_site = norm.get("sec-fetch-site", "").lower()
+    sec_fetch_mode = norm.get("sec-fetch-mode", "").lower()
+    origin = norm.get("origin", "")
+    referer = norm.get("referer", "")
+
+    if not allow_browser_origins:
+        if origin:
+            return False, "browser_origin_forbidden"
+        if referer:
+            return False, "browser_referer_forbidden"
+        if sec_fetch_site:
+            return False, f"browser_sec_fetch_site_forbidden:{sec_fetch_site[:32]}"
+        if sec_fetch_mode:
+            return False, f"browser_sec_fetch_mode_forbidden:{sec_fetch_mode[:32]}"
+    else:
+        if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
+            return False, f"cross_site_forbidden:{sec_fetch_site[:32]}"
+        if origin and not _is_loopback_origin(origin):
+            return False, "non_loopback_origin_forbidden"
+        if referer and not _is_loopback_origin(referer):
+            return False, "non_loopback_referer_forbidden"
+
+    return True, "ok"
+
+
+class LoopbackHttpGuardMiddleware:
+    """Pure ASGI middleware enforcing loopback Host and blocking browser CSRF."""
+
+    def __init__(
+        self,
+        app: Any,
+        *,
+        expected_host: str = "127.0.0.1",
+        expected_port: Optional[int] = None,
+        allow_browser_origins: bool = False,
+    ) -> None:
+        self.app = app
+        self.expected_host = expected_host
+        self.expected_port = expected_port
+        self.allow_browser_origins = bool(allow_browser_origins)
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        scope_type = scope.get("type")
+        if scope_type not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+
+        header_list = scope.get("headers") or ()
+        headers_map: dict[str, str] = {}
+        duplicate_key: Optional[str] = None
+        for raw_k, raw_v in header_list:
+            k = raw_k.decode("latin-1").strip().lower()
+            v = raw_v.decode("latin-1").strip()
+            if k in headers_map and k in (
+                "host",
+                "origin",
+                "referer",
+                "sec-fetch-site",
+                "sec-fetch-mode",
+            ):
+                duplicate_key = k
+                break
+            headers_map[k] = v
+
+        if duplicate_key is not None:
+            ok, reason = False, f"duplicate_{duplicate_key}_header"
+        else:
+            ok, reason = validate_loopback_http_headers(
+                headers_map,
+                expected_host=self.expected_host,
+                expected_port=self.expected_port,
+                allow_browser_origins=self.allow_browser_origins,
+            )
+
+        if not ok:
+            logger.warning("LoopbackHttpGuard blocked %s request: %s", scope_type, reason)
+            if scope_type == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
+                return
+            payload = json.dumps({"error": "forbidden", "reason": reason}).encode("utf-8")
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 403,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(payload)).encode("ascii")),
+                        (b"cache-control", b"no-store"),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": payload})
+            return
+
+        await self.app(scope, receive, send)
+
+
+def build_loopback_http_middleware(
+    expected_host: str = "127.0.0.1",
+    expected_port: Optional[int] = None,
+    *,
+    allow_browser_origins: bool = False,
+) -> list[Any]:
+    """Return a Starlette Middleware list wrapping `LoopbackHttpGuardMiddleware`."""
+    from starlette.middleware import Middleware as StarletteMiddleware
+
+    return [
+        StarletteMiddleware(
+            LoopbackHttpGuardMiddleware,
+            expected_host=expected_host,
+            expected_port=expected_port,
+            allow_browser_origins=allow_browser_origins,
+        )
+    ]

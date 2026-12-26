@@ -277,7 +277,8 @@ def init_database():
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             last_accessed TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             current_version INTEGER DEFAULT 1,
-            current_branch TEXT DEFAULT 'main'
+            current_branch TEXT DEFAULT 'main',
+            trust_rank INTEGER NOT NULL DEFAULT 2
         )
     """)
 
@@ -412,6 +413,14 @@ def init_database():
     cursor.execute(
         "CREATE INDEX IF NOT EXISTS idx_conflicts_unresolved ON memory_conflicts(resolved)"
     )
+
+    try:
+        import write_gate
+
+        write_gate.ensure_tables(cursor)
+        write_gate.ensure_trust_column(cursor)
+    except Exception as _wg_exc:
+        logger.warning("write_gate schema init skipped: %s", _wg_exc)
 
     conn.commit()
     conn.close()
@@ -568,6 +577,23 @@ def _http_run_kwargs(env) -> dict[str, Any]:
             "off",
         )
     return kwargs
+
+
+def _http_guard_middleware(env, host: str, port: int) -> list[Any]:
+    """Build loopback DNS-rebinding & browser CSRF ASGI middleware for HTTP transports."""
+    allow_browser = env.get("MCP_ALLOW_BROWSER_ORIGINS", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    from mcp_hygiene import build_loopback_http_middleware
+
+    return build_loopback_http_middleware(
+        expected_host=host,
+        expected_port=port,
+        allow_browser_origins=allow_browser,
+    )
 
 
 _POST_WRITE_TASKS: set = set()
@@ -860,45 +886,63 @@ async def store_fact_versioned(
         )
 
         superseded = None
+        trust_lock_blocked = False
         conflict = decision.get("conflict_with")
         if action == "CONFLICT_RESOLVED" and conflict and stored_id:
             try:
+                import write_gate
+
                 old_id = int(conflict["id"])
+                incoming_trust = write_gate.resolve_trust_rank(None, entity_type)
                 conn = sqlite3.connect(DB_PATH, timeout=30)
                 conn.execute("PRAGMA busy_timeout=30000")
-                conn.execute(
-                    """UPDATE entities
-                       SET valid_until=CURRENT_TIMESTAMP, superseded_by=?
-                       WHERE id=? AND superseded_by IS NULL""",
-                    (stored_id, old_id),
-                )
-                conn.commit()
-                conn.close()
+                cur = conn.cursor()
                 try:
-                    from qdrant_client import QdrantClient
-
-                    from local_semantic_recall import (
-                        DEFAULT_MODEL,
-                        QDRANT,
-                        collection_for,
+                    write_gate.ensure_tables(cur)
+                    write_gate.assert_can_override(cur, old_id, incoming_trust)
+                except write_gate.SourceTrustError as trust_err:
+                    write_gate.bump(cur, "trust_lock_blocks")
+                    conn.commit()
+                    conn.close()
+                    trust_lock_blocked = True
+                    logger.warning("supersede refused by trust lock: %s", trust_err)
+                else:
+                    cur.execute(
+                        """UPDATE entities
+                           SET valid_until=CURRENT_TIMESTAMP, superseded_by=?
+                           WHERE id=? AND superseded_by IS NULL""",
+                        (stored_id, old_id),
                     )
+                    conn.commit()
+                    conn.close()
+                    try:
+                        from qdrant_client import QdrantClient
 
-                    QdrantClient(url=QDRANT).delete(
-                        collection_for(DEFAULT_MODEL), points_selector=[old_id]
-                    )
-                except Exception as evict_err:
-                    logger.warning(f"superseded-point eviction failed: {evict_err}")
-                superseded = conflict
+                        from local_semantic_recall import (
+                            DEFAULT_MODEL,
+                            QDRANT,
+                            collection_for,
+                        )
+
+                        QdrantClient(url=QDRANT).delete(
+                            collection_for(DEFAULT_MODEL), points_selector=[old_id]
+                        )
+                    except Exception as evict_err:
+                        logger.warning(f"superseded-point eviction failed: {evict_err}")
+                    superseded = conflict
             except Exception as sup_err:
                 logger.warning(f"supersede execution failed: {sup_err}")
 
-        return {
+        out_res: dict[str, Any] = {
             "action": action,
             "reason": decision.get("reason"),
             "stored_id": stored_id,
             "superseded": superseded,
             "is_residual": decision.get("is_residual", False),
         }
+        if trust_lock_blocked:
+            out_res["trust_lock_blocked"] = True
+        return out_res
     except Exception as e:
         logger.error(f"store_fact_versioned failed: {e}")
         return {
@@ -2047,7 +2091,8 @@ if __name__ == "__main__":
             from stack_dump_on_signal import install as _sd_install
 
             _sd_install(f"port-{port}")
-            app.run(show_banner=False, **http_kwargs)
+            http_middleware = _http_guard_middleware(os.environ, host, port)
+            app.run(show_banner=False, middleware=http_middleware, **http_kwargs)
         else:
             # Disable banner to prevent stdout pollution (MCP protocol requirement)
             app.run(transport="stdio", show_banner=False)

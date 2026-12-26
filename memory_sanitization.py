@@ -59,26 +59,111 @@ def strip_injected_memory(text: str) -> str:
     return cleaned.strip()
 
 
+_GITDIR_LINE_RE = re.compile(r"^gitdir:\s*(.+)$", re.MULTILINE)
+
+
+def _fail_closed_repo_scope(rejected_reason: Optional[str] = None) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "in_git_repo": False,
+        "repo_name": None,
+        "scope_key": None,
+        "toplevel": None,
+        "common_dir": None,
+        "is_worktree": False,
+        "worktree_verified": False,
+    }
+    if rejected_reason:
+        out["rejected_reason"] = rejected_reason
+    return out
+
+
+def _verify_worktree_link(
+    top_path: Path, expected_common_dir: Path
+) -> tuple[bool, Optional[Path], Optional[str]]:
+    """Bidirectionally verify a linked git worktree `.git` pointer file.
+
+    Blocks scope-hijacking attacks where a downloaded archive or untrusted
+    directory plants a `.git` file (`gitdir: /path/to/victim/.git/worktrees/x`
+    or `gitdir: /path/to/victim/.git`) to read another repository's memories.
+    A legitimate git worktree has BOTH:
+      1. `<top>/.git` pointing to `<worktree_dir>`
+      2. `<worktree_dir>/gitdir` pointing back to `<top>/.git`
+      3. `<worktree_dir>/commondir` resolving to `<common_dir>` (named `.git` or `*.git`)
+    """
+    dot_git = top_path / ".git"
+    try:
+        raw = dot_git.read_text(encoding="utf-8", errors="strict")
+    except OSError:
+        return False, None, "unreadable_gitdir_file"
+
+    m = _GITDIR_LINE_RE.search(raw)
+    if not m:
+        return False, None, "malformed_gitdir_file"
+
+    link_raw = m.group(1).strip()
+    if not link_raw:
+        return False, None, "empty_gitdir_target"
+
+    worktree_dir = Path(link_raw)
+    if not worktree_dir.is_absolute():
+        worktree_dir = (top_path / worktree_dir).resolve()
+    else:
+        worktree_dir = worktree_dir.resolve()
+
+    back_file = worktree_dir / "gitdir"
+    common_file = worktree_dir / "commondir"
+    if not back_file.is_file() or not common_file.is_file():
+        return False, None, "missing_worktree_backpointer"
+
+    try:
+        back_raw = back_file.read_text(encoding="utf-8", errors="strict").strip()
+        common_raw = common_file.read_text(encoding="utf-8", errors="strict").strip()
+    except OSError:
+        return False, None, "unreadable_worktree_backpointer"
+
+    if not back_raw or not common_raw:
+        return False, None, "empty_worktree_backpointer"
+
+    back_path = Path(back_raw)
+    if not back_path.is_absolute():
+        back_path = (worktree_dir / back_path).resolve()
+    else:
+        back_path = back_path.resolve()
+
+    if back_path != dot_git.resolve():
+        return False, None, "worktree_backpointer_mismatch"
+
+    verified_common = Path(common_raw)
+    if not verified_common.is_absolute():
+        verified_common = (worktree_dir / verified_common).resolve()
+    else:
+        verified_common = verified_common.resolve()
+
+    if verified_common != expected_common_dir.resolve():
+        return False, None, "worktree_commondir_mismatch"
+
+    if not (verified_common.name == ".git" or verified_common.name.endswith(".git")):
+        return False, None, "invalid_commondir_name"
+
+    return True, verified_common, None
+
+
 def resolve_repo_scope(path: Optional[str | Path] = None) -> dict[str, Any]:
     """Resolve canonical repository scope across main checkouts and git worktrees.
 
-    Uses `git rev-parse --git-common-dir --show-toplevel` (`shell=False`) so a
-    worktree at `~/work-tmp/em-neural-1219` whose common git dir is
-    `~/code/enhanced-memory-mcp/.git` resolves to `repo_name="enhanced-memory-mcp"`
-    and `scope_key="repo:enhanced-memory-mcp"` with `is_worktree=True`.
+    Uses `git rev-parse --git-common-dir --show-toplevel` (`shell=False`) plus
+    bidirectional `.git` worktree pointer verification so:
+    - Legitimate worktrees (e.g. `~/work-tmp/em-neural-1219` linked from
+      `~/code/enhanced-memory-mcp/.git`) share `scope_key="repo:enhanced-memory-mcp"`
+      with `is_worktree=True` and `worktree_verified=True`.
+    - Planted `.git` files pointing to another repository fail closed
+      (`in_git_repo=False`, `scope_key=None`, `worktree_verified=False`).
     """
     target = Path(path or os.getcwd()).expanduser()
     if target.is_file():
         target = target.parent
     if not target.exists():
-        return {
-            "in_git_repo": False,
-            "repo_name": None,
-            "scope_key": None,
-            "toplevel": None,
-            "common_dir": None,
-            "is_worktree": False,
-        }
+        return _fail_closed_repo_scope()
 
     try:
         proc = subprocess.run(
@@ -90,35 +175,14 @@ def resolve_repo_scope(path: Optional[str | Path] = None) -> dict[str, Any]:
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        return {
-            "in_git_repo": False,
-            "repo_name": None,
-            "scope_key": None,
-            "toplevel": None,
-            "common_dir": None,
-            "is_worktree": False,
-        }
+        return _fail_closed_repo_scope()
 
     if proc.returncode != 0:
-        return {
-            "in_git_repo": False,
-            "repo_name": None,
-            "scope_key": None,
-            "toplevel": None,
-            "common_dir": None,
-            "is_worktree": False,
-        }
+        return _fail_closed_repo_scope()
 
     lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
     if len(lines) < 2:
-        return {
-            "in_git_repo": False,
-            "repo_name": None,
-            "scope_key": None,
-            "toplevel": None,
-            "common_dir": None,
-            "is_worktree": False,
-        }
+        return _fail_closed_repo_scope()
 
     raw_common, raw_top = lines[0], lines[1]
     top_path = Path(raw_top).resolve()
@@ -128,6 +192,20 @@ def resolve_repo_scope(path: Optional[str | Path] = None) -> dict[str, Any]:
     else:
         common_path = common_path.resolve()
 
+    dot_git = top_path / ".git"
+    if dot_git.is_file():
+        ok, verified_common, rej_reason = _verify_worktree_link(top_path, common_path)
+        if not ok or verified_common is None:
+            return _fail_closed_repo_scope(rej_reason or "unverified_worktree_link")
+        common_path = verified_common
+        worktree_verified = True
+    elif dot_git.is_dir():
+        if dot_git.resolve() != common_path:
+            return _fail_closed_repo_scope("primary_gitdir_mismatch")
+        worktree_verified = True
+    else:
+        return _fail_closed_repo_scope("missing_dot_git")
+
     if common_path.name == ".git":
         canonical_root = common_path.parent
     elif common_path.name.endswith(".git"):
@@ -136,7 +214,9 @@ def resolve_repo_scope(path: Optional[str | Path] = None) -> dict[str, Any]:
         canonical_root = top_path
 
     repo_name = canonical_root.name[:-4] if canonical_root.name.endswith(".git") else canonical_root.name
-    is_worktree = top_path != canonical_root and common_path.name == ".git"
+    is_worktree = top_path != canonical_root and (
+        common_path.name == ".git" or common_path.name.endswith(".git")
+    )
 
     return {
         "in_git_repo": True,
@@ -146,4 +226,5 @@ def resolve_repo_scope(path: Optional[str | Path] = None) -> dict[str, Any]:
         "common_dir": str(common_path),
         "canonical_root": str(canonical_root),
         "is_worktree": is_worktree,
+        "worktree_verified": worktree_verified,
     }

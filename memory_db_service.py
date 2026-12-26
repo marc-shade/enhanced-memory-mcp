@@ -31,7 +31,7 @@ import payload_codec
 import write_gate
 import secret_scrubber
 import memory_sanitization
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, Tuple
 
 from socket_guard import SocketInUseError, claim_socket_path
 
@@ -147,7 +147,8 @@ class MemoryDatabase:
                 -- migrations/005: create_entities INSERTs both columns, so a
                 -- database created without them rejects every write.
                 modality TEXT DEFAULT 'text',
-                raw_data_pointer TEXT
+                raw_data_pointer TEXT,
+                trust_rank INTEGER NOT NULL DEFAULT 2
             )
         """)
 
@@ -261,6 +262,7 @@ class MemoryDatabase:
         self._apply_agi_migrations(cursor)
         self._ensure_version_tables(cursor)
         write_gate.ensure_tables(cursor)
+        write_gate.ensure_trust_column(cursor)
 
         conn.commit()
         conn.close()
@@ -296,6 +298,7 @@ class MemoryDatabase:
         ("vector_indexed_at", "TIMESTAMP"),
         ("valid_until", "TIMESTAMP"),
         ("superseded_by", "INTEGER"),
+        ("trust_rank", "INTEGER NOT NULL DEFAULT 2"),
     )
 
     def _converge_entity_columns(self, cursor) -> None:
@@ -512,23 +515,34 @@ class MemoryDatabase:
         return hashlib.sha256(data).hexdigest()
 
     def create_entities(
-        self, entities: List[Dict[str, Any]], origin: Any = None
+        self,
+        entities: List[Dict[str, Any]],
+        origin: Any = None,
+        *,
+        authenticated_channel: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Create or update entities in the database.
 
         origin: provenance of the write (str agent, or dict agent/session/
         channel), request-wide; an entity's own `origin` key overrides it.
-        Absent origin is recorded as agent='unknown'. Provenance only, never
-        authorization. A NEW entity of a gated type (write_gate) that is a
-        near-duplicate of a live same-family entity is absorbed into it, not
-        stored; see results["absorbed"].
+        Absent origin is recorded as agent='unknown'. A NEW entity of a gated
+        type (write_gate) that is a near-duplicate of a live same-family entity
+        is absorbed into it, not stored; see results["absorbed"].
+
+        Channel-authenticated source trust lock (`U=3 > T=2 > A=1`):
+        `trust_rank` is derived deterministically from `authenticated_channel`,
+        `origin`, and `entityType` (never from LLM-supplied `trust_rank`/`src`
+        JSON fields). Updates to an existing entity are refused fail-closed if
+        `incoming_rank < existing_rank`.
         """
         conn = connect_db(self.db_path)
         cursor = conn.cursor()
         write_gate.ensure_tables(cursor)
+        write_gate.ensure_trust_column(cursor)
         gate_on = write_gate.gate_enabled()
         gate_prefixes = write_gate.gate_prefixes()
         gate_distance = write_gate.gate_max_distance()
+        trust_lock_on = write_gate.trust_lock_enabled()
 
         # `success` is decided AFTER the loop from the failure count, never
         # assumed here. It previously stayed True even when every entity failed,
@@ -548,6 +562,7 @@ class MemoryDatabase:
             "secrets_redacted_count": 0,
             "secrets_blocked_count": 0,
             "secret_redactions": [],
+            "trust_lock_blocked_count": 0,
             "results": [],
             "errors": [],
         }
@@ -598,6 +613,11 @@ class MemoryDatabase:
                     ent_origin = write_gate.normalize_origin(
                         entity.get("origin", origin)
                     )
+                    incoming_trust = write_gate.resolve_trust_rank(
+                        ent_origin,
+                        entity_type,
+                        authenticated_channel=authenticated_channel,
+                    )
 
                     # MAU fields (OmniMEM: modality + raw data pointer)
                     modality = entity.get("modality", "text")
@@ -618,7 +638,10 @@ class MemoryDatabase:
                     checksum = self._calculate_checksum(compressed)
 
                     # Check if entity exists
-                    cursor.execute("SELECT id, checksum FROM entities WHERE name = ?", (name,))
+                    cursor.execute(
+                        "SELECT id, checksum, COALESCE(trust_rank, 2) FROM entities WHERE name = ?",
+                        (name,),
+                    )
                     existing = cursor.fetchone()
 
                     # Write gate: only for a NEW entity of an auto-generated
@@ -655,13 +678,39 @@ class MemoryDatabase:
                         write_gate.bump(cursor, "gate_passed")
 
                     if existing:
+                        existing_trust = int(existing[2])
+                        if trust_lock_on and not write_gate.can_override(
+                            incoming_trust, existing_trust
+                        ):
+                            write_gate.bump(cursor, "trust_lock_blocks")
+                            results["trust_lock_blocked_count"] += 1
+                            results["failed"] += 1
+                            inc_lbl = write_gate.TRUST_LABELS.get(
+                                incoming_trust, str(incoming_trust)
+                            )
+                            ext_lbl = write_gate.TRUST_LABELS.get(
+                                existing_trust, str(existing_trust)
+                            )
+                            results["errors"].append(
+                                {
+                                    "name": name,
+                                    "error": (
+                                        f"SourceTrustError: write refused for '{name}' "
+                                        f"(incoming {inc_lbl}={incoming_trust} < "
+                                        f"existing {ext_lbl}={existing_trust})"
+                                    ),
+                                }
+                            )
+                            continue
+
+                        effective_trust = max(existing_trust, incoming_trust)
                         # Update existing entity
                         cursor.execute(
                             """
                             UPDATE entities
                             SET entity_type = ?, compressed_data = ?, original_size = ?,
                                 compressed_size = ?, compression_ratio = ?, checksum = ?,
-                                modality = ?, raw_data_pointer = ?,
+                                modality = ?, raw_data_pointer = ?, trust_rank = ?,
                                 last_accessed = CURRENT_TIMESTAMP,
                                 current_version = current_version + 1
                             WHERE name = ?
@@ -675,6 +724,7 @@ class MemoryDatabase:
                                 checksum,
                                 modality,
                                 raw_data_pointer,
+                                effective_trust,
                                 name,
                             ),
                         )
@@ -693,13 +743,14 @@ class MemoryDatabase:
                                 "update via create_entities",
                             )
                     else:
+                        effective_trust = incoming_trust
                         # Create new entity
                         cursor.execute(
                             """
                             INSERT INTO entities
                             (name, entity_type, compressed_data, original_size, compressed_size,
-                             compression_ratio, checksum, modality, raw_data_pointer)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                             compression_ratio, checksum, modality, raw_data_pointer, trust_rank)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                             (
                                 name,
@@ -711,6 +762,7 @@ class MemoryDatabase:
                                 checksum,
                                 modality,
                                 raw_data_pointer,
+                                effective_trust,
                             ),
                         )
                         results["created"] += 1
@@ -784,6 +836,7 @@ class MemoryDatabase:
                         {
                             "name": name,
                             "id": entity_id,
+                            "trust_rank": effective_trust,
                             "compression_ratio": f"{compression_ratio:.2%}",
                         }
                     )
@@ -989,57 +1042,544 @@ class MemoryDatabase:
             # `.replace("archived_at", "e.archived_at")` left superseded_by
             # unqualified, which resolved correctly only by accident of the
             # subquery's column names.
-            def _visibility(prefix: str = "", viewer: Optional[str] = None) -> str:
-                parts = []
-                if scope:
-                    # Validated against [A-Za-z0-9_-] above, so it cannot carry a
-                    # quote; inlined for the same reason `viewer` is, namely that
-                    # this string is spliced into two queries whose positional
-                    # parameters differ, and threading a bound parameter through
-                    # both is where an off-by-one silently mis-binds.
-                    parts.append(
-                        f" AND EXISTS (SELECT 1 FROM memory_scope ms "
-                        f"WHERE ms.entity_name = {prefix}name AND ms.scope = '{scope}')"
-                    )
-                if self._has_archived_at:
-                    parts.append(f" AND {prefix}archived_at IS NULL")
-                if self._has_superseded_by:
-                    parts.append(f" AND {prefix}superseded_by IS NULL")
-                parts.append(
-                    f" AND ({prefix}tier IS NULL OR {prefix}tier != 'quarantine')"
-                )
-                if viewer:
-                    # Fail-closed ACL for scoped viewers (Phase D, 2026-08-05):
-                    # visible iff cluster/public tagged, OR private with this
-                    # viewer as owner, OR an explicit ACL grant. Untagged
-                    # entities default to private. viewer is a sanitized agent
-                    # id (validated upstream), so inlining is injection-safe.
-                    v = viewer.replace("'", "''")
-                    parts.append(
-                        f"""
-                        AND (
-                            EXISTS (
-                                SELECT 1 FROM entity_visibility ev
-                                WHERE ev.entity_id = {prefix}id
-                                  AND ev.visibility IN ('cluster','public')
-                            )
-                            OR EXISTS (
-                                SELECT 1 FROM entity_visibility ev
-                                WHERE ev.entity_id = {prefix}id
-                                  AND ev.visibility = 'private'
-                                  AND ev.owner_agent = '{v}'
-                            )
-                            OR EXISTS (
-                                SELECT 1 FROM entity_acl acl
-                                WHERE acl.entity_id = {prefix}id
-                                  AND acl.agent_id = '{v}'
-                            )
-                        )
-                        """
-                    )
-                return "".join(parts)
+            # Parameterized visibility/scope/archive/supersession search helpers.
+            # Every query uses static SQL + bound named parameters (`:scope`, `:viewer`)
+            # with zero string interpolation.
+            has_scope = scope is not None
+            has_viewer = bool(viewer_agent)
+            full_cols = bool(self._has_archived_at and self._has_superseded_by)
 
-            archived_clause = _visibility(viewer=viewer_agent)
+            def _legacy_filter(
+                raw_rows: List[Tuple[Any, ...]],
+            ) -> List[Tuple[Any, ...]]:
+                if not raw_rows or (not has_scope and not has_viewer):
+                    return raw_rows
+                allowed_names: Optional[set] = None
+                if has_scope:
+                    allowed_names = {
+                        r[0]
+                        for r in cursor.execute(
+                            "SELECT entity_name FROM memory_scope WHERE scope = ?",
+                            (scope,),
+                        ).fetchall()
+                    }
+                allowed_ids: Optional[set] = None
+                if has_viewer:
+                    vis_ids = {
+                        r[0]
+                        for r in cursor.execute(
+                            "SELECT entity_id FROM entity_visibility "
+                            "WHERE visibility IN ('cluster', 'public') "
+                            "OR (visibility = 'private' AND owner_agent = ?)",
+                            (viewer_agent,),
+                        ).fetchall()
+                    }
+                    acl_ids = {
+                        r[0]
+                        for r in cursor.execute(
+                            "SELECT entity_id FROM entity_acl WHERE agent_id = ?",
+                            (viewer_agent,),
+                        ).fetchall()
+                    }
+                    allowed_ids = vis_ids | acl_ids
+                out_rows = []
+                for rr in raw_rows:
+                    if allowed_names is not None and rr[1] not in allowed_names:
+                        continue
+                    if allowed_ids is not None and rr[0] not in allowed_ids:
+                        continue
+                    out_rows.append(rr)
+                return out_rows
+
+            def _run_fts(fts_q: str) -> List[Tuple[Any, ...]]:
+                params = {
+                    "q": fts_q,
+                    "scope": scope,
+                    "viewer": viewer_agent,
+                    "limit": limit,
+                }
+                if full_cols:
+                    if has_scope and has_viewer:
+                        return cursor.execute(
+                            """
+                            SELECT e.id, e.name, e.entity_type, e.compressed_data,
+                                   e.compression_ratio, e.access_count, e.created_at,
+                                   e.last_accessed, e.tier, sub.rank
+                            FROM (
+                                SELECT o.entity_id AS eid,
+                                       MIN(observations_fts.rank) AS rank
+                                FROM observations_fts
+                                JOIN observations o ON o.id = observations_fts.rowid
+                                WHERE observations_fts MATCH :q
+                                GROUP BY o.entity_id
+                            ) sub
+                            JOIN entities e ON e.id = sub.eid
+                            WHERE e.archived_at IS NULL
+                              AND e.superseded_by IS NULL
+                              AND (e.tier IS NULL OR e.tier != 'quarantine')
+                              AND EXISTS (
+                                  SELECT 1 FROM memory_scope ms
+                                  WHERE ms.entity_name = e.name AND ms.scope = :scope
+                              )
+                              AND (
+                                  EXISTS (
+                                      SELECT 1 FROM entity_visibility ev
+                                      WHERE ev.entity_id = e.id
+                                        AND ev.visibility IN ('cluster', 'public')
+                                  )
+                                  OR EXISTS (
+                                      SELECT 1 FROM entity_visibility ev
+                                      WHERE ev.entity_id = e.id
+                                        AND ev.visibility = 'private'
+                                        AND ev.owner_agent = :viewer
+                                  )
+                                  OR EXISTS (
+                                      SELECT 1 FROM entity_acl acl
+                                      WHERE acl.entity_id = e.id
+                                        AND acl.agent_id = :viewer
+                                  )
+                              )
+                            ORDER BY sub.rank
+                            LIMIT :limit
+                            """,
+                            params,
+                        ).fetchall()
+                    if has_scope:
+                        return cursor.execute(
+                            """
+                            SELECT e.id, e.name, e.entity_type, e.compressed_data,
+                                   e.compression_ratio, e.access_count, e.created_at,
+                                   e.last_accessed, e.tier, sub.rank
+                            FROM (
+                                SELECT o.entity_id AS eid,
+                                       MIN(observations_fts.rank) AS rank
+                                FROM observations_fts
+                                JOIN observations o ON o.id = observations_fts.rowid
+                                WHERE observations_fts MATCH :q
+                                GROUP BY o.entity_id
+                            ) sub
+                            JOIN entities e ON e.id = sub.eid
+                            WHERE e.archived_at IS NULL
+                              AND e.superseded_by IS NULL
+                              AND (e.tier IS NULL OR e.tier != 'quarantine')
+                              AND EXISTS (
+                                  SELECT 1 FROM memory_scope ms
+                                  WHERE ms.entity_name = e.name AND ms.scope = :scope
+                              )
+                            ORDER BY sub.rank
+                            LIMIT :limit
+                            """,
+                            params,
+                        ).fetchall()
+                    if has_viewer:
+                        return cursor.execute(
+                            """
+                            SELECT e.id, e.name, e.entity_type, e.compressed_data,
+                                   e.compression_ratio, e.access_count, e.created_at,
+                                   e.last_accessed, e.tier, sub.rank
+                            FROM (
+                                SELECT o.entity_id AS eid,
+                                       MIN(observations_fts.rank) AS rank
+                                FROM observations_fts
+                                JOIN observations o ON o.id = observations_fts.rowid
+                                WHERE observations_fts MATCH :q
+                                GROUP BY o.entity_id
+                            ) sub
+                            JOIN entities e ON e.id = sub.eid
+                            WHERE e.archived_at IS NULL
+                              AND e.superseded_by IS NULL
+                              AND (e.tier IS NULL OR e.tier != 'quarantine')
+                              AND (
+                                  EXISTS (
+                                      SELECT 1 FROM entity_visibility ev
+                                      WHERE ev.entity_id = e.id
+                                        AND ev.visibility IN ('cluster', 'public')
+                                  )
+                                  OR EXISTS (
+                                      SELECT 1 FROM entity_visibility ev
+                                      WHERE ev.entity_id = e.id
+                                        AND ev.visibility = 'private'
+                                        AND ev.owner_agent = :viewer
+                                  )
+                                  OR EXISTS (
+                                      SELECT 1 FROM entity_acl acl
+                                      WHERE acl.entity_id = e.id
+                                        AND acl.agent_id = :viewer
+                                  )
+                              )
+                            ORDER BY sub.rank
+                            LIMIT :limit
+                            """,
+                            params,
+                        ).fetchall()
+                    return cursor.execute(
+                        """
+                        SELECT e.id, e.name, e.entity_type, e.compressed_data,
+                               e.compression_ratio, e.access_count, e.created_at,
+                               e.last_accessed, e.tier, sub.rank
+                        FROM (
+                            SELECT o.entity_id AS eid,
+                                   MIN(observations_fts.rank) AS rank
+                            FROM observations_fts
+                            JOIN observations o ON o.id = observations_fts.rowid
+                            WHERE observations_fts MATCH :q
+                            GROUP BY o.entity_id
+                        ) sub
+                        JOIN entities e ON e.id = sub.eid
+                        WHERE e.archived_at IS NULL
+                          AND e.superseded_by IS NULL
+                          AND (e.tier IS NULL OR e.tier != 'quarantine')
+                        ORDER BY sub.rank
+                        LIMIT :limit
+                        """,
+                        params,
+                    ).fetchall()
+                # Legacy schema fallback lacking archived_at and/or superseded_by
+                if self._has_archived_at:
+                    raw = cursor.execute(
+                        """
+                        SELECT e.id, e.name, e.entity_type, e.compressed_data,
+                               e.compression_ratio, e.access_count, e.created_at,
+                               e.last_accessed, e.tier, sub.rank
+                        FROM (
+                            SELECT o.entity_id AS eid, MIN(observations_fts.rank) AS rank
+                            FROM observations_fts
+                            JOIN observations o ON o.id = observations_fts.rowid
+                            WHERE observations_fts MATCH ?
+                            GROUP BY o.entity_id
+                        ) sub
+                        JOIN entities e ON e.id = sub.eid
+                        WHERE e.archived_at IS NULL
+                          AND (e.tier IS NULL OR e.tier != 'quarantine')
+                        ORDER BY sub.rank
+                        """,
+                        (fts_q,),
+                    ).fetchall()
+                elif self._has_superseded_by:
+                    raw = cursor.execute(
+                        """
+                        SELECT e.id, e.name, e.entity_type, e.compressed_data,
+                               e.compression_ratio, e.access_count, e.created_at,
+                               e.last_accessed, e.tier, sub.rank
+                        FROM (
+                            SELECT o.entity_id AS eid, MIN(observations_fts.rank) AS rank
+                            FROM observations_fts
+                            JOIN observations o ON o.id = observations_fts.rowid
+                            WHERE observations_fts MATCH ?
+                            GROUP BY o.entity_id
+                        ) sub
+                        JOIN entities e ON e.id = sub.eid
+                        WHERE e.superseded_by IS NULL
+                          AND (e.tier IS NULL OR e.tier != 'quarantine')
+                        ORDER BY sub.rank
+                        """,
+                        (fts_q,),
+                    ).fetchall()
+                else:
+                    raw = cursor.execute(
+                        """
+                        SELECT e.id, e.name, e.entity_type, e.compressed_data,
+                               e.compression_ratio, e.access_count, e.created_at,
+                               e.last_accessed, e.tier, sub.rank
+                        FROM (
+                            SELECT o.entity_id AS eid, MIN(observations_fts.rank) AS rank
+                            FROM observations_fts
+                            JOIN observations o ON o.id = observations_fts.rowid
+                            WHERE observations_fts MATCH ?
+                            GROUP BY o.entity_id
+                        ) sub
+                        JOIN entities e ON e.id = sub.eid
+                        WHERE (e.tier IS NULL OR e.tier != 'quarantine')
+                        ORDER BY sub.rank
+                        """,
+                        (fts_q,),
+                    ).fetchall()
+                return _legacy_filter(raw)[:limit]
+
+            def _run_exact() -> Optional[Tuple[Any, ...]]:
+                params = {"q": query, "scope": scope, "viewer": viewer_agent}
+                if full_cols:
+                    if has_scope and has_viewer:
+                        return cursor.execute(
+                            """
+                            SELECT id, name, entity_type, compressed_data, compression_ratio,
+                                   access_count, created_at, last_accessed, tier, 0 AS rank
+                            FROM entities
+                            WHERE name = :q
+                              AND archived_at IS NULL
+                              AND superseded_by IS NULL
+                              AND (tier IS NULL OR tier != 'quarantine')
+                              AND EXISTS (
+                                  SELECT 1 FROM memory_scope ms
+                                  WHERE ms.entity_name = entities.name AND ms.scope = :scope
+                              )
+                              AND (
+                                  EXISTS (
+                                      SELECT 1 FROM entity_visibility ev
+                                      WHERE ev.entity_id = entities.id
+                                        AND ev.visibility IN ('cluster', 'public')
+                                  )
+                                  OR EXISTS (
+                                      SELECT 1 FROM entity_visibility ev
+                                      WHERE ev.entity_id = entities.id
+                                        AND ev.visibility = 'private'
+                                        AND ev.owner_agent = :viewer
+                                  )
+                                  OR EXISTS (
+                                      SELECT 1 FROM entity_acl acl
+                                      WHERE acl.entity_id = entities.id
+                                        AND acl.agent_id = :viewer
+                                  )
+                              )
+                            """,
+                            params,
+                        ).fetchone()
+                    if has_scope:
+                        return cursor.execute(
+                            """
+                            SELECT id, name, entity_type, compressed_data, compression_ratio,
+                                   access_count, created_at, last_accessed, tier, 0 AS rank
+                            FROM entities
+                            WHERE name = :q
+                              AND archived_at IS NULL
+                              AND superseded_by IS NULL
+                              AND (tier IS NULL OR tier != 'quarantine')
+                              AND EXISTS (
+                                  SELECT 1 FROM memory_scope ms
+                                  WHERE ms.entity_name = entities.name AND ms.scope = :scope
+                              )
+                            """,
+                            params,
+                        ).fetchone()
+                    if has_viewer:
+                        return cursor.execute(
+                            """
+                            SELECT id, name, entity_type, compressed_data, compression_ratio,
+                                   access_count, created_at, last_accessed, tier, 0 AS rank
+                            FROM entities
+                            WHERE name = :q
+                              AND archived_at IS NULL
+                              AND superseded_by IS NULL
+                              AND (tier IS NULL OR tier != 'quarantine')
+                              AND (
+                                  EXISTS (
+                                      SELECT 1 FROM entity_visibility ev
+                                      WHERE ev.entity_id = entities.id
+                                        AND ev.visibility IN ('cluster', 'public')
+                                  )
+                                  OR EXISTS (
+                                      SELECT 1 FROM entity_visibility ev
+                                      WHERE ev.entity_id = entities.id
+                                        AND ev.visibility = 'private'
+                                        AND ev.owner_agent = :viewer
+                                  )
+                                  OR EXISTS (
+                                      SELECT 1 FROM entity_acl acl
+                                      WHERE acl.entity_id = entities.id
+                                        AND acl.agent_id = :viewer
+                                  )
+                              )
+                            """,
+                            params,
+                        ).fetchone()
+                    return cursor.execute(
+                        """
+                        SELECT id, name, entity_type, compressed_data, compression_ratio,
+                               access_count, created_at, last_accessed, tier, 0 AS rank
+                        FROM entities
+                        WHERE name = :q
+                          AND archived_at IS NULL
+                          AND superseded_by IS NULL
+                          AND (tier IS NULL OR tier != 'quarantine')
+                        """,
+                        params,
+                    ).fetchone()
+                if self._has_archived_at:
+                    raw = cursor.execute(
+                        """
+                        SELECT id, name, entity_type, compressed_data, compression_ratio,
+                               access_count, created_at, last_accessed, tier, 0 AS rank
+                        FROM entities
+                        WHERE name = ? AND archived_at IS NULL
+                          AND (tier IS NULL OR tier != 'quarantine')
+                        """,
+                        (query,),
+                    ).fetchall()
+                elif self._has_superseded_by:
+                    raw = cursor.execute(
+                        """
+                        SELECT id, name, entity_type, compressed_data, compression_ratio,
+                               access_count, created_at, last_accessed, tier, 0 AS rank
+                        FROM entities
+                        WHERE name = ? AND superseded_by IS NULL
+                          AND (tier IS NULL OR tier != 'quarantine')
+                        """,
+                        (query,),
+                    ).fetchall()
+                else:
+                    raw = cursor.execute(
+                        """
+                        SELECT id, name, entity_type, compressed_data, compression_ratio,
+                               access_count, created_at, last_accessed, tier, 0 AS rank
+                        FROM entities
+                        WHERE name = ? AND (tier IS NULL OR tier != 'quarantine')
+                        """,
+                        (query,),
+                    ).fetchall()
+                filt = _legacy_filter(raw)
+                return filt[0] if filt else None
+
+            def _run_like() -> List[Tuple[Any, ...]]:
+                like_q = f"%{query}%"
+                params = {
+                    "like_q": like_q,
+                    "scope": scope,
+                    "viewer": viewer_agent,
+                    "limit": limit,
+                }
+                if full_cols:
+                    if has_scope and has_viewer:
+                        return cursor.execute(
+                            """
+                            SELECT id, name, entity_type, compressed_data, compression_ratio,
+                                   access_count, created_at, last_accessed, tier, 0 AS rank
+                            FROM entities
+                            WHERE (name LIKE :like_q OR entity_type LIKE :like_q)
+                              AND archived_at IS NULL
+                              AND superseded_by IS NULL
+                              AND (tier IS NULL OR tier != 'quarantine')
+                              AND EXISTS (
+                                  SELECT 1 FROM memory_scope ms
+                                  WHERE ms.entity_name = entities.name AND ms.scope = :scope
+                              )
+                              AND (
+                                  EXISTS (
+                                      SELECT 1 FROM entity_visibility ev
+                                      WHERE ev.entity_id = entities.id
+                                        AND ev.visibility IN ('cluster', 'public')
+                                  )
+                                  OR EXISTS (
+                                      SELECT 1 FROM entity_visibility ev
+                                      WHERE ev.entity_id = entities.id
+                                        AND ev.visibility = 'private'
+                                        AND ev.owner_agent = :viewer
+                                  )
+                                  OR EXISTS (
+                                      SELECT 1 FROM entity_acl acl
+                                      WHERE acl.entity_id = entities.id
+                                        AND acl.agent_id = :viewer
+                                  )
+                              )
+                            ORDER BY access_count DESC, last_accessed DESC
+                            LIMIT :limit
+                            """,
+                            params,
+                        ).fetchall()
+                    if has_scope:
+                        return cursor.execute(
+                            """
+                            SELECT id, name, entity_type, compressed_data, compression_ratio,
+                                   access_count, created_at, last_accessed, tier, 0 AS rank
+                            FROM entities
+                            WHERE (name LIKE :like_q OR entity_type LIKE :like_q)
+                              AND archived_at IS NULL
+                              AND superseded_by IS NULL
+                              AND (tier IS NULL OR tier != 'quarantine')
+                              AND EXISTS (
+                                  SELECT 1 FROM memory_scope ms
+                                  WHERE ms.entity_name = entities.name AND ms.scope = :scope
+                              )
+                            ORDER BY access_count DESC, last_accessed DESC
+                            LIMIT :limit
+                            """,
+                            params,
+                        ).fetchall()
+                    if has_viewer:
+                        return cursor.execute(
+                            """
+                            SELECT id, name, entity_type, compressed_data, compression_ratio,
+                                   access_count, created_at, last_accessed, tier, 0 AS rank
+                            FROM entities
+                            WHERE (name LIKE :like_q OR entity_type LIKE :like_q)
+                              AND archived_at IS NULL
+                              AND superseded_by IS NULL
+                              AND (tier IS NULL OR tier != 'quarantine')
+                              AND (
+                                  EXISTS (
+                                      SELECT 1 FROM entity_visibility ev
+                                      WHERE ev.entity_id = entities.id
+                                        AND ev.visibility IN ('cluster', 'public')
+                                  )
+                                  OR EXISTS (
+                                      SELECT 1 FROM entity_visibility ev
+                                      WHERE ev.entity_id = entities.id
+                                        AND ev.visibility = 'private'
+                                        AND ev.owner_agent = :viewer
+                                  )
+                                  OR EXISTS (
+                                      SELECT 1 FROM entity_acl acl
+                                      WHERE acl.entity_id = entities.id
+                                        AND acl.agent_id = :viewer
+                                  )
+                              )
+                            ORDER BY access_count DESC, last_accessed DESC
+                            LIMIT :limit
+                            """,
+                            params,
+                        ).fetchall()
+                    return cursor.execute(
+                        """
+                        SELECT id, name, entity_type, compressed_data, compression_ratio,
+                               access_count, created_at, last_accessed, tier, 0 AS rank
+                        FROM entities
+                        WHERE (name LIKE :like_q OR entity_type LIKE :like_q)
+                          AND archived_at IS NULL
+                          AND superseded_by IS NULL
+                          AND (tier IS NULL OR tier != 'quarantine')
+                        ORDER BY access_count DESC, last_accessed DESC
+                        LIMIT :limit
+                        """,
+                        params,
+                    ).fetchall()
+                if self._has_archived_at:
+                    raw = cursor.execute(
+                        """
+                        SELECT id, name, entity_type, compressed_data, compression_ratio,
+                               access_count, created_at, last_accessed, tier, 0 AS rank
+                        FROM entities
+                        WHERE (name LIKE ? OR entity_type LIKE ?)
+                          AND archived_at IS NULL
+                          AND (tier IS NULL OR tier != 'quarantine')
+                        ORDER BY access_count DESC, last_accessed DESC
+                        """,
+                        (like_q, like_q),
+                    ).fetchall()
+                elif self._has_superseded_by:
+                    raw = cursor.execute(
+                        """
+                        SELECT id, name, entity_type, compressed_data, compression_ratio,
+                               access_count, created_at, last_accessed, tier, 0 AS rank
+                        FROM entities
+                        WHERE (name LIKE ? OR entity_type LIKE ?)
+                          AND superseded_by IS NULL
+                          AND (tier IS NULL OR tier != 'quarantine')
+                        ORDER BY access_count DESC, last_accessed DESC
+                        """,
+                        (like_q, like_q),
+                    ).fetchall()
+                else:
+                    raw = cursor.execute(
+                        """
+                        SELECT id, name, entity_type, compressed_data, compression_ratio,
+                               access_count, created_at, last_accessed, tier, 0 AS rank
+                        FROM entities
+                        WHERE (name LIKE ? OR entity_type LIKE ?)
+                          AND (tier IS NULL OR tier != 'quarantine')
+                        ORDER BY access_count DESC, last_accessed DESC
+                        """,
+                        (like_q, like_q),
+                    ).fetchall()
+                return _legacy_filter(raw)[:limit]
 
             # Phase 0 spine repair (2026-07-02): search observation TEXT via
             # FTS5, not just entity name/type. Before this, a query matching
@@ -1106,49 +1646,9 @@ class MemoryDatabase:
                     # to use function bm25 in the requested context", verified
                     # live); the FTS `rank` auxiliary column aggregated in a
                     # subquery is the working form.
-                    cursor.execute(
-                        f"""
-                        SELECT e.id, e.name, e.entity_type, e.compressed_data,
-                               e.compression_ratio, e.access_count, e.created_at,
-                               e.last_accessed, e.tier, sub.rank
-                        FROM (
-                            SELECT o.entity_id AS eid,
-                                   MIN(observations_fts.rank) AS rank
-                            FROM observations_fts
-                            JOIN observations o ON o.id = observations_fts.rowid
-                            WHERE observations_fts MATCH ?
-                            GROUP BY o.entity_id
-                        ) sub
-                        JOIN entities e ON e.id = sub.eid
-                        WHERE 1=1{_visibility("e.", viewer_agent)}
-                        ORDER BY sub.rank
-                        LIMIT ?
-                    """,
-                        (fts_query, limit),
-                    )
-                    rows = cursor.fetchall()
+                    rows = _run_fts(fts_query)
                     if not rows and fallback_query:
-                        cursor.execute(
-                            f"""
-                            SELECT e.id, e.name, e.entity_type, e.compressed_data,
-                                   e.compression_ratio, e.access_count, e.created_at,
-                                   e.last_accessed, e.tier, sub.rank
-                            FROM (
-                                SELECT o.entity_id AS eid,
-                                       MIN(observations_fts.rank) AS rank
-                                FROM observations_fts
-                                JOIN observations o ON o.id = observations_fts.rowid
-                                WHERE observations_fts MATCH ?
-                                GROUP BY o.entity_id
-                            ) sub
-                            JOIN entities e ON e.id = sub.eid
-                            WHERE 1=1{_visibility("e.", viewer_agent)}
-                            ORDER BY sub.rank
-                            LIMIT ?
-                        """,
-                            (fallback_query, limit),
-                        )
-                        rows = cursor.fetchall()
+                        rows = _run_fts(fallback_query)
                         if rows:
                             match_note = (
                                 "any-term (no single observation held every term)"
@@ -1159,12 +1659,7 @@ class MemoryDatabase:
 
             # An exact entity name is also a lookup key. Observation matches
             # can fill the page, including mentions of that key in other rows.
-            exact = cursor.execute(
-                "SELECT id, name, entity_type, compressed_data, compression_ratio, "
-                "access_count, created_at, last_accessed, tier, 0 AS rank "
-                "FROM entities WHERE name = ?" + archived_clause,
-                (query,),
-            ).fetchone()
+            exact = _run_exact()
             if exact is not None:
                 # Preserve the FTS rank when the exact row also matched by text.
                 exact_match = next((row for row in rows if row[0] == exact[0]), exact)
@@ -1172,18 +1667,7 @@ class MemoryDatabase:
 
             seen_ids = {r[0] for r in rows}
             if len(rows) < limit:
-                cursor.execute(
-                    f"""
-                    SELECT id, name, entity_type, compressed_data, compression_ratio,
-                           access_count, created_at, last_accessed, tier, 0 AS rank
-                    FROM entities
-                    WHERE (name LIKE ? OR entity_type LIKE ?){archived_clause}
-                    ORDER BY access_count DESC, last_accessed DESC
-                    LIMIT ?
-                """,
-                    (f"%{query}%", f"%{query}%", limit),
-                )
-                rows.extend(r for r in cursor.fetchall() if r[0] not in seen_ids)
+                rows.extend(r for r in _run_like() if r[0] not in seen_ids)
             rows = rows[:limit]
 
             results = []
@@ -1310,6 +1794,10 @@ class MemoryDatabase:
                     "pattern_count": len(secret_scrubber.KNOWN_PATTERN_LABELS),
                     "redacted": c.get("secrets_redacted", 0),
                     "blocked": c.get("secrets_blocked", 0),
+                },
+                "trust_lock": {
+                    "enabled": write_gate.trust_lock_enabled(),
+                    "blocks": c.get("trust_lock_blocks", 0),
                 },
             }
         except sqlite3.Error as exc:

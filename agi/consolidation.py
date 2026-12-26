@@ -17,6 +17,7 @@ from datetime import datetime, timedelta
 from typing import Dict, Any, Optional
 from collections import Counter, defaultdict
 import write_gate
+from literal_provenance import check_hard_literal_provenance
 from memory_paths import get_memory_paths
 
 logger = logging.getLogger("consolidation")
@@ -216,6 +217,12 @@ class ConsolidationEngine:
             patterns_found = []
             patterns_promoted = 0
             semantic_concepts_created = 0
+            provenance_rejected = 0
+
+            ent_cols = {
+                r[1] for r in cursor.execute("PRAGMA table_info(entities)").fetchall()
+            }
+            has_trust_col = "trust_rank" in ent_cols
 
             for entity_type, count in type_counter.items():
                 if count >= min_pattern_frequency:
@@ -225,8 +232,18 @@ class ConsolidationEngine:
                     pattern_name = (
                         f"pattern_{entity_type}_{datetime.now().strftime('%Y%m%d')}"
                     )
+                    pattern_def = (
+                        f"Pattern extracted from {count} episodes of type '{entity_type}'"
+                    )
+                    prov_ok, _missing = check_hard_literal_provenance(
+                        pattern_def, [str(entity_type), str(count)]
+                    )
+                    if not prov_ok:
+                        provenance_rejected += 1
+                        continue
 
-                    # 1. Add to entities table (legacy)
+                    # 1. Add to entities table (legacy) as TRUST_ASSISTANT (1),
+                    # never overwriting a higher-trust entity.
                     cursor.execute(
                         "SELECT id FROM entities WHERE name = ?", (pattern_name,)
                     )
@@ -235,13 +252,22 @@ class ConsolidationEngine:
                         # A row and its origin are one write: the failure handler
                         # below commits, so an unrecorded row is rolled back here.
                         try:
-                            cursor.execute(
-                                """
-                                INSERT INTO entities (name, entity_type, tier)
-                                VALUES (?, ?, ?)
-                                """,
-                                (pattern_name, f"pattern_{entity_type}", "semantic"),
-                            )
+                            if has_trust_col:
+                                cursor.execute(
+                                    """
+                                    INSERT INTO entities (name, entity_type, tier, trust_rank)
+                                    VALUES (?, ?, ?, ?)
+                                    """,
+                                    (pattern_name, f"pattern_{entity_type}", "semantic", 1),
+                                )
+                            else:
+                                cursor.execute(
+                                    """
+                                    INSERT INTO entities (name, entity_type, tier)
+                                    VALUES (?, ?, ?)
+                                    """,
+                                    (pattern_name, f"pattern_{entity_type}", "semantic"),
+                                )
                             self._record_origin(
                                 cursor, cursor.lastrowid, pattern_name, job_id
                             )
@@ -268,7 +294,7 @@ class ConsolidationEngine:
                             (
                                 concept_name,
                                 "consolidated_pattern",
-                                f"Pattern extracted from {count} episodes of type '{entity_type}'",
+                                pattern_def,
                                 min(
                                     0.5 + (count * 0.1), 1.0
                                 ),  # Higher count = higher confidence
@@ -517,8 +543,18 @@ class ConsolidationEngine:
             # counting each re-fire reported 846 "links created" over 240
             # jobs for 16 distinct rows (measured 2026-09-26).
             refreshed = 0
+            causal_provenance_rejected = 0
             for (pattern, succeeded), count in pattern_counter.items():
                 if succeeded and count >= 2:  # Pattern seen at least twice with success
+                    causal_def = (
+                        f"Causal pattern: {pattern} (observed {count} times with success)"
+                    )
+                    prov_ok, _missing = check_hard_literal_provenance(
+                        causal_def, [str(pattern), str(count)]
+                    )
+                    if not prov_ok:
+                        causal_provenance_rejected += 1
+                        continue
                     is_new = (
                         cursor.execute(
                             "SELECT 1 FROM semantic_memory WHERE concept_name = ?",
@@ -535,7 +571,7 @@ class ConsolidationEngine:
                         """,
                         (
                             f"pattern_{pattern}",
-                            f"Causal pattern: {pattern} (observed {count} times with success)",
+                            causal_def,
                             min(0.5 + (count * 0.1), 0.95),
                         ),
                     )

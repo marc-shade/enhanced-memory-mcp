@@ -37,19 +37,87 @@ lazily on first gate use, GATE_BACKFILL_BATCH per write.
 import os
 import re
 import sqlite3
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from simhash_dedup import hamming, simhash64
 
 PREFIXES_ENV = "ENHANCED_MEMORY_GATE_TYPE_PREFIXES"
 DISTANCE_ENV = "ENHANCED_MEMORY_GATE_MAX_DISTANCE"
 ENABLED_ENV = "ENHANCED_MEMORY_WRITE_GATE"
+TRUST_LOCK_ENV = "ENHANCED_MEMORY_TRUST_LOCK"
 DEFAULT_PREFIXES = "reasoning_lesson"
 GATE_DEFAULT_MAX_DISTANCE = 6
 GATE_MIN_TOKENS = 8
 GATE_BACKFILL_BATCH = 400
 UNKNOWN_AGENT = "unknown"
 _FIELD_MAX = 200
+
+# Channel-authenticated source trust hierarchy: USER (3) > TOOL (2) > ASSISTANT (1).
+# Derived strictly from authenticated write channel / entity provenance — NEVER from
+# LLM-supplied JSON keys (`trust_rank`, `src`, etc.).
+TRUST_ASSISTANT = 1
+TRUST_TOOL = 2
+TRUST_USER = 3
+TRUST_LABELS: Dict[int, str] = {
+    TRUST_ASSISTANT: "assistant",
+    TRUST_TOOL: "tool",
+    TRUST_USER: "user",
+}
+
+_ASSISTANT_CHANNELS: frozenset[str] = frozenset(
+    {"consolidation", "distiller", "rlm", "dream", "sleeptime", "assistant"}
+)
+_TOOL_ONLY_CHANNELS: frozenset[str] = frozenset(
+    {"hook", "subagent", "tool", "ci", "cron", "sync", "backfill", "report"}
+)
+_USER_CHANNELS: frozenset[str] = frozenset(
+    {"user", "operator", "human", "direct", "memory_promotion"}
+)
+_ASSISTANT_AGENT_PREFIXES: Tuple[str, ...] = (
+    "agi/consolidation",
+    "consolidation",
+    "sleeptime",
+    "rlm_distiller",
+    "dream",
+    "assistant",
+)
+_TOOL_AGENT_PREFIXES: Tuple[str, ...] = (
+    "hook:",
+    "hook/",
+    "subagent:",
+    "subagent/",
+    "ci:",
+    "tool:",
+    "cron:",
+)
+_ASSISTANT_ENTITY_PREFIXES: Tuple[str, ...] = (
+    "reasoning_lesson",
+    "pattern_",
+    "causal_pattern",
+    "distilled_strategy",
+    "dream_",
+)
+_USER_ENTITY_PREFIXES: Tuple[str, ...] = (
+    "auto_memory/",
+    "user_",
+)
+
+
+class SourceTrustError(PermissionError):
+    """Raised when a lower-trust write attempts to overwrite or supersede a higher-trust memory."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        entity_name: str = "",
+        incoming_rank: int = TRUST_ASSISTANT,
+        existing_rank: int = TRUST_USER,
+    ) -> None:
+        super().__init__(message)
+        self.entity_name = entity_name
+        self.incoming_rank = int(incoming_rank)
+        self.existing_rank = int(existing_rank)
 
 DDL: Tuple[str, ...] = (
     """CREATE TABLE IF NOT EXISTS entity_origin (
@@ -266,3 +334,138 @@ def reinforce(cursor, entity_id: int) -> int:
 
 def counters(conn: sqlite3.Connection) -> Dict[str, int]:
     return {n: v for n, v in conn.execute("SELECT name, value FROM write_counters")}
+
+
+def trust_lock_enabled() -> bool:
+    return os.environ.get(TRUST_LOCK_ENV, "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
+def ensure_trust_column(cursor) -> bool:
+    """Idempotently add `entities.trust_rank INTEGER NOT NULL DEFAULT 2` if absent."""
+    has_entities = cursor.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='entities'"
+    ).fetchone()
+    if not has_entities:
+        return False
+    cols = {row[1] for row in cursor.execute("PRAGMA table_info(entities)").fetchall()}
+    if "trust_rank" not in cols:
+        cursor.execute(
+            "ALTER TABLE entities ADD COLUMN trust_rank INTEGER NOT NULL DEFAULT 2"
+        )
+        return True
+    return False
+
+
+def resolve_trust_rank(
+    origin: Optional[Dict[str, str]],
+    entity_type: str = "",
+    *,
+    authenticated_channel: Optional[str] = None,
+) -> int:
+    """Deterministically derive `trust_rank` in `{1, 2, 3}` (`U=3 > T=2 > A=1`).
+
+    Security invariants:
+      - NEVER reads or honors caller-supplied `trust_rank`/`src` JSON fields.
+      - Automated/derived entity types (`reasoning_lesson*`, `pattern_*`,
+        `causal_pattern`, `distilled_strategy`, `dream_*`) are always `TRUST_ASSISTANT` (1).
+      - Consolidation/sleep/distiller channels and agents are always `TRUST_ASSISTANT` (1).
+      - Tool/hook/subagent/CI channels and agents are strictly capped at `TRUST_TOOL` (2),
+        even if the caller claims `origin={"agent": "user"}` or `entityType="auto_memory/*"`.
+      - Curated `auto_memory/*` or `user_*` written through interactive MCP/socket or
+        authenticated user/operator/memory_promotion channels receive `TRUST_USER` (3).
+    """
+    et = (entity_type or "").strip().lower()
+    if et.startswith(_ASSISTANT_ENTITY_PREFIXES):
+        return TRUST_ASSISTANT
+
+    orig = origin if isinstance(origin, dict) else {}
+    agent = str(orig.get("agent") or UNKNOWN_AGENT).strip().lower()
+    orig_channel = str(orig.get("channel") or "").strip().lower()
+    auth_channel = (
+        str(authenticated_channel).strip().lower()
+        if authenticated_channel is not None and str(authenticated_channel).strip()
+        else ""
+    )
+
+    # 1. Authenticated channel takes strict precedence over caller-supplied origin metadata.
+    if auth_channel in _ASSISTANT_CHANNELS:
+        return TRUST_ASSISTANT
+    if auth_channel in _TOOL_ONLY_CHANNELS:
+        return TRUST_TOOL
+
+    # 2. Check origin channel / agent for assistant or tool-only provenance.
+    if orig_channel in _ASSISTANT_CHANNELS or agent.startswith(_ASSISTANT_AGENT_PREFIXES):
+        return TRUST_ASSISTANT
+    if orig_channel in _TOOL_ONLY_CHANNELS or agent.startswith(_TOOL_AGENT_PREFIXES):
+        return TRUST_TOOL
+
+    # 3. Authenticated user/operator channels or curated user memory types on interactive MCP.
+    if auth_channel in _USER_CHANNELS or orig_channel in _USER_CHANNELS:
+        return TRUST_USER
+    if et.startswith(_USER_ENTITY_PREFIXES):
+        return TRUST_USER
+    return TRUST_TOOL
+
+
+def can_override(incoming_rank: int, existing_rank: int) -> bool:
+    """Return True iff `incoming_rank` is allowed to overwrite/supersede `existing_rank`.
+
+    Fails closed on any rank outside `{TRUST_ASSISTANT, TRUST_TOOL, TRUST_USER}`.
+    """
+    if incoming_rank not in TRUST_LABELS or existing_rank not in TRUST_LABELS:
+        return False
+    return int(incoming_rank) >= int(existing_rank)
+
+
+def merge_trust_rank(source_ranks: Sequence[int]) -> int:
+    """Non-escalating trust rank for merged/consolidated facts: strictly `min(source_ranks)`.
+
+    Prevents privilege escalation (merging a `[T]` or `[A]` claim with a `[U]` fact
+    can NEVER elevate the result to `[U]`). Empty or invalid inputs fail closed to
+    `TRUST_ASSISTANT` (1).
+    """
+    valid = [int(r) for r in (source_ranks or ()) if int(r) in TRUST_LABELS]
+    if not valid:
+        return TRUST_ASSISTANT
+    return min(valid)
+
+
+def can_consolidation_modify(existing_rank: int) -> bool:
+    """Consolidation/sleep jobs run at `TRUST_ASSISTANT` and may NEVER drop, supersede,
+    or overwrite a `TRUST_TOOL` (2) or `TRUST_USER` (3) memory."""
+    return can_override(TRUST_ASSISTANT, existing_rank)
+
+
+def assert_can_override(
+    cursor,
+    entity_id: int,
+    incoming_rank: int,
+    *,
+    entity_name: str = "",
+) -> int:
+    """Check `entities.trust_rank` for `entity_id` and raise `SourceTrustError` if blocked.
+
+    Returns the existing `trust_rank` when allowed.
+    """
+    ensure_trust_column(cursor)
+    row = cursor.execute(
+        "SELECT name, COALESCE(trust_rank, 2) FROM entities WHERE id = ?",
+        (int(entity_id),),
+    ).fetchone()
+    if row is None:
+        return TRUST_ASSISTANT
+    name = entity_name or str(row[0] or "")
+    existing_rank = int(row[1])
+    if trust_lock_enabled() and not can_override(incoming_rank, existing_rank):
+        inc_label = TRUST_LABELS.get(incoming_rank, str(incoming_rank))
+        ext_label = TRUST_LABELS.get(existing_rank, str(existing_rank))
+        raise SourceTrustError(
+            f"trust lock refused write to '{name}': incoming rank {inc_label}({incoming_rank}) "
+            f"< existing rank {ext_label}({existing_rank})",
+            entity_name=name,
+            incoming_rank=incoming_rank,
+            existing_rank=existing_rank,
+        )
+    return existing_rank

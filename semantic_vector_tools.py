@@ -405,6 +405,81 @@ def _validity_by_name(db_path, names: list[str]) -> dict[str, dict]:
     return out
 
 
+def _zero_inject_tau_gate() -> float:
+    """Optional global epistemic zero-inject gate (env MEMORY_ZERO_INJECT_TAU_GATE, default 0.0)."""
+    raw = os.environ.get("MEMORY_ZERO_INJECT_TAU_GATE")
+    if raw is None:
+        return 0.0
+    try:
+        return max(0.0, min(1.0, float(raw)))
+    except ValueError:
+        return 0.0
+
+
+def _ring0_candidate_context(
+    db_path, names: list[str]
+) -> tuple[dict[str, str], dict[str, int]]:
+    """Fetch short observation snippets and trust_rank for Ring-0 selection (fail-soft)."""
+    if not names:
+        return {}, {}
+    snippets: dict[str, str] = {}
+    trust_ranks: dict[str, int] = {}
+    try:
+        con = sqlite3.connect(str(db_path), timeout=5.0)
+    except sqlite3.Error:
+        return {}, {}
+    try:
+        cols = {
+            r[1].lower()
+            for r in con.execute("PRAGMA table_xinfo(entities)").fetchall()
+        }
+        has_trust = "trust_rank" in cols
+        has_obs = bool(
+            con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='observations'"
+            ).fetchone()
+        )
+        chunk_json = json.dumps(names[:200])
+        if has_trust:
+            ent_rows = con.execute(
+                "SELECT id, name, trust_rank FROM entities "
+                "WHERE name IN (SELECT value FROM json_each(?))",
+                (chunk_json,),
+            ).fetchall()
+        else:
+            ent_rows = [
+                (r[0], r[1], None)
+                for r in con.execute(
+                    "SELECT id, name FROM entities "
+                    "WHERE name IN (SELECT value FROM json_each(?))",
+                    (chunk_json,),
+                ).fetchall()
+            ]
+        id_to_name: dict[int, str] = {}
+        for eid, ename, tr in ent_rows:
+            id_to_name[int(eid)] = str(ename)
+            if tr is not None:
+                trust_ranks[str(ename)] = int(tr)
+        if has_obs and id_to_name:
+            ids_json = json.dumps(list(id_to_name.keys()))
+            for eid, content in con.execute(
+                "SELECT entity_id, content FROM observations "
+                "WHERE entity_id IN (SELECT value FROM json_each(?)) ORDER BY id ASC",
+                (ids_json,),
+            ).fetchall():
+                nm = id_to_name.get(int(eid))
+                if not nm or not isinstance(content, str):
+                    continue
+                prev = snippets.get(nm, "")
+                if len(prev) < 400:
+                    snippets[nm] = (f"{prev} {content}".strip())[:400]
+    except sqlite3.Error:
+        pass
+    finally:
+        con.close()
+    return snippets, trust_ranks
+
+
 async def fused_recall_json(
     db_path,
     query: str,
@@ -414,6 +489,9 @@ async def fused_recall_json(
     search_nodes_fn=None,
     include_superseded: bool = False,
     deep_rerank: bool = False,
+    token_budget: int | None = None,
+    zero_inject_threshold: float | None = None,
+    diversify: bool = True,
 ) -> str:
     """Dense + lexical retrieval fused by RRF, with a curated-type prior and
     validity filtering. Degrades to whichever path works and says so.
@@ -536,13 +614,16 @@ async def fused_recall_json(
     candidate_pool = [t[2] for t in kept[:pool_limit]]
 
     # Layer 1 (gated Head B OWM reranking + Head A S3 1-hop graph expansion) + Layer 2
-    # (strict k=1 distilled_strategy). Strictly post-gate (runs after ACL, scope, suppression,
-    # and validity filters). Preserves `rrf_score` verbatim; fail-open with explicit status.
+    # (strict k=1 distilled_strategy) + Ring-0 (Woodbury Log-Det diversification +
+    # Epistemic Facility Location / token budgeting). Strictly post-gate (runs after ACL,
+    # scope, suppression, and validity filters). Preserves `rrf_score` verbatim; fail-open.
     neural_routing: dict = {"rerank_active": False, "reason": "not_run"}
     deep_rerank_meta: dict | None = None
+    ring0_selection: dict | None = None
     distilled_strategy: dict | None = None
     living_pages_hits: list[dict] = []
     graph_neighbors: list[dict] = []
+    reranked_pool = list(candidate_pool)
     try:
         from neural_controller.live_serving import (
             _fetch_snippets_by_name,
@@ -573,8 +654,39 @@ async def fused_recall_json(
                 max_candidates=10,
             )
             reranked_pool = deep_reordered + reranked_pool[len(pool_for_deep) :]
-        results = reranked_pool[: max(0, limit)]
-        if viewer_agent is None:
+
+        # Ring-0 selection: Woodbury Log-Det diversification + Epistemic Facility Location.
+        eff_zero_gate = (
+            float(zero_inject_threshold)
+            if zero_inject_threshold is not None
+            else _zero_inject_tau_gate()
+        )
+        try:
+            from ring0_selector import select_recall_candidates
+
+            pool_names = [str(it.get("name") or "") for it in reranked_pool]
+            r0_snips, r0_trust = await asyncio.to_thread(
+                _ring0_candidate_context, db_path, pool_names
+            )
+            created_map = {
+                nm: validity.get(nm, {}).get("created_at") for nm in pool_names
+            }
+            results, ring0_selection = await asyncio.to_thread(
+                select_recall_candidates,
+                reranked_pool,
+                limit=limit,
+                snippets=r0_snips,
+                trust_ranks_by_name=r0_trust,
+                created_at_by_name=created_map,
+                diversify=diversify,
+                token_budget=token_budget,
+                zero_inject_threshold=eff_zero_gate,
+            )
+        except Exception as _r0_exc:
+            logger.warning("semantic_recall: ring0 selection skipped (%s)", _r0_exc)
+            results = reranked_pool[: max(0, limit)]
+
+        if viewer_agent is None and not (ring0_selection and ring0_selection.get("zero_inject")):
             distilled_strategy = await asyncio.to_thread(
                 lookup_top1_strategy, db_path, query, scope=scope
             )
@@ -636,6 +748,8 @@ async def fused_recall_json(
     }
     if deep_rerank_meta is not None:
         out["deep_rerank"] = deep_rerank_meta
+    if ring0_selection is not None:
+        out["ring0_selection"] = ring0_selection
     if graph_neighbors:
         out["graph_neighbors"] = graph_neighbors
     if distilled_strategy is not None:
@@ -660,9 +774,14 @@ def register_semantic_vector_tools(app, db_path, search_nodes_fn=None):
         scope: str | None = None,
         include_superseded: bool = False,
         deep_rerank: bool = False,
+        token_budget: int | None = None,
+        zero_inject_threshold: float | None = None,
+        diversify: bool = True,
     ) -> str:
         """Memory recall by meaning AND wording: dense vector search fused with
-        lexical (FTS5) search by Reciprocal Rank Fusion (k=60).
+        lexical (FTS5) search by Reciprocal Rank Fusion (k=60), followed by
+        Ring-0 Woodbury Log-Det diversification and optional Epistemic Facility
+        Location token-budget selection.
 
         Dense half: the query is embedded with the cluster embedding model
         (embeddinggemma, 768d; local ollama first, then the LAN host) and matched
@@ -691,13 +810,21 @@ def register_semantic_vector_tools(app, db_path, search_nodes_fn=None):
             deep_rerank: Optional single-pass SystemOne neural reranking (default
                 False; uses local `nemotron-3.5-decision:latest` `/v1/systemone`
                 when installed, fail-soft otherwise).
+            token_budget: Optional token cap for Ring-0 density-normalized
+                Facility Location selection (e.g. 640). None disables token cap.
+            zero_inject_threshold: Optional Stage-1 epistemic abstention gate on
+                calibrated [0, 1] similarity (e.g. 0.15). Returns empty results
+                with `ring0_selection.zero_inject=true` when top-1 similarity is
+                below threshold. Defaults to env MEMORY_ZERO_INJECT_TAU_GATE (0.0).
+            diversify: Enable Ring-0 Woodbury Log-Det diversification when the
+                candidate pool exceeds `limit` (default True).
 
         Returns:
             JSON string: {query, count, confidence, low_confidence, mode, fusion,
                           embedder?, degraded?, excluded_invalid, deep_rerank?,
-                          results: [{name, entity_type, score, rrf_score,
-                                     lexical_rank, dense_rank, deep_rerank_p?,
-                                     superseded_by?, valid_until?}]}
+                          ring0_selection?, results: [{name, entity_type, score,
+                          rrf_score, lexical_rank, dense_rank, deep_rerank_p?,
+                          superseded_by?, valid_until?}]}
         """
         return await fused_recall_json(
             db_path,
@@ -708,4 +835,7 @@ def register_semantic_vector_tools(app, db_path, search_nodes_fn=None):
             search_nodes_fn=search_nodes_fn,
             include_superseded=include_superseded,
             deep_rerank=deep_rerank,
+            token_budget=token_budget,
+            zero_inject_threshold=zero_inject_threshold,
+            diversify=diversify,
         )
