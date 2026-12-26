@@ -82,7 +82,7 @@ result = mcp__enhanced-memory__resolve_conflict(
 
 ### Test 4: Verify in Database
 ```bash
-sqlite3 /Users/marc/.claude/enhanced_memories/memory.db <<EOF
+sqlite3 ~/.claude/enhanced_memories/memory.db <<EOF
 -- Check auto-extracted entities
 SELECT COUNT(*) FROM entities WHERE source_session = 'post-restart-test-001';
 
@@ -124,5 +124,5 @@ EOF
 
 4. Verify database schema:
    ```bash
-   sqlite3 /Users/marc/.claude/enhanced_memories/memory.db "PRAGMA table_info(conflicts)"
+   sqlite3 ~/.claude/enhanced_memories/memory.db "PRAGMA table_info(conflicts)"
    ```

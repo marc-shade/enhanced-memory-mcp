@@ -1,34 +1,54 @@
-# Enhanced Memory MCP Server
+<p align="center">
+  <img src="assets/elephant-logo.png" alt="Enhanced Memory MCP Logo" width="180" />
+</p>
 
-[![MCP](https://img.shields.io/badge/MCP-Compatible-blue)](https://modelcontextprotocol.io)
-[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-green)](https://python.org)
-[![License](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
-[![Tools](https://img.shields.io/badge/MCP_Tools-186_core-informational)]()
+<h1 align="center">Enhanced Memory MCP Server</h1>
 
-Persistent, searchable memory for AI agents, over the
+<p align="center">
+  <a href="https://modelcontextprotocol.io"><img src="https://img.shields.io/badge/MCP-Compatible-blue" alt="MCP Compatible" /></a>
+  <a href="https://python.org"><img src="https://img.shields.io/badge/Python-3.11%2B-green" alt="Python 3.11+" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow" alt="MIT License" /></a>
+  <img src="https://img.shields.io/badge/MCP_Tools-212_measured-informational" alt="212 MCP Tools Measured" />
+</p>
+
+Persistent, searchable, neural-augmented memory for AI agents over the
 [Model Context Protocol](https://modelcontextprotocol.io/). Entities and their
-observations live in a compressed SQLite database with checksums and version
-history; a tiered store and a multi-strategy retrieval pipeline sit on top; and
-the whole thing is exposed to your client as MCP tools.
+observations live in a JSON+zlib compressed SQLite database with checksums,
+write-time secret scrubbing, provenance tracking, and version history. A
+4-layer retrieval and neural consolidation stack sits on top, exposed to your
+client as MCP tools.
 
-How many tools depends on what you installed, and the difference is not a bug:
-a tool whose backend is missing is not registered at all. A core install
-(`requirements.txt`) registers 186; adding the optional backends
-(`requirements-optional.txt`) brings it to 204. If you counted 186 after a
-plain `pip install -r requirements.txt`, nothing is broken.
+How many tools register depends on what you installed, and the difference is
+not a bug: a tool whose backend is missing is skipped with a logged warning.
+Measured on 2026-12-26 over live stdio (`setup/lib/mcp_stdio_probe.py`) with
+`AGENTIC_SYSTEM_PATH` unset and optional backends installed (Python 3.14.6,
+`fastmcp==2.14.1`, `mcp==1.25.0`, default `frontdoor` surface): **212 tools**.
+Core-only installs (`requirements.txt` alone) register fewer tools because
+optional Qdrant/sentence-transformers/NMF groups log a skip reason. Exporting
+`AGENTIC_SYSTEM_PATH` to a checkout containing `scripts/graph-rag.py` adds the
+7 external [GraphRAG](#graphrag-is-optional-and-external) tools. Always unset
+`AGENTIC_SYSTEM_PATH` before re-measuring standalone counts.
 
-Both figures were measured on Python 3.11.11 through `tools/list` over stdio,
-with `AGENTIC_SYSTEM_PATH` unset. That last condition is not pedantry. If that
-variable points at the separate system described under
-[GraphRAG](#graphrag-is-optional-and-external), seven more tools register and
-you get 193 and 211 instead. Earlier drafts of this file said 188 and 206
-because they were measured on machines that had it exported, and two of us
-reproduced the same wrong number without noticing we shared the cause. Unset it
-before you re-measure.
+Everything core runs locally with no cloud API keys and no network required.
+Contextual enrichment uses local Ollama (or an explicit template fallback that
+identifies itself). The optional vector stack (Qdrant plus Ollama) upgrades
+recall from FTS5 lexical search to fused dense + lexical Reciprocal Rank
+Fusion (`k=60`), and every optional layer degrades gracefully with explicit
+status fields rather than silent empty results.
 
-Everything core runs locally with no API keys and no network. The optional
-vector stack (Qdrant plus ollama) upgrades recall from keyword matching to
-meaning-based, and its absence degrades gracefully rather than breaking.
+## 4-Layer Architecture
+
+Enhanced Memory combines deterministic storage with continual neural retrieval
+and consolidation layers:
+
+| Layer | Role | Modules & Key Tools | Status |
+|---|---|---|---|
+| **Layer 0: Deterministic Spine & Hygiene** | Single-owner SQLite WAL daemon (`0600` socket), JSON+zlib payloads (`payload_codec.py`), FTS5 + Qdrant RRF (`semantic_recall`, `hybrid_recall`), write-time `secret_scrubber.py`, near-duplicate `write_gate.py`, `memory_sanitization.py`, `temporal_query.py`, drift-free `living_pages.py` (`living_page_*`), `goal_outcomes.py`, `mcp_hygiene.py`, `ops/memory_injection_guard.py`. | `memory_db_service.py`, `server.py`, `semantic_vector_tools.py`, `hybrid_recall_tools.py`, `knowledge_wiki_tools.py`, `living_pages.py`, `mcp_hygiene.py` | Production |
+| **Layer 1: Online Neural Controller (OWM + CDP)** | Continual Orthogonal Weight Modification (OWM) + Context-Dependent Processing (CDP) for post-gate reranking (Head B), 4-substrate routing (Head A), and write-surprise scoring (Head C). Runs strictly after ACL, scope, suppression, and validity filters; fail-open with explicit `neural_routing` metadata. | `neural_controller/owm_cdp.py`, `controller.py`, `live_serving.py`, `shadow_daemon.py` | Active (post-gate, fail-open) |
+| **Layer 2: Offline RLM Distiller & Deep Scan** | Bounded depth=1 Recursive Language Model (RLM) procedural strategy distillation (`distilled_strategies`, `search_distilled_strategies`), cross-corpus `memory_deep_scan` (hard cap 20 local Ollama subcalls, `0600` export, no `exec`/`eval`), and opt-in single-pass `deep_rerank` (`systemone_client.py`). | `neural_controller/rlm_distiller.py`, `deep_scan.py`, `systemone_client.py` | Active |
+| **Layer 3: SDFT Continual Consolidation** | Hydra-managed on-policy Self-Distillation Fine-Tuning (SDFT) + Norm-Layer Weight-Space Sampling (WSS) for Apple Silicon MLX and Linux CUDA NF4, frozen SHA-256 pinned 4-gate evaluator (`eval_gates_v2.py` with `detect_repetition_loop_v2`), and fail-closed `adapter_registry.py` / `adapter_serving.py`. | `neural_controller/layer3/` (`train_mlx_hydra.py`, `train_cuda_hydra.py`, `eval_gates_v2.py`, `adapter_registry.py`, `consolidate_runner.py`) | Experimental (fail-closed; `active_adapter_id = None` until all 4 frozen gates pass) |
+
+Research audits and architecture papers live under [`docs/research/`](docs/research/papers/INDEX.md), including [`NEURAL_MEMORY_GAP_ANALYSIS_AND_AUDIT_2026-12-19.md`](docs/research/NEURAL_MEMORY_GAP_ANALYSIS_AND_AUDIT_2026-12-19.md) and [`FWEM_REPO_SCOUT_EVAL_2026-12-23.md`](docs/research/FWEM_REPO_SCOUT_EVAL_2026-12-23.md).
 
 ## The one thing to know first
 
@@ -86,7 +106,7 @@ is empty rather than deaf. `./healthcheck.sh` exists to tell the two apart.
 - git, and disk for the virtualenv. Measured on macOS arm64 with Python 3.11:
   **83 MB** for a core install, **964 MB** with the optional backends, since
   those pull sentence-transformers and torch. On Linux x86_64 the core figure
-  is **131 MB** (measured in a python:3.11-slim container) — the wheels differ
+  is **131 MB** (measured in a python:3.11-slim container) - the wheels differ
   by platform, so expect the number to move with yours. The checkout itself
   is 5 MB.
 - Optional: podman or docker, if you want the container path or a local Qdrant.
@@ -98,8 +118,8 @@ No sudo is required at any point. Nothing is installed system wide.
 
 Read this before step 2 below if this machine might already have one: an older
 checkout, a second clone, a service you installed months ago. By default every
-install wants the same two things — the socket `/tmp/memory-db.sock` and the
-database `~/.claude/enhanced_memories/memory.db` — and they cannot be shared.
+install wants the same two things - the socket `/tmp/memory-db.sock` and the
+database `~/.claude/enhanced_memories/memory.db` - and they cannot be shared.
 
 Check first:
 
@@ -112,7 +132,7 @@ pgrep -af memory_db_service.py
 Anything listed means an install is live. Starting a second daemon on an
 occupied socket is refused: it exits nonzero and prints the socket path and the
 database the answering daemon is using, rather than taking the socket over.
-That is a guard, not coexistence — the second daemon does not run at all.
+That is a guard, not coexistence - the second daemon does not run at all.
 
 To run two installs side by side, give this one its own everything in `.env`:
 
@@ -205,7 +225,7 @@ Configuration is environment variables. `setup/setup.sh` writes a `.env` from
 [`.env.example`](.env.example), which documents every setting inline. **Editing
 `.env` is the persistent mechanism**: the copy happens only when `.env` does not
 exist, so your edits survive every re-run of the installer (and, for the same
-reason, a new release's defaults do not arrive on their own — compare the two
+reason, a new release's defaults do not arrive on their own - compare the two
 files after an upgrade). A variable already set in your environment beats the
 file for that one invocation:
 
@@ -226,14 +246,25 @@ MEMORY_DB_SOCKET_PATH=/tmp/other.sock ./healthcheck.sh
 | `ENHANCED_MEMORY_SURFACE` | `frontdoor` | `frontdoor` registers every tool and marks five as always-loaded (`search_nodes`, `semantic_recall`, `create_entities`, `get_memory_status`, `execute_code`), leaving the rest for the client's tool search; `consolidated` exposes 7 and hides the rest behind one dispatcher; `full` registers everything and marks nothing. |
 | `MEMORY_PROFILE` | `full` | `minimal` skips the optional integrations and starts faster. |
 | `MEMORY_QDRANT_URL` | `http://localhost:6333` | Optional vector store. |
-| `MEMORY_OLLAMA_URL` | `http://127.0.0.1:11434` | Optional embedding provider. |
+| `MEMORY_OLLAMA_URL` | `http://127.0.0.1:11434` | Optional embedding provider (also used as LAN fallback when `MEMORY_EMBED_LAN_URL` is unset and differs from local). |
+| `MEMORY_EMBED_LOCAL_URL` | `http://127.0.0.1:11434` | Primary local Ollama endpoint for `embed_with_fallback`. |
+| `MEMORY_EMBED_LAN_URL` | (unset) | Optional secondary Ollama endpoint tried only if local fails (same model enforced). |
 | `MEMORY_EMBED_MODEL` | `embeddinggemma` | Embedding model to pull and use. |
-| `ENRICHMENT_OLLAMA_URL` | `http://127.0.0.1:11434` | Optional. ollama daemon used to write the one `[Context: ...]` observation `create_entities` prepends to each new entity. Unreachable or missing model means the entity still stores, with a template prefix instead; the response's `contextual_enrichment.backend` says `ollama` or `template` for that call. |
-| `ENRICHMENT_OLLAMA_MODEL` | `gemma4:e4b-it-q8_0` | Model for that prefix. Any instruct model works; `ollama pull` it first or every call falls back to the template. |
+| `ENRICHMENT_OLLAMA_URL` | `http://127.0.0.1:11434` | Optional Ollama daemon for the `[Context: ...]` prefix on `create_entities`. Unreachable or missing model falls back to an explicit template prefix reported via `contextual_enrichment.backend`. |
+| `ENRICHMENT_OLLAMA_MODEL` | `gemma4:e4b-it-q8_0` | Model for contextual enrichment prefixes (`ollama pull` it first). |
+| `ENRICHMENT_OLLAMA_TIMEOUT_S` | `120` | Seconds to wait for one contextual prefix call (covers cold model load). |
+| `MEMORY_WRITE_ENRICH_WAIT_S` | `1.0` | Max seconds `create_entities` waits for background indexing/enrichment before returning `{"status": "scheduled", "background": true}`. |
+| `ENHANCED_MEMORY_SECRET_ACTION` | `redact` | Write-time secret defense mode (`redact`, `block`, or `off`) in `secret_scrubber.py`. |
+| `ENHANCED_MEMORY_LEGACY_PICKLE` | `1` | Allows reading legacy zlib+pickle rows through a no-globals unpickler (`payload_codec.py`). Set `0` after running `migrations/reencode_legacy_pickle.py`. |
+| `MEMORY_CURATED_BOOST` | `0.10` | Fused RRF tie-break multiplier for curated `auto_memory/*` entities (`0` disables). |
+| `MEMORY_AUTO_TYPE_WEIGHT` | `0.6` | Fused RRF multiplier for auto-generated `reasoning_lesson*` entities (`1.0` disables). |
+| `MEMORY_TEMPORAL_BOOST` | `0.15` | Optional temporal overlap boost in `semantic_recall` when `text2date` parses date ranges. |
+| `EM_DEEP_SCAN_DIR` | `~/work-tmp/em-deep-scan` | Private `0600` export directory for `memory_deep_scan`. |
+| `EM_NEURAL_STATE_DIR` | `~/.local/state/enhanced-memory/neural_controller` | State directory for Layer 1 checkpoints and Layer 3 `layer3_registry.json`. |
 | `MEMORY_LOW_CONF_THRESHOLD` | `0.50` | Score under which a result is flagged low confidence. |
-| `MEMORY_TOOL_REGISTRY_FILE` | (unset) | JSON file declaring which *other* MCP servers code inside `execute_code` may call. Unset means none are declared, which is the honest default for a package that cannot know what your machine runs. |
+| `MEMORY_TOOL_REGISTRY_FILE` | (unset) | JSON file declaring which *other* MCP servers code inside `execute_code` may call. Unset means none are declared. |
 | `MEMORY_LOG_STDERR` | `1` | Send `WARNING` and above to stderr as well as the log file, so skipped tool groups are visible. Set `0` if your MCP client treats stderr as errors. |
-| `AGENTIC_SYSTEM_PATH` | (unset) | Only enables GraphRAG, whose implementation is not shipped here. Setting it takes the tool count from 186 to 193, or 204 to 211 with the optional backends. |
+| `AGENTIC_SYSTEM_PATH` | (unset) | Only enables external GraphRAG (+7 tools) when pointing at a checkout containing `scripts/graph-rag.py`. Leave unset for standalone measurements. |
 | `EXPECTED_TOOL_COUNT` | (unset) | Pins the tool count `./healthcheck.sh` requires. |
 
 `ENHANCED_MEMORY_SURFACE` and `MEMORY_PROFILE` both change how many tools
@@ -292,7 +323,7 @@ WITH_OPTIONAL=1 podman-compose --profile qdrant up     # with a USABLE vector st
 ```
 
 **`WITH_OPTIONAL=1` is load-bearing on the qdrant profile.** The default image
-installs `requirements.txt` only, which does not include `qdrant-client` — so
+installs `requirements.txt` only, which does not include `qdrant-client` - so
 `--profile qdrant` without it gives you a healthy, reachable, entirely unused
 Qdrant: the healthcheck reports the service reachable (true) while the server
 logs "qdrant-client not installed - vector search disabled" and every search
@@ -419,7 +450,7 @@ python3 comprehensive_test.py    # the functional suite (needs the daemon runnin
 ```
 
 A third, developer-facing suite lives under `tests/` and needs
-`pip install -r dev-requirements.txt` first — pytest deliberately ships in no
+`pip install -r dev-requirements.txt` first - pytest deliberately ships in no
 runtime requirements file, and the two gates above run on the stdlib alone.
 
 Judge `comprehensive_test.py` by its exit code, not by a pass count. The number
@@ -528,7 +559,7 @@ restart both processes.
 ### Content queries return zero while name queries work
 
 Since `e9ca30c` this cannot happen silently: when search cannot see
-observation content, the response says so —
+observation content, the response says so  - 
 
 ```json
 {"count": 0, "results": [], "degraded": "name-only (observations_fts missing)"}
@@ -546,11 +577,11 @@ Fixed in `e9ca30c`: `create_entities` skips observations whose exact content
 already exists for that entity and reports the skips as
 `observations_deduped` in its response, so repeated seed imports are
 idempotent. Genuinely new observations still append. Duplicates created by
-re-imports from before the fix are not deleted for you — issue #8 has the
+re-imports from before the fix are not deleted for you - issue #8 has the
 one-time cleanup SQL.
 
 **Re-worded** re-imports (the same seed file lightly edited) are detected
-too, via deterministic simhash — no LLM involved. By default they are
+too, via deterministic simhash - no LLM involved. By default they are
 **stored and reported** in a `near_duplicates` response field naming which
 existing row each one resembles: a correction ("62Gi" → "125Gi") is
 indistinguishable from a reword at this layer, and a memory store must never
@@ -588,7 +619,7 @@ after 30 seconds, and prints the tail of the error log.
 
 A killed daemon left the file behind. Start the daemon again and it removes the
 file itself, logging `removed stale socket <path>`; the launcher does the same
-before it execs. Do not delete a socket file by hand as a habit — a file that is
+before it execs. Do not delete a socket file by hand as a habit - a file that is
 still being served looks exactly like a stale one, and removing it cuts off
 every client of the daemon that owns it.
 
@@ -597,7 +628,7 @@ every client of the daemon that owns it.
 Working as intended: something else is answering on that socket path. The
 message names the socket and, when the other daemon replies to a status
 request, the database it holds. Either stop that daemon, or give this one its
-own `MEMORY_DB_SOCKET_PATH` **and** `ENHANCED_MEMORY_DIR` — see
+own `MEMORY_DB_SOCKET_PATH` **and** `ENHANCED_MEMORY_DIR` - see
 [Already running an enhanced-memory system?](#already-running-an-enhanced-memory-system).
 
 ### The MCP client fails at the handshake with a JSON parse error

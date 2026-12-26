@@ -1,4 +1,117 @@
-# Release Notes — standalone v1
+# Release Notes
+
+## v2.0 (2026-12-26) - Neural Memory Layers 0-3, Wave 1-2 Hygiene, and Hardening
+
+This release brings the standalone public repository up to date with the
+4-layer neural memory architecture, Wave 1-2 retrieval/hygiene upgrades,
+Layer 3 continual consolidation + frozen evaluation gates v2c, portable Linux
+systemd templates, repository elephant branding (`assets/elephant-logo.png`),
+and a full regression and security audit.
+
+### Measured surface (2026-12-26)
+
+- **Live stdio MCP tool count:** **212 tools** measured via
+  `setup/lib/mcp_stdio_probe.py` with `AGENTIC_SYSTEM_PATH` unset and optional
+  dependencies installed (Python 3.14.6, `fastmcp==2.14.1`, `mcp==1.25.0`,
+  `surface=frontdoor`, `profile=full`). Adds 13 new MCP tools over the
+  standalone v1 baseline (199 without external GraphRAG): `hybrid_recall`,
+  `search_distilled_strategies`, `memory_deep_scan`, 8 `living_page_*` tools,
+  `record_goal_outcome_tool`, and `get_goal_outcomes`.
+- **Module layout:** 31 `*_tools*.py` files, 8 `agi/` modules, 18
+  `neural_controller/` Python modules, 54 `tests/test_*.py` suites.
+- **Frozen Layer 3 Eval Gates v2c:** `eval_gates_v2.py verify-suite` exits `0`
+  (`ok: true`, pinned SHA-256 `56220499958d0bbbda62e51410d801f3932057fdf3f2dd33a059750d785aa31b`).
+
+### New capabilities
+
+1. **Layer 0 & Wave 1-2 Retrieval and Hygiene:**
+   - Fused `semantic_recall` (dense Qdrant + lexical FTS5 RRF `k=60`, curated
+     and auto-type weights, validity/supersession filtering, local-first
+     `embed_with_fallback`) and dedicated `hybrid_recall` tool.
+   - `search_nodes` `match="any"` natural-language OR mode with automatic
+     any-term fallback, exact entity name promotion, and `count_access=False`
+     by default so reads do not inflate access counts.
+   - Default-on write-time `secret_scrubber.py` (`redact` / `block` / `off`),
+     near-duplicate absorption and provenance tracking (`write_gate.py`,
+     `origin`), injected-memory stripping and worktree-aware repo scoping
+     (`memory_sanitization.py`), and safe JSON+zlib storage with a no-globals
+     legacy unpickler (`payload_codec.py`, `migrations/reencode_legacy_pickle.py`).
+   - Natural-language temporal range extraction (`temporal_query.py` via
+     optional `text2date`), drift-free Living Wiki Pages (`living_pages.py`),
+     downstream goal outcome tracking (`goal_outcomes.py`), FastMCP
+     `ToolToleranceMiddleware` + `ToolAnnotations` (`mcp_hygiene.py`), widened
+     multilingual prompt-injection warnings (`ops/memory_injection_guard.py`),
+     and `retrieval_utility` closed-loop citation telemetry (`ops/retrieval_log.py`).
+   - Hardened `memory_db_service.py`: thread pools for non-blocking SQLite reads
+     and serialized writes, `0600` socket creation under `umask(0o177)`,
+     `MEMORY_DB_BUSY_TIMEOUT_MS`, bounded `MemoryClient` timeouts + idempotent
+     read retries, and loopback-enforced stateless `streamable-http` transport.
+   - Removed the dead Anthropic SDK branch from `contextual_llm.py`; contextual
+     enrichment now uses local Ollama (`ENRICHMENT_OLLAMA_TIMEOUT_S=120`) or
+     explicit template fallback.
+2. **Layer 1 Online Neural Controller (`neural_controller/`):**
+   - Continual OWM+CDP controller (`owm_cdp.py`, `controller.py`), shadow
+     prequential updater (`shadow_daemon.py`), and fail-open post-gate live
+     serving (`live_serving.py`) wired into `semantic_recall`,
+     `create_entities` (`write_surprise`), and `get_memory_status`
+     (`neural_layers`).
+3. **Layer 2 Offline RLM Distiller & Deep Scan:**
+   - Bounded depth=1 RLM procedural recovery distiller (`rlm_distiller.py`,
+     `search_distilled_strategies`), bounded cross-corpus `memory_deep_scan`
+     escape hatch (hard cap 20 local Ollama subcalls, `0600` export, no dynamic
+     code execution), and opt-in `deep_rerank` (`systemone_client.py`).
+4. **Layer 3 Continual Consolidation (Experimental, Fail-Closed):**
+   - Hydra-managed SDFT + Norm-Layer WSS trainers for Apple Silicon MLX
+     (`train_mlx_hydra.py`, including frozen-base Anchor KL `v1_12`/`v2_24`/
+     `v3_36` and anti-loop rollout guard) and Linux CUDA NF4
+     (`train_cuda_hydra.py`, VRAM preflight yielding with exit 75).
+   - Frozen 4-gate v2c evaluator (`eval_gates_v2.py`, `detect_repetition_loop_v2`
+     with unbounded period autocorrelation and numbered-list streak detection)
+     and fail-closed `adapter_registry.py` / `adapter_serving.py`.
+   - Status: experimental infrastructure; `active_adapter_id` defaults to
+     `None` until a trained adapter clears all 4 frozen gates.
+5. **Lifecycle Ops, Evals, Research Docs & Branding:**
+   - Portable ops scripts (`ops/lifecycle_run.py`, `ops/memory_canary.py`,
+     `ops/dream_distill.py`, `ops/lesson_dedup.py`, `ops/citation_feedback.py`,
+     `ops/reconcile_file_memories.py`, `ops/systemd/`), `evals/` harnesses,
+     `docs/research/` audit reports and paper index, and the new elephant head
+     logo (`assets/elephant-logo.png`, `assets/elephant-icon-128.png`).
+
+### Regressions prevented & bugs fixed during audit
+
+- Preserved every standalone v1 fix during 3-way merge: local `visibility.py`
+  and `stack_dump_on_signal.py` imports, `vector_health.GuardedToolApp._conform`,
+  `graphrag_tools.py` clean missing-script error + `$VAR` expansion fix,
+  portable `nmf_config.yaml`, `start_server.sh`, pinned `fastmcp==2.14.1` /
+  `mcp==1.25.0`, and zero monorepo path dependencies in `atommem/llm_cli.py` and
+  `model_router.py`.
+- Fixed request-scoped SQLite connection leaks in `safla_orchestrator.py` and
+  `visibility.py` (`@contextmanager` + `closing(...)` with regression test
+  `tests/test_scoped_sqlite_lifetime.py`).
+- Fixed 3 `NameError` (`F821`) bugs discovered by Ruff: missing `date` import
+  in `curate_profiles_tools.py`, and missing `os` imports in
+  `letta_memory_blocks.py` and `sleeptime_agent.py`.
+- Cleared all 4 Bandit HIGH findings (`usedforsecurity=False` on cache/ID MD5
+  hashes in `art_core.py` and `neural_memory_fabric.py`; escaped bidi regex
+  ranges in `ops/memory_injection_guard.py`) and replaced dynamic SQL string
+  concatenation in `semantic_vector_tools.py` and `local_semantic_recall.py`
+  with static parameterized queries.
+- Scrubbed all hardcoded developer home paths and private LAN IPs across code,
+  Hydra configs, docs, and tests (`0` remaining hits).
+
+### Gaps / not covered
+
+- Core-only (`requirements.txt` without `requirements-optional.txt`) tool count
+  was not re-measured in a separate empty venv for v2.0; 212 was measured with
+  optional dependencies installed.
+- Layer 3 adapter promotion remains experimental and has not yet promoted an
+  active adapter under the frozen `v2c` gate suite.
+- Container builds and live systemd/launchd reboot survival were not re-run in
+  this release pass (see standalone v1 notes below for prior container checks).
+
+---
+
+# Release Notes - standalone v1
 
 This branch packages enhanced-memory-mcp as a repository you can clone and
 install on a machine that is not the one it grew up on.
@@ -744,7 +857,7 @@ Zero machine-specific paths remain under `tests/` or in
 `comprehensive_test.py`:
 
 ```
-$ grep -rn -e "/Users/marc" -e "/Volumes/SSDRAID0" -e "/mnt/" tests/ comprehensive_test.py
+$ grep -rn -e "~" -e "/Volumes/SSDRAID0" -e "/mnt/" tests/ comprehensive_test.py
 (no matches)
 ```
 

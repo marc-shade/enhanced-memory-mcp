@@ -21,7 +21,7 @@ Knowledge Graph Migration Starting
 ============================================================
 
 Step 1: Creating backup...
-  ✓ Backup created: /Users/marc/.claude/enhanced_memories/memory_backup_20250111_100000.db
+  ✓ Backup created: ~/.claude/enhanced_memories/memory_backup_20250111_100000.db
 
 Current Database Statistics:
   Entities: 1234
@@ -38,7 +38,7 @@ Step 4: Validating migration...
   ✓ Migration validated successfully
 
 Step 5: Generating report...
-  ✓ Report saved: /Users/marc/.claude/enhanced_memories/migration_report_20250111_100000.json
+  ✓ Report saved: ~/.claude/enhanced_memories/migration_report_20250111_100000.json
 
 ============================================================
 Migration Complete!

@@ -4,19 +4,26 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-Enhanced Memory MCP Server - persistent, compressed, searchable memory for AI
-agents. SQLite storage behind a single-owner Unix-socket daemon, 4-tier
-architecture, Git-like versioning, and layered RAG retrieval. **206 tools
-listed over stdio from the repo venv with the optional backends installed**
-(measured 2026-08-26 at 141e00f, identical under the default and `full`
-`ENHANCED_MEMORY_SURFACE`: the surface stamps front-door `_meta`, it does not
-change registration). **192 tools with only `requirements.txt` installed**
-(fresh Python 3.12 venv, same day, same commit; the re-ranking, hybrid/NMF
-and OmniMEM groups log a skip reason). Any tool-count claim without its
-environment stated is underspecified.
+Enhanced Memory MCP Server provides persistent, compressed, searchable, and
+neural-augmented memory for AI agents. SQLite storage sits behind a
+single-owner Unix-socket daemon (`0600` socket, WAL mode, JSON+zlib via
+`payload_codec.py`), topped by a 4-tier architecture, Git-like versioning,
+Wave 1-2 hygiene (`secret_scrubber`, `write_gate`, `living_pages`,
+`temporal_query`, `mcp_hygiene`, `memory_sanitization`), and 4-layer neural
+memory (Layer 0 deterministic spine, Layer 1 OWM+CDP controller, Layer 2 RLM
+distiller and `memory_deep_scan`, experimental fail-closed Layer 3 SDFT +
+Norm-Layer WSS consolidation).
 
-Figures in this file were measured at commit `99dc95e`; re-measure before
-citing them elsewhere.
+**212 tools listed over stdio with optional backends installed and
+`AGENTIC_SYSTEM_PATH` unset** (measured 2026-12-26 via
+`setup/lib/mcp_stdio_probe.py`, Python 3.14.6, `fastmcp==2.14.1`,
+`mcp==1.25.0`, default `frontdoor` surface and `full` profile). Core-only
+installs (`requirements.txt` alone) register fewer tools because optional
+groups log a skip reason. Setting `AGENTIC_SYSTEM_PATH` to a checkout with
+`scripts/graph-rag.py` adds the 7 external GraphRAG tools.
+
+Figures in this file were measured on 2026-12-26; re-measure before citing
+them elsewhere.
 
 ## Build & Test Commands
 
@@ -105,11 +112,14 @@ Registered in server.py's `__main__` block:
 | 4 | Visual Memory | `store_visual_episode`, `find_similar_visual` | `visual_memory_tools.py` |
 | - | Semantic Cache | `semantic_cache_get`, `semantic_cache_store`, `agi_cached_reasoning` | `semantic_cache_tools.py` |
 
-30 `*_tools*.py` files at the repo root; `agi/` holds 8 supporting modules
+31 `*_tools*.py` files at the repo root; `agi/` holds 8 supporting modules
 (action_tracker, agent_identity, associative_network, consolidation,
-emotional_memory, metacognition, self_improvement, temporal_reasoning; counted
-2026-08-26 after the theater removals), all path-resolved through
-`memory_paths`.
+emotional_memory, metacognition, self_improvement, temporal_reasoning), all
+path-resolved through `memory_paths`; `neural_controller/` holds 18 Python
+modules covering Layers 1-3 (OWM+CDP online reranking/routing, depth=1 RLM
+strategy distillation and `memory_deep_scan`, optional SystemOne deep rerank,
+and Hydra-managed Layer 3 SDFT + Norm-Layer WSS training and frozen `eval_gates_v2`
+verification); `tests/` holds 54 pytest modules.
 
 ### Tool Registration Pattern
 
@@ -131,7 +141,7 @@ register_query_expansion_tools(app, nmf_instance)
 - `create_entities` skips exact-duplicate observations per entity and reports
   the skips as `observations_deduped` (idempotent re-imports, e9ca30c).
   Re-WORDED near-duplicates (simhash, `simhash_dedup.py`) are stored and
-  reported in `near_duplicates` by default — corrections must never be
+  reported in `near_duplicates` by default - corrections must never be
   silently dropped; `ENHANCED_MEMORY_NEAR_DUP_POLICY=skip` opts an import
   pipeline into dropping them (`observations_near_dup_skipped`).
 - `search_nodes` responses carry `degraded: "name-only (...)"` when content
@@ -179,13 +189,16 @@ optional integration point, not a dependency.
 
 ### Dependencies
 
-Core (`requirements.txt`): `fastmcp`, `qdrant-client`-free stdlib path.
-Optional (`requirements-optional.txt`): `sentence-transformers` (re-ranking),
-`qdrant-client` (vector search), `anthropic` (contextual enrichment ONLY when
-`ANTHROPIC_API_KEY` is set; otherwise the chain is local ollama, then the
-template prefix), torch.
-Dev (`dev-requirements.txt`): pytest. The two shipped gates run on the stdlib
-alone.
+Core (`requirements.txt`): `fastmcp==2.14.1`, `mcp==1.25.0`, `pydantic`,
+`httpx`, `PyYAML`, `RestrictedPython`.
+Optional (`requirements-optional.txt`): `qdrant-client`, `sentence-transformers`,
+`requests`, `numpy`, `ollama`, `text2date` (temporal query ranges),
+`hydra-core` / `omegaconf` / `safetensors` (Layer 1-3 benchmarks & Layer 3
+consolidation), `aiohttp`, `networkx`. Contextual enrichment (`contextual_llm.py`)
+uses local Ollama only (no cloud AI provider SDKs) and degrades explicitly to a
+template prefix when Ollama is unreachable.
+Dev (`dev-requirements.txt`): pytest. The shipped `./healthcheck.sh` and
+`comprehensive_test.py` gates run on the stdlib alone.
 
 ### Neural Memory Fabric (NMF)
 

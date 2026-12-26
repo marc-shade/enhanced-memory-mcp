@@ -9,12 +9,13 @@ Enhanced Memory MCP provides persistent semantic memory with Git-like version co
 ### Entity Management
 
 #### `create_entities`
-Create entities with compression, storage, automatic versioning, and contextual enrichment.
+Create entities with JSON+zlib compression, storage, automatic versioning, write-time secret scrubbing, near-duplicate write gating, and background contextual enrichment + vector indexing.
 
 **Parameters:**
 | Name | Type | Required | Description |
 |------|------|----------|-------------|
-| entities | List[Object] | Yes | List of entity objects |
+| entities | List[Object] | Yes | List of entity objects (`name`, `entityType`, `observations`, optional `modality`, `raw_data_pointer`, `origin`) |
+| origin | string or Object | No | Provenance metadata (agent/hook name or `{agent, session, channel}`). Provenance only, never authorization. |
 
 **Entity Object Schema:**
 ```json
@@ -30,29 +31,67 @@ Create entities with compression, storage, automatic versioning, and contextual 
 {
   "created": 3,
   "failed": 0,
+  "absorbed_count": 0,
+  "absorbed": [],
   "results": [
     {"name": "entity-name", "id": 123, "compression_ratio": "65.2%"}
-  ]
+  ],
+  "contextual_enrichment": {"status": "scheduled", "background": true},
+  "tpu_scoring": {},
+  "write_surprise": {"active": false, "scored_count": 0},
+  "vector_indexing": {"status": "scheduled", "background": true}
 }
 ```
 
 #### `search_nodes`
-Search for entities by name or type with automatic version history.
+Search for entities via FTS5 observation content and name/type matching with automatic any-term fallback, exact-name promotion, scope filtering, and fail-closed ACL scoping.
 
 **Parameters:**
 | Name | Type | Required | Default | Description |
 |------|------|----------|---------|-------------|
 | query | string | Yes | - | Search query string |
 | limit | integer | No | 10 | Maximum number of results |
+| viewer_agent | string | No | null | Scoped viewer for fail-closed visibility/ACL filtering |
+| scope | string | No | null | Optional project scope filter (`memory_scope`) |
 
-**Returns:**
-```json
-{
-  "results": [
-    {"id": 123, "name": "entity", "score": 0.95, "observations": [...]}
-  ]
-}
-```
+#### `semantic_recall`
+Fused retrieval combining Qdrant dense embeddings (local-first `embed_with_fallback`) and FTS5 lexical search via Reciprocal Rank Fusion (`k=60`), with curated/auto-type weights, optional temporal overlap boosting (`text2date`), post-gate Layer 1 OWM reranking, Layer 2 top-1 distilled strategy lookup, Living Pages hits, and opt-in SystemOne `deep_rerank`.
+
+**Parameters:**
+| Name | Type | Required | Default | Description |
+|------|------|----------|---------|-------------|
+| query | string | Yes | - | Natural-language query |
+| limit | integer | No | 5 | Maximum number of results |
+| viewer_agent | string | No | null | Scoped viewer for fail-closed ACL filtering |
+| scope | string | No | null | Optional project scope filter |
+| include_superseded | boolean | No | false | Include superseded/expired entities (marked in output) |
+| deep_rerank | boolean | No | false | Opt-in single-pass SystemOne neural reranking (fail-soft) |
+
+#### `hybrid_recall`
+Explicit Reciprocal Rank Fusion (`k=60`) over `search_nodes` (lexical) and dense `semantic_recall_json`. Reports `mode: "hybrid"` only when both legs answer, and explicitly marks `degraded` when falling back to one leg.
+
+### Neural Memory & Living Pages Tools (v2.0)
+
+#### `search_distilled_strategies`
+Search verified Layer 2 procedural recovery strategies distilled from `action_outcomes` (`distilled_strategies` table), enforcing `visibility IN ('cluster', 'public')` and optional `domain` / `scope` / `viewer_agent` filters.
+
+#### `memory_deep_scan`
+Bounded depth=1 RLM cross-corpus scan escape hatch for exhaustive multi-entity synthesis or contradiction audits across dozens to hundreds of memories (`max_entities` cap 600, `max_subcalls` hard cap 20, `0600` redacted export, loopback Ollama map-reduce or deterministic lexical mode with `use_llm=False`).
+
+#### Living Wiki Pages (`living_page_*`)
+Drift-free StructuredDocument v2 pages with content-hash block IDs (`b<8hex>`), typed surgical `delta_ops`, structural drift rejection, grounded retraction tracking, and earlier-state temporal bracket preservation:
+- `living_page_upsert` - Create or replace a structured living page
+- `living_page_apply_delta` - Apply surgical typed `delta_ops` (`add_section`, `remove_section`, `append_block`, `insert_block`, `replace_block`, `remove_block`)
+- `living_page_get` - Fetch a living page with block IDs and rendered markdown
+- `living_page_list` - List living pages (optional `folder` subtree filter)
+- `living_page_search` - FTS5 search across living pages
+- `living_page_check_retractions` - Detect deleted/superseded/expired `based_on` sources and entities past watermark
+- `living_page_export_markdown` - Export living pages to `0600` markdown files with YAML frontmatter
+- `living_page_refresh` - Refresh pages from retracted/superseded sources and semantic/lexical deltas
+
+#### Goal Outcomes
+- `record_goal_outcome_tool` - Record downstream goal-level outcome (`succeeded`/`recovered`/`partial`/`failed`/`reverted`) and propagate bounded feedback to `action_outcomes` and Layer 2 strategies
+- `get_goal_outcomes` - List recorded goal outcomes filtered by `goal_id`, `domain`, or `status`
 
 ### Version Control
 
