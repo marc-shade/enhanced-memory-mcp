@@ -31,6 +31,7 @@ class TestResult:
     passed: bool
     message: str = ""
     details: Optional[Dict[str, Any]] = None
+    skipped: bool = False
 
 
 class MockFastMCPApp:
@@ -55,9 +56,17 @@ class RAGIntegrationTestSuite:
         self.mock_app = MockFastMCPApp()
         self.nmf_instance = None  # Will be set if available
 
-    def add_result(self, name: str, passed: bool, message: str = "", details: Dict = None):
+    def add_result(
+        self,
+        name: str,
+        passed: bool,
+        message: str = "",
+        details: Dict = None,
+        *,
+        skipped: bool = False,
+    ):
         """Add a test result"""
-        self.results.append(TestResult(name, passed, message, details))
+        self.results.append(TestResult(name, passed, message, details, skipped=skipped))
 
     # ========== TIER 1: Foundation ==========
 
@@ -300,12 +309,33 @@ class RAGIntegrationTestSuite:
             return False
 
     def test_graphrag_registration(self) -> bool:
-        """Test GraphRAG tool registration"""
+        """Test GraphRAG tool registration (skips cleanly when optional external script is absent)"""
         try:
+            import graphrag_tools
             from graphrag_tools import register_graphrag_tools
-            mock = MockFastMCPApp()
 
+            mock = MockFastMCPApp()
             db_path = Path.home() / ".claude" / "enhanced_memories" / "memory.db"
+            script_path = Path(graphrag_tools.AGENTIC_SYSTEM_PATH) / "scripts" / "graph-rag.py"
+            if not script_path.is_file():
+                try:
+                    register_graphrag_tools(mock, db_path)
+                except FileNotFoundError as exc:
+                    self.add_result(
+                        "Tier 4: GraphRAG Registration",
+                        True,
+                        f"SKIPPED (optional external integration absent): {exc}",
+                        {"skipped_reason": "optional_external_graphrag_absent"},
+                        skipped=True,
+                    )
+                    return True
+                self.add_result(
+                    "Tier 4: GraphRAG Registration",
+                    False,
+                    "Expected FileNotFoundError when external graph-rag.py is absent",
+                )
+                return False
+
             register_graphrag_tools(mock, db_path)
 
             expected_tools = ['graph_enhanced_search', 'get_entity_neighbors',
@@ -524,38 +554,57 @@ class RAGIntegrationTestSuite:
             return False
 
     def test_rag_tier_completeness(self) -> bool:
-        """Verify RAG implementation completeness by tier"""
+        """Verify RAG implementation completeness by checking shipped tier modules and docs"""
         try:
-            roadmap_path = Path(__file__).parent / "COMPLETE_RAG_ROADMAP.md"
-            if not roadmap_path.exists():
-                self.add_result("Integration: RAG Tier Completeness", False,
-                               "COMPLETE_RAG_ROADMAP.md not found")
-                return False
-
-            with open(roadmap_path) as f:
-                content = f.read()
-
-            # Check for completion markers
-            tier_status = {
-                "Tier 1": "Hybrid Search" in content and "Re-ranking" in content,
-                "Tier 2": "Query Expansion" in content and "Multi-Query" in content,
-                "Tier 3": "Contextual" in content and "Hierarchical" in content,
-                "Tier 4": "GraphRAG" in content and "Agentic" in content,
+            repo_root = Path(__file__).parent
+            tier_modules = {
+                "Tier 1": [
+                    repo_root / "hybrid_search_tools.py",
+                    repo_root / "reranking_tools.py",
+                    repo_root / "ring0_selector.py",
+                ],
+                "Tier 2": [
+                    repo_root / "query_expansion_tools.py",
+                    repo_root / "multi_query_rag_tools.py",
+                ],
+                "Tier 3": [
+                    repo_root / "contextual_retrieval_tools.py",
+                    repo_root / "hierarchical_rag_tools.py",
+                ],
+                "Tier 4": [
+                    repo_root / "graphrag_tools.py",
+                    repo_root / "agentic_rag_tools.py",
+                ],
             }
 
-            completed_tiers = sum(tier_status.values())
+            missing_files = [
+                str(p.name)
+                for paths in tier_modules.values()
+                for p in paths
+                if not p.is_file()
+            ]
+            docs_present = (repo_root / "CLAUDE.md").is_file() and (repo_root / "README.md").is_file()
+            tier_status = {
+                tier: all(p.is_file() for p in paths)
+                for tier, paths in tier_modules.items()
+            }
+            if missing_files or not docs_present:
+                self.add_result(
+                    "Integration: RAG Tier Completeness",
+                    False,
+                    f"Missing modules={missing_files}, docs_present={docs_present}",
+                    {"tier_status": tier_status},
+                )
+                return False
 
-            # Check overall completion percentage
-            if "82%" in content or "9 of 11" in content:
-                self.add_result("Integration: RAG Tier Completeness", True,
-                               f"RAG implementation at 82% - {completed_tiers}/4 tiers documented",
-                               {"tier_status": tier_status})
-                return True
-            else:
-                self.add_result("Integration: RAG Tier Completeness", True,
-                               f"{completed_tiers}/4 tiers documented",
-                               {"tier_status": tier_status})
-                return True
+            completed_tiers = sum(tier_status.values())
+            self.add_result(
+                "Integration: RAG Tier Completeness",
+                True,
+                f"All {completed_tiers}/4 RAG tiers shipped and documented (CLAUDE.md + README.md)",
+                {"tier_status": tier_status},
+            )
+            return True
         except Exception as e:
             self.add_result("Integration: RAG Tier Completeness", False, str(e))
             return False
@@ -646,43 +695,55 @@ class RAGIntegrationTestSuite:
                 continue
             print(f"\n{tier}:")
             for result in results:
-                status = "PASS" if result.passed else "FAIL"
+                status = "SKIP" if result.skipped else ("PASS" if result.passed else "FAIL")
                 print(f"  [{status}] {result.name}")
                 if result.message:
                     print(f"         {result.message}")
 
         # Overall summary
-        passed = sum(1 for r in self.results if r.passed)
+        skipped = sum(1 for r in self.results if r.skipped)
+        passed = sum(1 for r in self.results if r.passed and not r.skipped)
+        failed = sum(1 for r in self.results if not r.passed)
         total = len(self.results)
-        percentage = (passed / total * 100) if total > 0 else 0
+        executed = total - skipped
+        percentage = (passed / executed * 100) if executed > 0 else 0
 
         print("\n" + "=" * 70)
-        print(f"OVERALL: {passed}/{total} tests passed ({percentage:.1f}%)")
+        print(
+            f"OVERALL: {passed}/{executed} executed tests passed "
+            f"({percentage:.1f}%), {skipped} skipped, {failed} failed"
+        )
         print("=" * 70)
 
-        if passed == total:
-            print("\nAll RAG tools integration tests passed!")
+        if failed == 0:
+            print("\nAll executed RAG tools integration tests passed!")
         else:
-            print(f"\n{total - passed} test(s) failed. Review errors above.")
+            print(f"\n{failed} test(s) failed. Review errors above.")
 
     def _get_summary(self) -> Dict[str, Any]:
         """Get test summary as dict"""
-        passed = sum(1 for r in self.results if r.passed)
+        skipped = sum(1 for r in self.results if r.skipped)
+        passed = sum(1 for r in self.results if r.passed and not r.skipped)
+        failed = sum(1 for r in self.results if not r.passed)
         total = len(self.results)
+        executed = total - skipped
 
         return {
             "passed": passed,
+            "skipped": skipped,
+            "failed": failed,
             "total": total,
-            "percentage": (passed / total * 100) if total > 0 else 0,
+            "percentage": (passed / executed * 100) if executed > 0 else 0,
             "results": [
                 {
                     "name": r.name,
                     "passed": r.passed,
+                    "skipped": r.skipped,
                     "message": r.message,
-                    "details": r.details
+                    "details": r.details,
                 }
                 for r in self.results
-            ]
+            ],
         }
 
 
@@ -692,7 +753,7 @@ def main():
     summary = suite.run_all_tests()
 
     # Return exit code based on test results
-    return 0 if summary["passed"] == summary["total"] else 1
+    return 0 if summary["failed"] == 0 else 1
 
 
 if __name__ == "__main__":

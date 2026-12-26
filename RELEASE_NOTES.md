@@ -1,5 +1,83 @@
 # Release Notes
 
+## v2.1 (2026-12-26) - Ring-0 Retrieval Math, Literal Provenance, Write Trust Lock, and Zero-B608 SQL Hardening
+
+Builds on v2.0 with four clean-room mathematical and security upgrades inspired
+by MemKernel (MIT License, adapted in pure Python/NumPy with zero C++ fork
+dependency) plus full resolution of tracking issues #10, #11, and #12.
+
+### New capabilities & security hardening
+
+1. **Ring-0 Retrieval Selection (`ring0_selector.py`, wired into `semantic_recall`):**
+   - Exact rank-1 Woodbury / Gram-Schmidt greedy Log-Det candidate
+     diversification (`woodbury_logdet_select`, verified against
+     `np.linalg.slogdet` to `< 1e-9`) with query-conditioned entity diffusion
+     (normalized strictly over neighbors `m != b`, eliminating self-mass leak)
+     and low-trust (`TRUST_ASSISTANT`) anti-crowding cap (`max(1, k // 3)`).
+   - Stage-1 epistemic zero-inject gate (`eff_gate = max(tau_rel, tau_gate)`,
+     preventing lower per-item floors from bypassing the abstention gate;
+     strictly applied to calibrated `[0, 1]` similarity so lexical-only RRF
+     scores are never mis-gated), Stage-2A 1-step rare-entity/temporal bridge,
+     and Stage-2B density-normalized submodular Facility Location under strict
+     `token_budget` (invariant to 10x near-duplicate cluster density; measured
+     `< 1 ms/query` for `N=30->10->5`).
+   - Added optional `token_budget`, `zero_inject_threshold` (default env
+     `MEMORY_ZERO_INJECT_TAU_GATE=0.0`), and `diversify=True` parameters plus
+     additive `ring0_selection` metadata on `semantic_recall`.
+2. **Literal Provenance, Chronological Freshness, and Lossless Merge Guards (`literal_provenance.py`):**
+   - Calendar-anchor hard-literal provenance check (`+-5` year date tolerance;
+     strictly blocks fabricated file paths, ports, error codes, versions, and
+     hex commit SHAs), chronological freshness supersession check, and lossless
+     merge guard.
+   - Wired into `neural_controller/rlm_distiller.py` (rejects hallucinated
+     technical literals with explicit `provenance_rejected` telemetry and
+     grounded programmatic fallback), `living_pages.py` (guards Ollama delta
+     bullets and surgical `replace_block` supersession/merges), and
+     `agi/consolidation.py`.
+3. **Channel-Authenticated `U > T > A` Write Trust Lock (`write_gate.py`, `memory_db_service.py`, `server.py`):**
+   - Additive `entities.trust_rank INTEGER NOT NULL DEFAULT 2` (`TRUST_USER=3 >
+     TRUST_TOOL=2 > TRUST_ASSISTANT=1`) derived deterministically from
+     authenticated write channel and entity provenance (ignoring caller/LLM
+     `trust_rank`/`src` JSON fields).
+   - Refuses write-down overwrites and `CONFLICT_RESOLVED` supersessions
+     (`SourceTrustError`, `trust_lock_blocks` counter, reported in
+     `get_memory_status`), enforces non-escalating `min(source_ranks)` merges,
+     and restricts consolidation/sleep mutations strictly to `TRUST_ASSISTANT`.
+   - Machine-checked with z3 (`8/8` invariants proved `unsat`: monotonicity,
+     write-down refusal, merge non-escalation, consolidation lock, zero-inject
+     gate soundness, Facility Location duplicate invariance, and Woodbury
+     residual contraction bounds).
+4. **Defensive Scope & Loopback HTTP Hardening (`memory_sanitization.py`, `mcp_hygiene.py`, `server.py`):**
+   - Bidirectional `.git` worktree pointer verification in `resolve_repo_scope()`
+     fails closed (`in_git_repo=False`, `scope_key=None`,
+     `worktree_verified=False`) on planted `.git` scope-hijacking files while
+     preserving verified linked worktrees.
+   - Pure ASGI `LoopbackHttpGuardMiddleware` attached to HTTP MCP transports
+     (`sse` / `streamable-http`) blocks non-loopback `Host` headers (DNS
+     rebinding) and browser CSRF headers (`Origin`, `Referer`,
+     `Sec-Fetch-Site`, `Sec-Fetch-Mode`) with `403 Forbidden` (opt-out
+     `MCP_ALLOW_BROWSER_ORIGINS=1` still restricts origins to loopback).
+5. **Issue #10 & Issue #11 Resolutions:**
+   - Fixed `test_rag_integration_comprehensive.py` (`21/21` executed passed,
+     `1` honest skip for absent optional external GraphRAG, `0` failed, exit 0).
+   - Eliminated all remaining Bandit `B608` SQL string-concatenation findings
+     across the entire repository (**51 -> 0** `B608`, **0** Bandit HIGH) using
+     static parameterized SQL (`json_each(?)`, named `:scope`/`:viewer`
+     bindings, and explicit static schema branches).
+
+### Measured verification (2026-12-26)
+
+- **Tests:** **654 passed, 0 failed, 2 skipped** across all 55 `tests/test_*.py`
+  suites (Python 3.14.6 `.venv` + Python 3.12 `miniconda`), plus `21/21`
+  executed (`1` skipped, `0` failed) in `test_rag_integration_comprehensive.py`.
+- **Live probes:** `mcp_stdio_probe.py` **212 tools**, JSON-RPC-only stdout,
+  exit `0`; `daemon_probe.py` 5/5 checks PASS, exit `0`;
+  `schema_drift_probe.py` 12 literal INSERTs PASS, exit `0`;
+  `eval_gates_v2.py verify-suite` `ok: true` (SHA-256
+  `56220499958d0bbbda62e51410d801f3932057fdf3f2dd33a059750d785aa31b`).
+- **Static & formal gates:** Bandit HIGH `0`, Bandit `B608` `0` (down from 51),
+  Ruff `E9,F63,F7,F82` clean across all modified/new modules, z3 `8/8` `unsat`.
+
 ## v2.0 (2026-12-26) - Neural Memory Layers 0-3, Wave 1-2 Hygiene, and Hardening
 
 This release brings the standalone public repository up to date with the

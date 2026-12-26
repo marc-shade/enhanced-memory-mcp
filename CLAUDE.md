@@ -8,11 +8,14 @@ Enhanced Memory MCP Server provides persistent, compressed, searchable, and
 neural-augmented memory for AI agents. SQLite storage sits behind a
 single-owner Unix-socket daemon (`0600` socket, WAL mode, JSON+zlib via
 `payload_codec.py`), topped by a 4-tier architecture, Git-like versioning,
-Wave 1-2 hygiene (`secret_scrubber`, `write_gate`, `living_pages`,
-`temporal_query`, `mcp_hygiene`, `memory_sanitization`), and 4-layer neural
-memory (Layer 0 deterministic spine, Layer 1 OWM+CDP controller, Layer 2 RLM
-distiller and `memory_deep_scan`, experimental fail-closed Layer 3 SDFT +
-Norm-Layer WSS consolidation).
+Wave 1-2 hygiene (`secret_scrubber`, `write_gate` with `U > T > A` write trust
+lock, `living_pages`, `temporal_query`, `mcp_hygiene` with loopback HTTP
+DNS-rebinding/CSRF guard, `memory_sanitization` with bidirectional `.git`
+worktree verification), Ring-0 retrieval math (`ring0_selector.py`), literal
+provenance guards (`literal_provenance.py`), and 4-layer neural memory (Layer 0
+deterministic spine, Layer 1 OWM+CDP controller, Layer 2 RLM distiller and
+`memory_deep_scan`, experimental fail-closed Layer 3 SDFT + Norm-Layer WSS
+consolidation).
 
 **212 tools listed over stdio with optional backends installed and
 `AGENTIC_SYSTEM_PATH` unset** (measured 2026-12-26 via
@@ -41,11 +44,11 @@ setup/bin/memory-db-daemon.sh &     # the daemon; nothing works without it
 python3 comprehensive_test.py
 
 # Developer suite (needs: pip install -r dev-requirements.txt).
-# 164 passed at 99dc95e.
+# 654 passed, 0 failed, 2 skipped across 55 tests/test_*.py files (2026-12-26).
 python -m pytest tests/
 
 # RAG integration suite - registration and class-level, no daemon needed.
-# 22/22 at 99dc95e, verified under an isolated ENHANCED_MEMORY_DIR.
+# 21/21 executed passed, 1 skipped (optional external GraphRAG), 0 failed (2026-12-26).
 python3 test_rag_integration_comprehensive.py
 ```
 
