@@ -240,5 +240,222 @@ def register_knowledge_wiki_tools(app, db_path: str):
             ],
         }
 
-    logger.info("Registered 4 knowledge-wiki MCP tools")
+    # Living Wiki Pages: StructuredDocument (content-hash blocks b<8hex>),
+    # typed delta_ops, structural drift guards, grounded retraction detection,
+    # and code-enforced earlier-state temporal brackets.
+    from mcp.types import ToolAnnotations
+    from living_pages import (
+        apply_living_page_delta,
+        check_living_page_retractions,
+        export_living_pages_markdown,
+        get_living_page,
+        list_living_pages,
+        refresh_living_pages,
+        search_living_pages,
+        upsert_living_page,
+    )
+
+    _RO_ANN = ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+    _WRITE_ANN = ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+
+    @app.tool(annotations=_WRITE_ANN)
+    async def living_page_upsert(
+        slug: str,
+        title: str,
+        question: str,
+        sections: list[dict[str, Any]],
+        folder: str = "/",
+        last_entity_id: Optional[int] = None,
+        reason: str = "upsert",
+    ) -> Dict[str, Any]:
+        """Create or update a drift-free Living Wiki Page (StructuredDocument v2).
+
+        Each block is assigned a content-hash ID (`b<8hex>`) and tracks `based_on`
+        entity names for automatic retraction detection.
+
+        Args:
+            slug: Canonical page slug (e.g. 'architecture/memory-stack')
+            title: Human-readable page title
+            question: Standing question this page answers
+            sections: List of {heading, id?, blocks: [{markdown, based_on?, updated_at?} | str]}
+            folder: Virtual wiki folder (default '/')
+            last_entity_id: Optional watermark entity ID (defaults to current max entity id)
+            reason: Short revision note
+        """
+        try:
+            return upsert_living_page(
+                db_path,
+                slug,
+                title,
+                question,
+                sections,
+                folder=folder,
+                last_entity_id=last_entity_id,
+                reason=reason,
+            )
+        except Exception as e:
+            return {"success": False, "error": f"{type(e).__name__}: {e}"}
+
+    @app.tool(annotations=_WRITE_ANN)
+    async def living_page_apply_delta(
+        slug: str,
+        ops: list[dict[str, Any]],
+        last_entity_id: Optional[int] = None,
+        allow_drift: bool = False,
+        reason: str = "delta",
+    ) -> Dict[str, Any]:
+        """Apply surgical typed delta_ops to a Living Wiki Page.
+
+        Unmentioned sections and blocks stay byte-identical. Rejects structural
+        drift (collapsed tables, duplicate block IDs, unexpected dropped sections)
+        and refuses to advance the entity watermark when an op fails.
+
+        Supported ops: add_section, remove_section, append_block, insert_block,
+        replace_block (with earlier-state temporal bracket preservation), remove_block.
+        """
+        try:
+            return apply_living_page_delta(
+                db_path,
+                slug,
+                ops,
+                last_entity_id=last_entity_id,
+                allow_drift=allow_drift,
+                reason=reason,
+            )
+        except Exception as e:
+            return {"success": False, "error": f"{type(e).__name__}: {e}"}
+
+    @app.tool(annotations=_RO_ANN)
+    async def living_page_get(slug: str) -> Dict[str, Any]:
+        """Fetch a Living Wiki Page with its StructuredDocument, block IDs, and rendered markdown."""
+        try:
+            return get_living_page(db_path, slug)
+        except Exception as e:
+            return {"success": False, "error": f"{type(e).__name__}: {e}"}
+
+    @app.tool(annotations=_RO_ANN)
+    async def living_page_list(folder: Optional[str] = None) -> Dict[str, Any]:
+        """List all Living Wiki Pages, optionally filtered to a folder subtree."""
+        try:
+            return list_living_pages(db_path, folder=folder)
+        except Exception as e:
+            return {"success": False, "error": f"{type(e).__name__}: {e}"}
+
+    @app.tool(annotations=_RO_ANN)
+    async def living_page_search(query: str, limit: int = 10) -> Dict[str, Any]:
+        """Search Living Wiki Pages by title, question, and rendered markdown (FTS5)."""
+        try:
+            return search_living_pages(db_path, query, limit=limit)
+        except Exception as e:
+            return {"success": False, "error": f"{type(e).__name__}: {e}"}
+
+    @app.tool(annotations=_RO_ANN)
+    async def living_page_check_retractions(
+        slug: Optional[str] = None,
+        pending_limit: int = 25,
+    ) -> Dict[str, Any]:
+        """Check Living Wiki Pages for deleted/superseded/expired `based_on` sources and new entities past watermark."""
+        try:
+            return check_living_page_retractions(
+                db_path, slug=slug, pending_limit=pending_limit
+            )
+        except Exception as e:
+            return {"success": False, "error": f"{type(e).__name__}: {e}"}
+
+    @app.tool(annotations=_WRITE_ANN)
+    async def living_page_export_markdown(
+        output_dir: str,
+        folder: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Project Living Wiki Pages onto disk as markdown files with YAML frontmatter (mode 0600)."""
+        try:
+            return export_living_pages_markdown(db_path, output_dir, folder=folder)
+        except Exception as e:
+            return {"success": False, "error": f"{type(e).__name__}: {e}"}
+
+    @app.tool(annotations=_WRITE_ANN)
+    async def living_page_refresh(
+        slug: Optional[str] = None,
+        dry_run: bool = False,
+        max_new_entities_per_page: int = 5,
+        use_semantic: bool = True,
+        use_llm: bool = False,
+    ) -> Dict[str, Any]:
+        """Refresh Living Wiki Pages from retracted/superseded sources and curated semantic/lexical deltas."""
+        try:
+            return refresh_living_pages(
+                db_path,
+                slug=slug,
+                dry_run=dry_run,
+                max_new_entities_per_page=max_new_entities_per_page,
+                use_semantic=use_semantic,
+                use_llm=use_llm,
+            )
+        except Exception as e:
+            return {"success": False, "error": f"{type(e).__name__}: {e}"}
+
+    from goal_outcomes import list_goal_outcomes, record_goal_outcome
+
+    @app.tool(annotations=_WRITE_ANN)
+    async def record_goal_outcome_tool(
+        goal_id: str,
+        title: str,
+        status: str,
+        score: float,
+        evidence: str = "",
+        linked_entities: Optional[list[str]] = None,
+        linked_strategy_keys: Optional[list[str]] = None,
+        session_id: Optional[str] = None,
+        domain: Optional[str] = None,
+        external_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Record a downstream goal-level outcome (succeeded/recovered/partial/failed/reverted) and propagate bounded feedback to action_outcomes and Layer 2 strategies."""
+        try:
+            return record_goal_outcome(
+                db_path,
+                goal_id=goal_id,
+                title=title,
+                status=status,
+                score=score,
+                evidence=evidence,
+                source="mcp_tool",
+                external_key=external_key,
+                linked_entities=linked_entities,
+                linked_strategy_keys=linked_strategy_keys,
+                session_id=session_id,
+                domain=domain,
+            )
+        except Exception as e:
+            return {"success": False, "error": f"{type(e).__name__}: {e}"}
+
+    @app.tool(annotations=_RO_ANN)
+    async def get_goal_outcomes(
+        goal_id: Optional[str] = None,
+        domain: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = 50,
+    ) -> Dict[str, Any]:
+        """List recorded goal-level downstream outcomes filtered by goal_id, domain, or status."""
+        try:
+            return list_goal_outcomes(
+                db_path,
+                goal_id=goal_id,
+                domain=domain,
+                status=status,
+                limit=limit,
+            )
+        except Exception as e:
+            return {"success": False, "error": f"{type(e).__name__}: {e}"}
+
+    logger.info("Registered 4 knowledge-wiki + 8 living-page + 2 goal-outcome MCP tools")
     return True

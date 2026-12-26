@@ -34,11 +34,18 @@ numpy==2.4.0
 # MEMORY_EMBED_MODEL (default embeddinggemma).
 ollama==0.6.2
 
-# --- Contextual enrichment via the Anthropic API ----------------------------
-# OFF BY DEFAULT. contextual_llm.py only engages when an API key is present in
-# the environment; with no key the enrichment step reports using_llm: false and
-# entities are created without it. Costs money when enabled.
-anthropic==0.75.0
+# --- Natural-language temporal query parsing (Wave 1) -----------------------
+# Enables explicit date-range extraction in semantic_recall ("last March",
+# "in Q2 2026", "last 7 days"). Without it semantic_recall falls back cleanly
+# with zero temporal boost.
+text2date
+
+# --- Neural Memory Layers 1-3 (Hydra configs & safetensors checkpoints) -----
+# Required to run Layer 1 OWM/CDP benchmarks, Layer 2 router benchmarks, and
+# Layer 3 SDFT / Norm-Layer WSS training & evaluation harnesses.
+hydra-core
+omegaconf
+safetensors
 
 # --- Lazily imported by individual tools; absent means those tools degrade ---
 # contextual_retrieval_tools.py (batch sync path)

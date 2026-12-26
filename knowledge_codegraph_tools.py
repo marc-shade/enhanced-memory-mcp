@@ -25,13 +25,81 @@ Env: CTAGS_BIN overrides the ctags binary path (default /opt/homebrew/bin/ctags)
 """
 
 import logging
+import os
 import sqlite3
 from collections import deque
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from codegraph_indexer import _ensure_schema, index_codegraph
 
 logger = logging.getLogger("knowledge_codegraph")
+
+# Cached for the life of the process: computing it stats every indexed file.
+_HEALTH_CACHE: Optional[Dict[str, Any]] = None
+
+
+def _index_health(conn: sqlite3.Connection) -> Dict[str, Any]:
+    """Coverage and staleness of the index, so an empty answer can be read correctly.
+
+    Measured 2026-09-08: 4,011 symbols over 247 files, ALL under `mcp-servers/`, against
+    1,427 tracked Python files in the repo; 145 of those 247 files no longer existed on
+    disk, and 28.5% of a 200-symbol sample no longer had their recorded name on their
+    recorded line. A `codegraph_search` for `classify_prompt` (which exists) returned
+    `{"success": true, "results": []}` — indistinguishable from a symbol that genuinely
+    does not exist anywhere.
+
+    That is why every response now carries this block. A caller that cannot tell "not
+    indexed" from "not present" will read a well-formed empty as a real negative, which
+    is the failure this index was actually producing.
+    """
+    global _HEALTH_CACHE
+    if _HEALTH_CACHE is not None:
+        return _HEALTH_CACHE
+    try:
+        symbols = conn.execute("SELECT COUNT(*) FROM code_symbols").fetchone()[0]
+        files = [r[0] for r in conn.execute("SELECT DISTINCT file FROM code_symbols")]
+        missing = sum(1 for f in files if not os.path.exists(f))
+        roots = sorted({_top_dir(f) for f in files})
+    except sqlite3.Error as exc:  # table absent = never indexed, which is a real answer
+        _HEALTH_CACHE = {
+            "symbols": 0,
+            "files": 0,
+            "files_missing_on_disk": 0,
+            "indexed_roots": [],
+            "note": f"index unreadable ({exc}); treat every empty result as UNKNOWN, not absent",
+        }
+        return _HEALTH_CACHE
+    health: Dict[str, Any] = {
+        "symbols": symbols,
+        "files": len(files),
+        "files_missing_on_disk": missing,
+        "indexed_roots": roots[:12],
+    }
+    if not symbols:
+        health["note"] = (
+            "index is EMPTY; run codegraph_index(path) before trusting any result"
+        )
+    elif missing:
+        pct = round(100.0 * missing / max(1, len(files)))
+        health["note"] = (
+            f"{missing} of {len(files)} indexed files ({pct}%) no longer exist on disk. "
+            "Line numbers for surviving files may also have drifted. Re-run "
+            "codegraph_index(path), and treat a miss as UNKNOWN rather than absent."
+        )
+    else:
+        health["note"] = (
+            "Index covers only the roots listed. A symbol outside them returns no rows; "
+            "that means NOT INDEXED, not absent."
+        )
+    _HEALTH_CACHE = health
+    return health
+
+
+def _top_dir(path: str) -> str:
+    """Repo-relative top directory of an indexed file, for the coverage summary."""
+    marker = "/agentic-system/"
+    tail = path.split(marker, 1)[1] if marker in path else path.lstrip("/")
+    return tail.split("/", 1)[0] if "/" in tail else tail
 
 
 def _resolve_symbols(
@@ -189,13 +257,18 @@ def register_knowledge_codegraph_tools(app, db_path: str):
         """
         conn = _connect()
         try:
+            health = _index_health(conn)
             rows = _resolve_symbols(conn, symbol)
             if not rows:
+                # A bare empty here reads as "no such symbol". It far more often means
+                # "outside the indexed slice". Say which.
                 return {
                     "success": True,
                     "symbol": symbol,
                     "matches": [],
                     "match_count": 0,
+                    "resolved": False,
+                    "index": _index_health(conn),
                 }
             ambiguous = len(rows) > 1
             matches = []
@@ -220,6 +293,8 @@ def register_knowledge_codegraph_tools(app, db_path: str):
             "symbol": symbol,
             "matches": matches,
             "match_count": len(matches),
+            "resolved": True,
+            "index": health,
         }
 
     @app.tool()
@@ -239,13 +314,18 @@ def register_knowledge_codegraph_tools(app, db_path: str):
         """
         conn = _connect()
         try:
+            health = _index_health(conn)
             rows = _resolve_symbols(conn, symbol)
             if not rows:
+                # A bare empty here reads as "no such symbol". It far more often means
+                # "outside the indexed slice". Say which.
                 return {
                     "success": True,
                     "symbol": symbol,
                     "matches": [],
                     "match_count": 0,
+                    "resolved": False,
+                    "index": _index_health(conn),
                 }
             ambiguous = len(rows) > 1
             matches = []
@@ -270,6 +350,8 @@ def register_knowledge_codegraph_tools(app, db_path: str):
             "symbol": symbol,
             "matches": matches,
             "match_count": len(matches),
+            "resolved": True,
+            "index": health,
         }
 
     @app.tool()
@@ -289,13 +371,18 @@ def register_knowledge_codegraph_tools(app, db_path: str):
         """
         conn = _connect()
         try:
+            health = _index_health(conn)
             rows = _resolve_symbols(conn, symbol)
             if not rows:
+                # A bare empty here reads as "no such symbol". It far more often means
+                # "outside the indexed slice". Say which.
                 return {
                     "success": True,
                     "symbol": symbol,
                     "matches": [],
                     "match_count": 0,
+                    "resolved": False,
+                    "index": _index_health(conn),
                 }
             ambiguous = len(rows) > 1
             matches = []
@@ -320,6 +407,8 @@ def register_knowledge_codegraph_tools(app, db_path: str):
             "symbol": symbol,
             "matches": matches,
             "match_count": len(matches),
+            "resolved": True,
+            "index": health,
         }
 
     @app.tool()
@@ -339,6 +428,7 @@ def register_knowledge_codegraph_tools(app, db_path: str):
         """
         conn = _connect()
         try:
+            health = _index_health(conn)
             like = prefix.replace("%", "%%") + "%"
             rows = conn.execute(
                 "SELECT id, name, file, line, kind, language FROM code_symbols "
@@ -350,6 +440,7 @@ def register_knowledge_codegraph_tools(app, db_path: str):
         return {
             "success": True,
             "prefix": prefix,
+            "index": health,
             "results": [
                 {
                     "id": r[0],

@@ -11,6 +11,8 @@ sharing, not opt-out).
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from enum import Enum
 from typing import Optional
 
@@ -57,13 +59,15 @@ CREATE TABLE IF NOT EXISTS federation_conflicts (
 """
 
 
-def _connect(db_path: str) -> sqlite3.Connection:
-    """Open a WAL-mode, busy-timeout-safe connection."""
-    conn = sqlite3.connect(db_path, timeout=3.0)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=3000")
-    conn.row_factory = sqlite3.Row
-    return conn
+@contextmanager
+def _connect(db_path: str) -> Iterator[sqlite3.Connection]:
+    """Open a WAL-mode, busy-timeout-safe connection and close it on exit."""
+    with closing(sqlite3.connect(db_path, timeout=3.0)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=3000")
+        conn.row_factory = sqlite3.Row
+        with conn:
+            yield conn
 
 
 def ensure_sidecar_tables(db_path: str) -> None:

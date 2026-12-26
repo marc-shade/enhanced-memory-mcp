@@ -26,6 +26,7 @@ Usage (mcp venv python):
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import sqlite3
@@ -35,6 +36,7 @@ import httpx
 from qdrant_client import QdrantClient
 from qdrant_client.models import Distance, PointStruct, VectorParams
 from memory_paths import get_db_path
+from ops.recall_gate_sql import is_hook_eligible_entity_type
 
 # Env seams (ADDITIVE — default to prod, so unset env == prior behavior). A scratch/benchmark
 # instance can redirect the backfill source DB (ENHANCED_MEMORY_DB_PATH, the same var the
@@ -125,10 +127,19 @@ def _rows(auto_only: bool):
     # memory into the vector path that injects into prompts - it did,
     # 2026-08-24: 2,048 points (filtered corpus) became 12,017 (whole
     # store, incl. 8,414 archive-tier + 1,553 quarantine-tier entities).
-    q = "SELECT id, name, entity_type FROM entities WHERE " + LIVE_PREDICATE
     if auto_only:
-        q += " AND entity_type LIKE 'auto_memory/%'"
-    ents = conn.execute(q).fetchall()
+        ents = conn.execute(
+            "SELECT id, name, entity_type FROM entities "
+            "WHERE COALESCE(tier,'') NOT IN ('archive','quarantine') "
+            "AND archived_at IS NULL AND superseded_by IS NULL "
+            "AND entity_type LIKE 'auto_memory/%'"
+        ).fetchall()
+    else:
+        ents = conn.execute(
+            "SELECT id, name, entity_type FROM entities "
+            "WHERE COALESCE(tier,'') NOT IN ('archive','quarantine') "
+            "AND archived_at IS NULL AND superseded_by IS NULL"
+        ).fetchall()
     out = []
     for e in ents:
         obs = conn.execute(
@@ -169,7 +180,15 @@ def backfill(model: str, auto_only: bool) -> int:
         chunk = rows[i : i + BATCH]
         vecs = embed([c[3] for c in chunk], model)
         pts = [
-            PointStruct(id=c[0], vector=v, payload={"name": c[1], "entity_type": c[2]})
+            PointStruct(
+                id=c[0],
+                vector=v,
+                payload={
+                    "name": c[1],
+                    "entity_type": c[2],
+                    "hook_eligible": is_hook_eligible_entity_type(c[2], None),
+                },
+            )
             for c, v in zip(chunk, vecs)
         ]
         client.upsert(coll, points=pts)
@@ -199,11 +218,14 @@ def _drop_dead(hits):
     if not ids:
         return []
     conn = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
-    marks = ",".join("?" * len(ids))
     live = {
         r[0]
         for r in conn.execute(
-            f"SELECT id FROM entities WHERE id IN ({marks}) AND {LIVE_PREDICATE}", ids
+            "SELECT id FROM entities "
+            "WHERE id IN (SELECT value FROM json_each(?)) "
+            "AND COALESCE(tier,'') NOT IN ('archive','quarantine') "
+            "AND archived_at IS NULL AND superseded_by IS NULL",
+            (json.dumps(ids),),
         )
     }
     conn.close()

@@ -12,6 +12,46 @@ import os
 from typing import Dict, List, Any, Optional
 
 
+class MemoryServiceError(ConnectionError):
+    """The memory-db service could not be reached or did not answer.
+
+    Subclasses ConnectionError (an OSError) so existing handlers for socket
+    failures keep catching it. `retryable` is True only when the request
+    cannot have been processed or the failure was a dropped connection.
+    """
+
+    def __init__(self, message: str, retryable: bool = False):
+        super().__init__(message)
+        self.retryable = retryable
+
+
+_WRAPPED: Dict[type, type] = {}
+
+
+def _service_error(
+    exc: Exception, message: str, retryable: bool
+) -> "MemoryServiceError":
+    """Build a MemoryServiceError that is also an instance of the original
+    exception type (ConnectionRefusedError, FileNotFoundError,
+    json.JSONDecodeError), so callers that already catch those keep working."""
+    base = type(exc)
+    cls = _WRAPPED.get(base)
+    if cls is None:
+        try:
+            cls = type(base.__name__, (MemoryServiceError, base), {})
+        except TypeError:
+            cls = MemoryServiceError
+        _WRAPPED[base] = cls
+    err = cls.__new__(cls)
+    Exception.__init__(err, message)
+    err.args = (message,)
+    err.retryable = retryable
+    if isinstance(exc, ValueError) and hasattr(exc, "pos"):
+        err.msg, err.doc, err.pos = message, exc.doc, exc.pos
+        err.lineno, err.colno = exc.lineno, exc.colno
+    return err
+
+
 class MemoryClient:
     """Client for memory-db Unix socket service"""
 
@@ -32,40 +72,140 @@ class MemoryClient:
             or self.DEFAULT_SOCKET_PATH
         )
 
+    # Methods that only read: safe to repeat after a connection failure.
+    # Everything else (create_entities in particular) is never retried, because
+    # the first attempt may have been committed before the connection dropped.
+    IDEMPOTENT_METHODS = frozenset({"search_nodes", "get_memory_status", "ping"})
+
+    @staticmethod
+    def _env_seconds(name: str, default: float) -> float:
+        raw = os.environ.get(name)
+        if raw is None or raw == "":
+            return default
+        try:
+            value = float(raw)
+        except ValueError:
+            raise ValueError(f"{name} must be a number of seconds, got {raw!r}")
+        if value <= 0:
+            raise ValueError(f"{name} must be > 0, got {raw!r}")
+        return value
+
     async def _send_request(
         self, method: str, params: Dict[str, Any] = None
     ) -> Dict[str, Any]:
-        """Send request to memory-db service and get response"""
+        """Send request to memory-db service and get response.
+
+        Bounded by MEMORY_DB_CONNECT_TIMEOUT (default 5s) and
+        MEMORY_DB_RESPONSE_TIMEOUT (default 60s, covers write plus the whole
+        response). Idempotent reads get one retry after a connection failure.
+        Failures raise MemoryServiceError naming the socket.
+        """
         if params is None:
             params = {}
 
-        request = {"method": method, "params": params}
+        connect_timeout = self._env_seconds("MEMORY_DB_CONNECT_TIMEOUT", 5.0)
+        response_timeout = self._env_seconds("MEMORY_DB_RESPONSE_TIMEOUT", 60.0)
+        attempts = 2 if method in self.IDEMPOTENT_METHODS else 1
 
-        # Connect to Unix socket
-        reader, writer = await asyncio.open_unix_connection(self.socket_path)
+        last_error: Optional[BaseException] = None
+        for attempt in range(attempts):
+            try:
+                return await self._attempt(
+                    method, params, connect_timeout, response_timeout
+                )
+            except MemoryServiceError as exc:
+                if not exc.retryable:
+                    raise
+                last_error = exc
+        assert last_error is not None
+        raise last_error
+
+    async def _attempt(
+        self,
+        method: str,
+        params: Dict[str, Any],
+        connect_timeout: float,
+        response_timeout: float,
+    ) -> Dict[str, Any]:
+        request_data = json.dumps({"method": method, "params": params}).encode()
 
         try:
-            # Send request
-            request_data = json.dumps(request).encode()
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_unix_connection(self.socket_path),
+                timeout=connect_timeout,
+            )
+        except asyncio.TimeoutError as exc:
+            raise MemoryServiceError(
+                f"timed out after {connect_timeout}s connecting to memory-db "
+                f"socket {self.socket_path}",
+                retryable=True,
+            ) from exc
+        except OSError as exc:
+            raise _service_error(
+                exc,
+                f"cannot connect to memory-db socket {self.socket_path}: {exc}",
+                True,
+            ) from exc
+
+        async def _exchange() -> bytes:
             writer.write(request_data)
             await writer.drain()
-
-            # Read response in chunks until EOF
+            # Half-close so a service that reads to EOF knows the request is
+            # complete. A service that answers on the first complete JSON
+            # document ignores it, so this is safe against old services.
+            try:
+                writer.write_eof()
+            except (OSError, RuntimeError, AttributeError):
+                pass
             chunks = []
             while True:
                 chunk = await reader.read(1024 * 1024)  # 1MB chunks
                 if not chunk:
                     break
                 chunks.append(chunk)
+            return b"".join(chunks)
 
-            response_data = b"".join(chunks)
-            response = json.loads(response_data.decode())
+        try:
+            try:
+                response_data = await asyncio.wait_for(
+                    _exchange(), timeout=response_timeout
+                )
+            except asyncio.TimeoutError as exc:
+                raise MemoryServiceError(
+                    f"no response within {response_timeout}s from memory-db "
+                    f"socket {self.socket_path} (method {method})",
+                    retryable=False,
+                ) from exc
+            except OSError as exc:
+                raise _service_error(
+                    exc,
+                    f"connection to memory-db socket {self.socket_path} failed "
+                    f"during {method}: {exc}",
+                    True,
+                ) from exc
 
-            return response
-
+            if not response_data:
+                raise _service_error(
+                    json.JSONDecodeError("empty response", "", 0),
+                    f"memory-db socket {self.socket_path} closed without a "
+                    f"response to {method}",
+                    True,
+                )
+            try:
+                return json.loads(response_data.decode())
+            except ValueError as exc:
+                raise _service_error(
+                    exc,
+                    f"malformed response from memory-db socket "
+                    f"{self.socket_path} to {method}: {exc}",
+                    False,
+                ) from exc
         finally:
             writer.close()
-            await writer.wait_closed()
+            try:
+                await asyncio.wait_for(writer.wait_closed(), timeout=connect_timeout)
+            except (asyncio.TimeoutError, OSError):
+                pass
 
     def _send_request_sync(
         self, method: str, params: Dict[str, Any] = None
@@ -87,17 +227,23 @@ class MemoryClient:
         limit: int = 10,
         viewer_agent: Optional[str] = None,
         scope: Optional[str] = None,
+        match: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Search entities (async). scope restricts to one project folder."""
-        return await self._send_request(
-            "search_nodes",
-            {
-                "query": query,
-                "limit": limit,
-                "viewer_agent": viewer_agent,
-                "scope": scope,
-            },
-        )
+        """Search entities (async). scope restricts to one project folder.
+
+        match="any" ORs the content terms (for natural-language questions);
+        the default requires all terms. A service that predates the parameter
+        ignores it and answers with all-terms matching.
+        """
+        params: Dict[str, Any] = {
+            "query": query,
+            "limit": limit,
+            "viewer_agent": viewer_agent,
+            "scope": scope,
+        }
+        if match:
+            params["match"] = match
+        return await self._send_request("search_nodes", params)
 
     def search_nodes_sync(
         self,

@@ -572,3 +572,93 @@ class EmbeddingManager:
             "available": provider.is_available(),
             "local": provider.config.get("local", False),
         }
+
+
+# --------------------------------------------------------------------------- #
+# Local-first ollama embedder shared by indexing and recall
+# --------------------------------------------------------------------------- #
+#
+# One helper, one model name, two hosts. The laptop that runs this server is
+# portable, so the embedding host cannot be assumed reachable: try the ollama on
+# this machine first, then the configured LAN host. Both backends are asked for
+# the SAME model; a backend that lacks it (HTTP 404) or returns a vector of a
+# different size is treated as failed, never used, so one Qdrant collection
+# (named after the model) never receives vectors from two models.
+#
+# Env (read at call time so tests and operators can change them live):
+#   MEMORY_EMBED_LOCAL_URL        default http://127.0.0.1:11434
+#   MEMORY_EMBED_LAN_URL          default: MEMORY_OLLAMA_URL when it differs from
+#                                 the local URL, else unset (no LAN fallback)
+#   MEMORY_EMBED_CONNECT_TIMEOUT_S default 2
+#   MEMORY_EMBED_LOCAL_TIMEOUT_S  default 20  (read timeout per text; covers a cold model load)
+#   MEMORY_EMBED_LAN_TIMEOUT_S    default 20
+
+
+class EmbedUnavailable(RuntimeError):
+    """Every configured embedding backend failed. `attempts` lists why."""
+
+    def __init__(self, attempts: List[Dict[str, str]]):
+        self.attempts = attempts
+        detail = "; ".join(f"{a['backend']}@{a['url']}: {a['error']}" for a in attempts)
+        super().__init__(f"no embedding backend answered ({detail or 'none configured'})")
+
+
+@dataclass
+class EmbedOutcome:
+    vectors: List[List[float]]
+    backend: str  # "local" | "lan"
+    url: str
+    model: str
+    attempts: List[Dict[str, str]]  # failures before the backend that answered
+
+
+def _norm_url(url: str) -> str:
+    return url.strip().rstrip("/")
+
+
+def embed_backends() -> List[tuple]:
+    """Ordered [(name, url, read_timeout_s)] from the environment."""
+    local = _norm_url(os.environ.get("MEMORY_EMBED_LOCAL_URL", "http://127.0.0.1:11434"))
+    lan = os.environ.get("MEMORY_EMBED_LAN_URL")
+    if not lan:
+        legacy = os.environ.get("MEMORY_OLLAMA_URL", "")
+        lan = legacy if legacy and _norm_url(legacy) != local else ""
+    out = [("local", local, float(os.environ.get("MEMORY_EMBED_LOCAL_TIMEOUT_S", "20")))]
+    if lan and _norm_url(lan) != local:
+        out.append(
+            ("lan", _norm_url(lan), float(os.environ.get("MEMORY_EMBED_LAN_TIMEOUT_S", "20")))
+        )
+    return out
+
+
+def embed_with_fallback(texts: List[str], model: str) -> EmbedOutcome:
+    """Embed `texts` with `model`, local ollama first, then the LAN host.
+
+    The whole batch is served by ONE backend: if a backend fails part-way the
+    batch restarts on the next one. Raises EmbedUnavailable when none answers.
+    """
+    import httpx
+
+    connect_s = float(os.environ.get("MEMORY_EMBED_CONNECT_TIMEOUT_S", "2"))
+    attempts: List[Dict[str, str]] = []
+    for name, url, read_s in embed_backends():
+        try:
+            timeout = httpx.Timeout(read_s, connect=connect_s)
+            vectors: List[List[float]] = []
+            with httpx.Client(timeout=timeout) as client:
+                for text in texts:
+                    resp = client.post(
+                        f"{url}/api/embeddings", json={"model": model, "prompt": text}
+                    )
+                    resp.raise_for_status()
+                    vec = resp.json()["embedding"]
+                    if not vec or (vectors and len(vec) != len(vectors[0])):
+                        raise ValueError("empty or inconsistent embedding dimension")
+                    vectors.append(vec)
+            return EmbedOutcome(vectors, name, url, model, attempts)
+        except Exception as exc:
+            attempts.append(
+                {"backend": name, "url": url, "error": f"{type(exc).__name__}: {exc}"}
+            )
+            logger.warning("embedding backend %s (%s) failed: %s", name, url, exc)
+    raise EmbedUnavailable(attempts)

@@ -18,6 +18,7 @@ Cloud models (powerful, periodic operations):
 
 import json
 import logging
+import os
 import time
 from pathlib import Path
 from typing import Dict, Any, Optional
@@ -42,13 +43,21 @@ class IntelligentModelRouter:
             stats_file: Path to JSON file for tracking routing statistics
         """
         self.stats_file = Path(stats_file) if stats_file else None
-        self.ollama_base_url = "http://localhost:11434"
+        self.ollama_base_url = os.environ.get(
+            "MEMORY_OLLAMA_URL", "http://127.0.0.1:11434"
+        ).rstrip("/")
 
-        # Model configuration
+        # Local-only Ollama model configuration (env-overridable)
         self.models = {
-            "local_reasoning": "deepseek-r1:32b-qwen-distill-fp16",
-            "local_powerful": "gpt-oss:120b",
-            "cloud_powerful": "gpt-oss:20b-cloud"
+            "local_reasoning": os.environ.get(
+                "MEMORY_ROUTER_REASONING_MODEL", "deepseek-r1:32b-qwen-distill-fp16"
+            ),
+            "local_powerful": os.environ.get(
+                "MEMORY_ROUTER_POWERFUL_MODEL", "gemma4:e4b-it-q8_0"
+            ),
+            "most_capable": os.environ.get(
+                "MEMORY_ROUTER_COMPLEX_MODEL", "qwen3:32b"
+            ),
         }
 
         # Routing thresholds
@@ -122,9 +131,9 @@ class IntelligentModelRouter:
             # Moderate tasks - use local powerful model
             return self.models["local_powerful"], "local"
         else:
-            # Complex tasks - prefer cloud for best results
-            logger.info(f"High complexity ({complexity}) - routing to cloud model")
-            return self.models["cloud_powerful"], "cloud"
+            # Complex tasks - use the most capable configured local model
+            logger.info(f"High complexity ({complexity}) - routing to most capable local model")
+            return self.models["most_capable"], "local"
 
     async def _execute_ollama_request(
         self,

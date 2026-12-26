@@ -148,28 +148,22 @@ class ReasoningPrioritizer:
         Returns:
             PriorityScore with category and weights
         """
-        # Calculate scores for each content type
-        code_score = self._calculate_pattern_score(content, self.code_patterns)
-        math_score = self._calculate_pattern_score(content, self.math_patterns)
-        science_score = self._calculate_pattern_score(content, self.science_patterns)
-        logic_score = self._calculate_pattern_score(content, self.logic_patterns)
-        analytical_score = self._calculate_pattern_score(
-            content, self.analytical_patterns
-        )
-        engineering_score = self._calculate_pattern_score(
-            content, self.engineering_patterns
+        # Reasoning evidence is pooled across the reasoning families
+        # (2026-09-26). Taking the per-family max undercounted diagnosis that
+        # spreads its evidence over code + analytical + engineering vocabulary:
+        # 37% predicted reasoning vs 48.7% on an independently labeled fresh
+        # sample. Scored per evaluation/classifier-judge-set/fresh_2026-09-26/
+        # (holdout 34->36/54, July set 43->47/57).
+        reasoning_score = self._calculate_pattern_score(
+            content,
+            self.code_patterns
+            + self.math_patterns
+            + self.science_patterns
+            + self.logic_patterns
+            + self.analytical_patterns
+            + self.engineering_patterns,
         )
         visual_score = self._calculate_pattern_score(content, self.visual_patterns)
-
-        # Overall reasoning score (includes analytical/meta-reasoning)
-        reasoning_score = max(
-            code_score,
-            math_score,
-            science_score,
-            logic_score,
-            analytical_score,
-            engineering_score,
-        )
 
         # Determine category and weight. >= (not >): boundary-exact scores are
         # real signal (a THEOREM/PROOF entity scoring exactly 0.5 is reasoning).

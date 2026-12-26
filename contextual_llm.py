@@ -2,8 +2,9 @@
 """
 LLM integration for contextual prefix generation.
 
-Uses Claude API (Anthropic) to generate concise contextual prefixes
-that help improve retrieval accuracy.
+Uses the local ollama daemon (plain HTTP) to generate concise contextual
+prefixes that help improve retrieval accuracy, with a fixed template as the
+fallback that reports itself as such.
 
 Part of RAG Tier 1 Strategy - Week 1, Day 5-7
 """
@@ -18,26 +19,22 @@ from typing import Dict, Any, Optional
 
 logger = logging.getLogger(__name__)
 
-# Local ollama backend (2026-08-24). The Anthropic branch below has been dead
-# by policy since creation (rules/intent-engineering.md bans direct AI SDK
-# calls, and no env supplies ANTHROPIC_API_KEY), so every one of the 2,429
-# prefixes ever stored was the template. Local ollama is the compliant LLM
-# path: plain HTTP to the same daemon that already serves embeddings.
+# Local ollama backend (2026-08-24): plain HTTP to the same daemon that already
+# serves embeddings. The original Anthropic-SDK branch never ran in any
+# deployment (rules/intent-engineering.md bans direct AI SDK calls and no env
+# supplied a key), so every one of the 2,429 prefixes stored before 2026-08-24
+# was the template; that branch was removed on 2026-09-05.
 OLLAMA_URL = os.environ.get("ENRICHMENT_OLLAMA_URL", "http://127.0.0.1:11434")
 OLLAMA_MODEL = os.environ.get("ENRICHMENT_OLLAMA_MODEL", "gemma4:e4b-it-q8_0")
-
-# Try to import Anthropic SDK
-try:
-    from anthropic import AsyncAnthropic
-    ANTHROPIC_AVAILABLE = True
-except ImportError:
-    ANTHROPIC_AVAILABLE = False
-    logger.warning("Anthropic SDK not installed. Install with: pip install anthropic")
+# Seconds to wait for one prefix. A cold model on the builder took 75.8 s to load
+# (measured 2026-11-11) and the old 30 s limit turned every cold call into the
+# template fallback; warm calls return in seconds either way.
+OLLAMA_TIMEOUT_S = float(os.environ.get("ENRICHMENT_OLLAMA_TIMEOUT_S", "120"))
 
 
 class ContextualPrefixGenerator:
     """
-    Generates contextual prefixes for memory chunks using Claude.
+    Generates contextual prefixes for memory chunks with a local LLM.
 
     Based on Anthropic's Contextual Retrieval research:
     https://www.anthropic.com/news/contextual-retrieval
@@ -48,41 +45,14 @@ class ContextualPrefixGenerator:
                    The cross-encoder achieved 45% precision improvement"
     """
 
-    def __init__(
-        self,
-        model: str = "claude-sonnet-4.5-20250929",
-        max_tokens: int = 200,
-        temperature: float = 0.0
-    ):
+    def __init__(self):
+        """Initialize the generator on the module's ollama endpoint and model.
+
+        Instance attributes so tests can point at a dead port or another model.
         """
-        Initialize contextual prefix generator.
-
-        Args:
-            model: Claude model to use (haiku for speed and cost)
-            max_tokens: Maximum tokens for prefix (keep concise)
-            temperature: Temperature for generation (0.0 for deterministic)
-        """
-        self.model = model
-        self.max_tokens = max_tokens
-        self.temperature = temperature
-
-        # Initialize client
-        self.client = None
-        if ANTHROPIC_AVAILABLE:
-            api_key = os.getenv("ANTHROPIC_API_KEY")
-            if api_key:
-                self.client = AsyncAnthropic(api_key=api_key)
-                logger.info(f"✅ Contextual prefix generator initialized with {model}")
-            else:
-                logger.warning("ANTHROPIC_API_KEY not set - using fallback mode")
-        else:
-            logger.warning("Anthropic SDK not available - using fallback mode")
-
-        # Local ollama fallback chain: anthropic (dead by policy) -> ollama
-        # -> template. Instance attrs so tests can point at a dead port.
         self.ollama_url = OLLAMA_URL
         self.ollama_model = OLLAMA_MODEL
-        self._backend = None  # set by generate_prefix: anthropic|ollama|template
+        self._backend = None  # set by generate_prefix: ollama|template
 
         # Token tracking
         self.total_input_tokens = 0
@@ -107,74 +77,20 @@ class ContextualPrefixGenerator:
         Returns:
             Tuple of (prefix, input_tokens, output_tokens)
         """
-        if not self.client:
-            # Compliant LLM path: local ollama over HTTP, run OFF the event
-            # loop (urllib blocks; sync work on the loop is the accept-then-
-            # stall mechanism proven on agent-runtime the same day this was
-            # written). Any failure degrades to the template, reported as
-            # backend="template", never as an LLM result.
-            try:
-                prefix, ti, to = await asyncio.to_thread(
-                    self._ollama_prefix, entity_name, entity_type, observations
-                )
-                self._backend = "ollama"
-                self.total_input_tokens += ti
-                self.total_output_tokens += to
-                return prefix, ti, to
-            except Exception as e:
-                logger.warning(f"ollama enrichment unavailable ({e}); template fallback")
-                return self._generate_fallback_prefix(entity_name, entity_type, observations)
-
+        # Local ollama over HTTP, run OFF the event loop (urllib blocks; sync
+        # work on the loop is the accept-then-stall mechanism proven on
+        # agent-runtime the day this was written). Any failure degrades to the
+        # template, reported as backend="template", never as an LLM result.
         try:
-            # Prepare context for LLM
-            context_lines = []
-            context_lines.append(f"Entity Name: {entity_name}")
-            context_lines.append(f"Entity Type: {entity_type}")
-
-            if observations:
-                context_lines.append(f"Observations: {len(observations)}")
-                # Include first few observations
-                for i, obs in enumerate(observations[:3]):
-                    obs_str = str(obs)
-                    if len(obs_str) > 200:
-                        obs_str = obs_str[:200] + "..."
-                    context_lines.append(f"  {i + 1}. {obs_str}")
-
-            context = "\n".join(context_lines)
-
-            # Generate prefix using Claude
-            message = await self.client.messages.create(
-                model=self.model,
-                max_tokens=self.max_tokens,
-                temperature=self.temperature,
-                messages=[{
-                    "role": "user",
-                    "content": f"""Given the following entity information, generate a concise contextual prefix (1-2 sentences) that would help a retrieval system understand what this entity is about.
-
-{context}
-
-Format the prefix as: [Context: <your concise description>]
-
-Keep it under 50 words and focus on the key purpose/domain of this entity.
-
-Respond with ONLY the contextual prefix, nothing else."""
-                }]
+            prefix, ti, to = await asyncio.to_thread(
+                self._ollama_prefix, entity_name, entity_type, observations
             )
-
-            # Extract prefix and token counts
-            prefix = message.content[0].text.strip()
-
-            input_tokens = message.usage.input_tokens
-            output_tokens = message.usage.output_tokens
-
-            self.total_input_tokens += input_tokens
-            self.total_output_tokens += output_tokens
-
-            return prefix, input_tokens, output_tokens
-
+            self._backend = "ollama"
+            self.total_input_tokens += ti
+            self.total_output_tokens += to
+            return prefix, ti, to
         except Exception as e:
-            logger.error(f"Error generating prefix with LLM: {e}")
-            # Fall back to heuristic
+            logger.warning(f"ollama enrichment unavailable ({e}); template fallback")
             return self._generate_fallback_prefix(entity_name, entity_type, observations)
 
     def _ollama_prefix(
@@ -211,7 +127,7 @@ Respond with ONLY the contextual prefix, nothing else."""
             ).encode(),
             headers={"Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.urlopen(req, timeout=OLLAMA_TIMEOUT_S) as resp:
             data = json.loads(resp.read())
         text = (data.get("response") or "").strip().strip('"')
         if not text:
@@ -252,20 +168,8 @@ Respond with ONLY the contextual prefix, nothing else."""
         return prefix, 0, 0
 
     def get_cost_estimate(self) -> float:
-        """
-        Estimate cost based on tokens used.
-
-        Returns:
-            Total cost in USD
-        """
-        # Haiku pricing (as of 2024)
-        COST_PER_1K_INPUT = 0.00025
-        COST_PER_1K_OUTPUT = 0.00125
-
-        input_cost = (self.total_input_tokens / 1000) * COST_PER_1K_INPUT
-        output_cost = (self.total_output_tokens / 1000) * COST_PER_1K_OUTPUT
-
-        return input_cost + output_cost
+        """Local inference has no per-token price; always 0.0 (key kept for callers)."""
+        return 0.0
 
     def get_stats(self) -> Dict[str, Any]:
         """Get usage statistics."""
@@ -274,9 +178,8 @@ Respond with ONLY the contextual prefix, nothing else."""
             "total_output_tokens": self.total_output_tokens,
             "total_tokens": self.total_input_tokens + self.total_output_tokens,
             "estimated_cost_usd": self.get_cost_estimate(),
-            "model": self.model,
-            "anthropic_available": ANTHROPIC_AVAILABLE,
-            "backend": self._backend or ("anthropic" if self.client else "untried"),
+            "model": self.ollama_model,
+            "backend": self._backend or "untried",
             "using_fallback": (self._backend or "template") == "template",
         }
 

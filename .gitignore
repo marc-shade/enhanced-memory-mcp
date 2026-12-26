@@ -83,8 +83,9 @@ tool_registry/
 .tmpdata/
 
 # Literal path artifacts: directories named for an unexpanded shell variable,
-# created when a script runs with the variable unset. Patterns are literal in
-# gitignore; there is no expansion here.
+# created when a script runs with the variable unset. The opening brace is
+# escaped as [{] so ripgrep parses .gitignore cleanly too.
 $HOME/
-${AGENTIC_SYSTEM_PATH:-*
+$[{]AGENTIC_SYSTEM_PATH:-*
 /~/
+.ruff_cache/

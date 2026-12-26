@@ -26,23 +26,14 @@ from typing import Dict, List
 import logging
 
 def _get_storage_base() -> Path:
-    """Detect storage base path based on platform."""
+    """AGENTIC_SYSTEM_PATH if it names an existing path, else the repository root."""
     env_path = os.environ.get("AGENTIC_SYSTEM_PATH")
     if env_path and Path(env_path).exists():
         return Path(env_path)
 
-    system = platform.system()
-    if system == "Darwin":  # macOS
-        if Path(str(_STORAGE_BASE)).exists():
-            return Path(str(_STORAGE_BASE))
-        elif Path(str(_STORAGE_BASE)).exists():
-            return Path(str(_STORAGE_BASE))
-    elif system == "Linux":
-        if Path(str(_STORAGE_BASE)).exists():
-            return Path(str(_STORAGE_BASE))
-        elif Path(str(_STORAGE_BASE)).exists():
-            return Path(str(_STORAGE_BASE))
-    return Path(__file__).parent.parent
+    # No usable override: the repository this file sits in. (Until 2026-11-17, on macOS
+    # and Linux, this point read _STORAGE_BASE, the value being computed: NameError.)
+    return Path(__file__).resolve().parents[2]
 
 
 _STORAGE_BASE = _get_storage_base()
@@ -51,7 +42,7 @@ _STORAGE_BASE = _get_storage_base()
 logger = logging.getLogger(__name__)
 
 # Cluster brain database - shared location accessible by all nodes
-CLUSTER_DB_PATH = Path(os.path.join(os.environ.get("AGENTIC_SYSTEM_PATH", str(_STORAGE_BASE)), "databases/cluster/cluster_brain.db"))
+CLUSTER_DB_PATH = _STORAGE_BASE / "databases/cluster/cluster_brain.db"
 
 # Node roles and their specialties - loaded from config
 def _load_node_roles() -> dict:

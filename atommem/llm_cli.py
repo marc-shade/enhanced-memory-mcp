@@ -24,6 +24,8 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
@@ -79,23 +81,42 @@ class Provider:
     binary: str
     args: List[str]
     timeout: int = 60
+    isolated: bool = False
 
 
 def _default_providers() -> List[Provider]:
     # Order = preference. Each entry is a CLI looked up on PATH; a provider that
-    # is not installed exits non-zero, _run returns None, and the next provider
-    # is tried. All of them are optional -- with none installed the callers fall
+    # is not installed or exits non-zero returns None and the next provider is
+    # tried. All of them are optional -- with none installed the callers fall
     # back to their non-LLM path.
     # Set MEMORY_LLM_CLI to prepend your own command (e.g. a local model runner).
+    # Untrusted stored memory text only reaches claude with every tool, setting
+    # file, slash command, and MCP server disabled from an empty temp cwd.
     providers: List[Provider] = []
     custom = os.environ.get("MEMORY_LLM_CLI")
     if custom:
         providers.append(Provider("custom", custom, [], timeout=120))
+    ollama_model = os.environ.get("MEMORY_ATOMMEM_OLLAMA_MODEL", "gemma4:e4b-it-q8_0")
     providers += [
-        Provider("claude", "claude", ["--print", "--model", "haiku", "--"], timeout=60),
-        Provider("codex", "codex", ["exec", "-m", "gpt-5.5", "--"], timeout=90),
-        Provider("gemini", "gemini", [], timeout=60),
-        Provider("ollama", "ollama", ["run", "gpt-oss:20b-cloud"], timeout=90),
+        Provider(
+            "claude",
+            "claude",
+            [
+                "--print",
+                "--tools",
+                "",
+                "--setting-sources",
+                "",
+                "--strict-mcp-config",
+                "--disable-slash-commands",
+                "--model",
+                "haiku",
+                "--",
+            ],
+            timeout=60,
+            isolated=True,
+        ),
+        Provider("ollama", "ollama", ["run", ollama_model], timeout=90),
     ]
     return providers
 
@@ -118,7 +139,9 @@ def _extract_json(output: str) -> Optional[Any]:
         s = fence.group(1).strip()
     try:
         return json.loads(s)
-    except json.JSONDecodeError:
+    except RecursionError:
+        return None
+    except ValueError:
         pass
     # Reasoning-model preambles never start a line with an opening brace or
     # bracket; jump to the first line that does. Prose like "Here: {...}"
@@ -142,7 +165,7 @@ def _extract_json(output: str) -> Optional[Any]:
                 if depth == 0:
                     try:
                         return json.loads(s[start : i + 1])
-                    except json.JSONDecodeError:
+                    except (ValueError, RecursionError):
                         break
     return None
 
@@ -171,16 +194,24 @@ class HeadlessLLM:
             return None
         cmd = [path] + p.args + [prompt]
         try:
-            res = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=p.timeout,
-                stdin=subprocess.DEVNULL,  # codex/others hang waiting on stdin otherwise
-            )
+            with (
+                tempfile.TemporaryDirectory(prefix="atommem-cli-")
+                if p.isolated
+                else nullcontext()
+            ) as cwd:
+                res = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=p.timeout,
+                    stdin=subprocess.DEVNULL,
+                    cwd=cwd,
+                )
         except subprocess.TimeoutExpired:
             return None
         except Exception:
+            return None
+        if res.returncode != 0:
             return None
         out = (res.stdout or "").strip()
         if not out and res.stderr:

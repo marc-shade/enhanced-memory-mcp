@@ -47,15 +47,12 @@ def register_agi_phase4_tools(app, db_path: Path):
         reasoning_trace: Optional[List[str]] = None
     ) -> Dict[str, Any]:
         """
-        Record current meta-cognitive awareness state
+        Store one row of agent-reported awareness numbers.
 
-        Track how aware the agent is of:
-        - Its own existence and state (self-awareness)
-        - What it knows and doesn't know (knowledge-awareness)
-        - How it thinks and reasons (process-awareness)
-        - Its limitations and boundaries (limitation-awareness)
-
-        Also tracks cognitive load, confidence, and reasoning trace.
+        Every value (self/knowledge/process/limitation awareness, cognitive load,
+        confidence) is supplied by the caller and written to the metacognition table in
+        memory.db as given. Nothing is measured, inferred or validated here, and no
+        other tool or recall path reads these values to change behavior.
 
         Returns:
             state_id and recorded values
@@ -89,9 +86,11 @@ def register_agi_phase4_tools(app, db_path: Path):
         agent_id: str
     ) -> Optional[Dict[str, Any]]:
         """
-        Get current meta-cognitive state for agent
+        Read back the latest row written by record_metacognitive_state for this agent.
 
-        Returns latest awareness levels and cognitive state.
+        Returns exactly the caller-supplied numbers stored earlier, or None if none
+        were recorded. It is a lookup, not an assessment of the agent.
+
         """
         return metacog.get_current_state(agent_id)
 
@@ -110,15 +109,11 @@ def register_agi_phase4_tools(app, db_path: Path):
         discovery_context: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """
-        Identify and record a knowledge gap for targeted learning
+        Store a caller-described knowledge gap as a row (domain, text, type, severity).
 
-        Gap types:
-        - factual: Missing factual knowledge
-        - procedural: Don't know how to do something
-        - conceptual: Lack conceptual understanding
-        - meta: Don't know what you don't know
-
-        Severity: 0.0 (minor) to 1.0 (critical)
+        Nothing detects gaps: the description, type and severity are caller input
+        written to memory.db unchanged. No learning is scheduled and no other
+        component reads the gap list.
 
         Returns:
             gap_id and details
@@ -148,12 +143,10 @@ def register_agi_phase4_tools(app, db_path: Path):
         min_severity: float = 0.0
     ) -> List[Dict[str, Any]]:
         """
-        Get knowledge gaps for targeted learning
+        List stored knowledge-gap rows, as written by identify_knowledge_gap.
 
-        Filter by status: open, learning, resolved
-        Filter by minimum severity (0.0-1.0)
+        A filtered SQLite read; it does not detect or rank new gaps.
 
-        Returns list of gaps ordered by severity.
         """
         return metacog.get_knowledge_gaps(
             agent_id=agent_id,
@@ -168,10 +161,11 @@ def register_agi_phase4_tools(app, db_path: Path):
         learning_plan: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """
-        Update knowledge gap learning progress
+        Overwrite the caller-reported progress value on a stored knowledge-gap row.
 
-        Progress: 0.0 (not started) to 1.0 (fully learned)
-        Auto-resolves gap when progress reaches 1.0
+        Records what the caller reports; no learning is performed or verified. A
+        progress value of 1.0 or more marks the gap resolved, and an optional
+        learning plan is stored as given.
 
         Returns:
             Updated gap status
@@ -202,15 +196,11 @@ def register_agi_phase4_tools(app, db_path: Path):
         context: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """
-        Track usage and effectiveness of reasoning strategy
+        Record one caller-reported use of a named reasoning strategy (success flag, confidence).
 
-        Strategy types:
-        - deductive: General rules → specific cases
-        - inductive: Specific examples → general patterns
-        - abductive: Effects → likely causes
-        - analogical: Reason by analogy
-
-        Tracks success rate and confidence over time.
+        The tool counts usage and updates success statistics from the flags callers
+        send; it does not observe the reasoning itself, and strategy_type is a free
+        label. Returns an echo of the inputs, not the updated statistics.
 
         Returns:
             Updated strategy statistics
@@ -238,10 +228,11 @@ def register_agi_phase4_tools(app, db_path: Path):
         min_usage: int = 3
     ) -> List[Dict[str, Any]]:
         """
-        Get most effective reasoning strategies
+        List strategies whose caller-reported success rate and usage count pass the given minimums.
 
-        Filters by minimum success rate and usage count.
-        Returns strategies proven to work well.
+        A SQLite aggregate over data callers supplied via track_reasoning_strategy;
+        the result is only as meaningful as those self-reports, and nothing applies
+        the strategies.
 
         Returns:
             List of effective strategies with statistics
@@ -265,15 +256,12 @@ def register_agi_phase4_tools(app, db_path: Path):
         target_value: Optional[float] = None
     ) -> Dict[str, Any]:
         """
-        Update a performance metric with trend analysis
+        Append a caller-supplied value to a named metric's history (last 100 kept).
 
-        Categories:
-        - cognitive: reasoning_speed, reasoning_accuracy, creativity
-        - knowledge: breadth, depth, retention
-        - social: communication, collaboration, empathy
-        - meta: self_awareness, adaptation_speed, learning_rate
-
-        Automatically tracks trend (improving/declining/stable).
+        The first call for a metric also sets its baseline to that value. The value is
+        not measured by this server. The return value only echoes the inputs; trend
+        labels are not computed here and appear only if get_performance_trends reads
+        them from the performance_trends view.
 
         Returns:
             Updated metric with trend
@@ -299,10 +287,10 @@ def register_agi_phase4_tools(app, db_path: Path):
         category: Optional[str] = None
     ) -> List[Dict[str, Any]]:
         """
-        Get performance trends across metrics
+        Read rows of the performance_trends view for the agent.
 
-        Filter by category or get all metrics.
-        Includes trend analysis (improving/declining/stable).
+        Reports what update_performance_metric callers stored; trend values come from
+        the view definition in memory.db, not from this tool.
 
         Returns:
             List of metrics with trends and progress
@@ -323,13 +311,10 @@ def register_agi_phase4_tools(app, db_path: Path):
         improvement_goals: Dict[str, Any]
     ) -> Dict[str, Any]:
         """
-        Start a new self-improvement cycle
+        Create a cycle row holding the caller's improvement goals.
 
-        Cycle types:
-        - performance: Improve execution performance
-        - knowledge: Fill knowledge gaps
-        - reasoning: Improve reasoning quality
-        - meta: Improve meta-cognitive awareness
+        Bookkeeping only: it starts no improvement process and measures nothing.
+        Returns the new cycle_id. The cycle_type label is free text to the store.
 
         Returns:
             cycle_id and cycle_number
@@ -354,9 +339,10 @@ def register_agi_phase4_tools(app, db_path: Path):
         identified_weaknesses: List[str]
     ) -> Dict[str, Any]:
         """
-        Assess baseline performance before improvement
+        Store caller-supplied baseline metrics and weaknesses on a cycle row.
 
-        Establishes what needs to improve.
+        Nothing is measured. The returned baseline_performance is the plain mean of the
+        values you passed in.
 
         Returns:
             Baseline assessment summary
@@ -438,9 +424,10 @@ def register_agi_phase4_tools(app, db_path: Path):
         next_recommendations: List[str]
     ) -> Dict[str, Any]:
         """
-        Complete improvement cycle and record learnings
+        Mark a cycle completed and store the caller's lessons and recommendations.
 
-        Captures insights and recommendations for future cycles.
+        Text is stored as given; nothing summarizes the cycle or feeds the lessons
+        back into any other component.
 
         Returns:
             Completion summary
@@ -465,10 +452,9 @@ def register_agi_phase4_tools(app, db_path: Path):
         limit: int = 10
     ) -> List[Dict[str, Any]]:
         """
-        Get improvement cycle history
+        List stored improvement-cycle rows for the agent (optionally by cycle_type).
 
-        Shows past cycles with results.
-        Filter by cycle type if desired.
+        A SQLite read of caller-supplied cycle data, newest limit rows.
 
         Returns:
             List of past improvement cycles
@@ -485,9 +471,11 @@ def register_agi_phase4_tools(app, db_path: Path):
         min_success_rate: float = 0.7
     ) -> List[Dict[str, Any]]:
         """
-        Get improvement strategies that have worked well
+        Group completed cycles by their stored strategies JSON and return groups at or above min_success_rate.
 
-        Analyzes past cycles to find successful patterns.
+        Success flags come from validate_improvements, which compares caller-supplied
+        metrics, so this ranks self-reported outcomes. It does not test whether a
+        strategy caused any improvement.
 
         Returns:
             List of effective strategies with success rates
@@ -512,16 +500,10 @@ def register_agi_phase4_tools(app, db_path: Path):
         requires_response: bool = False
     ) -> Dict[str, Any]:
         """
-        Send coordination message to another agent
+        Insert a message row into a shared SQLite mailbox (recipient None = broadcast).
 
-        Message types:
-        - request: Requesting assistance
-        - response: Responding to request
-        - notification: Informing of event
-        - coordination: Coordinating shared task
-
-        Priority: 0.0 (low) to 1.0 (urgent)
-        Set recipient_agent_id=None for broadcast.
+        There is no delivery, push or wake-up: a recipient sees the message only when
+        it calls receive_coordination_messages. Content is stored as given.
 
         Returns:
             message_id
@@ -549,10 +531,9 @@ def register_agi_phase4_tools(app, db_path: Path):
         status: str = "pending"
     ) -> List[Dict[str, Any]]:
         """
-        Receive pending coordination messages
+        Read this agent's mailbox rows with the given status and mark them delivered.
 
-        Auto-marks messages as 'delivered' when received.
-        Filter by status: pending, delivered, acknowledged, completed
+        Polling only; the read changes message status as a side effect.
 
         Returns:
             List of messages for this agent
@@ -568,10 +549,9 @@ def register_agi_phase4_tools(app, db_path: Path):
         response_content: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """
-        Acknowledge receipt of coordination message
+        Set a mailbox row to acknowledged and, if response_content is given, insert a reply row.
 
-        Optionally provide response content.
-        Auto-sends response message if content provided.
+        Only the mailbox rows change; no task is executed or tracked beyond the status.
 
         Returns:
             Acknowledgment status
@@ -592,10 +572,9 @@ def register_agi_phase4_tools(app, db_path: Path):
         agent_id: Optional[str] = None
     ) -> List[Dict[str, Any]]:
         """
-        Get pending coordination tasks requiring attention
+        List pending mailbox rows (optionally for one agent), ordered by priority and age.
 
-        Filter by agent or get all pending tasks.
-        Ordered by priority and age.
+        A SQLite read of messages callers sent; it does not create or assign tasks.
 
         Returns:
             List of pending coordination messages

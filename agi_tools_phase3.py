@@ -370,7 +370,13 @@ def register_agi_phase3_tools(app: FastMCP, db_path: str):
         emotional_weight: float = 0.4
     ) -> Dict[str, Any]:
         """
-        Set attention weights for selective retrieval
+        Store an attention weight for an entity, used by get_attended_memories.
+
+        The stored score combines relevance_score with the three weights, but
+        recency and frequency are NOT measured: each is a fixed 0.5 (see
+        agi/associative_network.py), so recency_weight and frequency_weight
+        only scale a constant. Only relevance_score and the entity's stored
+        emotional salience change the result.
 
         Args:
             entity_id: Entity to attend to

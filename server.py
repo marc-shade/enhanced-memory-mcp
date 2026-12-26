@@ -17,7 +17,8 @@ import json
 import logging
 import logging.handlers
 import os
-import pickle
+import payload_codec
+import platform
 import sqlite3
 
 # TPU Importance Scoring - Add to Python path with platform detection
@@ -39,11 +40,14 @@ from sandbox.security import comprehensive_safety_check, sanitize_output
 
 
 def _get_storage_base() -> Path:
-    """Resolve the optional surrounding agentic-system checkout.
+    """Resolve the surrounding agentic-system checkout.
 
-    Only used to put an optional hooks directory on sys.path; the memory server
-    runs standalone without it. Set AGENTIC_SYSTEM_PATH to point at a checkout,
-    otherwise this resolves relative to the repository.
+    Only used to put the optional hooks directory (tpu_importance) on
+    sys.path. AGENTIC_SYSTEM_PATH wins when set; otherwise resolve relative
+    to this file, following symlinks, so the node runtime dirs that are
+    symlinked into the git clone resolve to the clone. Replaced a
+    platform-specific path table on 2026-08-25 (same behaviour as the
+    standalone release).
     """
     env_base = os.environ.get("AGENTIC_SYSTEM_PATH")
     if env_base:
@@ -103,10 +107,10 @@ logging.root.setLevel(logging.INFO)
 #
 # Routine INFO stays in the file, because MCP clients treat stderr chatter as
 # errors. But warnings here are not chatter: a skipped tool group, a missing
-# dependency, or the database split-brain banner are exactly what an installer
+# dependency, or the database split-brain banner are exactly what an operator
 # has to see, and routing them only to a rotating file under /tmp meant nobody
-# ever did. The governance group failed to register on every machine without a
-# separate private checkout and the sole record was a line in that file.
+# ever did. The AGI Phase 1 group failed to register on every startup and the
+# sole record was a line in that file.
 #
 # If this is noisy in your client, the noise is the signal: a healthy install
 # skips nothing. Set MEMORY_LOG_STDERR=0 to silence it anyway.
@@ -121,8 +125,8 @@ logger = logging.getLogger("enhanced-memory-git")
 
 # Resolution order lives in memory_paths so the code-execution API and anything
 # else that opens the database directly cannot drift from what the server uses.
+from hub_shared_names import hub_shared_matches, shared_dir
 from memory_paths import get_memory_paths as _get_memory_paths
-
 
 # Configuration
 MEMORY_DIR, DB_PATH = _get_memory_paths()
@@ -414,42 +418,23 @@ def init_database():
 
 
 def compress_data(data: Any) -> tuple[bytes, int, int, float]:
-    """Compress data using zlib with maximum compression"""
-    serialized = pickle.dumps(data)
+    """Compress data as JSON + zlib (rules/security.md: JSON only for new data)."""
+    serialized = json.dumps(data, default=str).encode("utf-8")
     original_size = len(serialized)
-    compressed = zlib.compress(serialized, level=9)
+    compressed = payload_codec.encode_payload(data)
     compressed_size = len(compressed)
     compression_ratio = compressed_size / original_size if original_size > 0 else 1.0
     return compressed, original_size, compressed_size, compression_ratio
 
 
 def decompress_data(compressed: bytes) -> Any:
-    """Decompress and deserialize data.
+    """Decode any historical encoding of entities/memory_versions.compressed_data.
 
-    Tolerant of the historical encodings present in entities.compressed_data:
-    zlib+pickle (canonical write path), zlib+json, zlib+plain-text (episodic /
-    insight entities), and gzip (service_event, magic 1f 8b). Read-path only —
-    the write path still uses zlib+pickle. Mirrors
-    memory_db_service_v2._decompress_data so all callers see one shape.
-    Previously this assumed zlib+pickle and raised on ~76% of entities, which
-    broke detect_memory_conflicts and any tool reading compressed_data.
+    Legacy zlib+pickle rows go through payload_codec's no-globals unpickler
+    until migrations/reencode_legacy_pickle.py has been applied; with
+    ENHANCED_MEMORY_LEGACY_PICKLE=0 such a row raises LegacyPickleError.
     """
-    try:
-        decompressed = zlib.decompress(compressed)
-    except zlib.error:
-        import gzip
-
-        decompressed = gzip.decompress(compressed)
-    # SECURITY: pickle source is the system's OWN local DB
-    # (~/.claude/enhanced_memories/memory.db), written by this server's compress
-    # path — first-party trusted data, not external input. (Pre-existing behavior.)
-    try:
-        return pickle.loads(decompressed)
-    except Exception:
-        try:
-            return json.loads(decompressed.decode("utf-8"))
-        except Exception:
-            return {"observations": [decompressed.decode("utf-8", errors="replace")]}
+    return payload_codec.decode_payload(compressed)
 
 
 def calculate_checksum(data: bytes) -> str:
@@ -557,68 +542,219 @@ def create_version(
 # ORIGINAL TOOLS WITH VERSION CONTROL ADDED
 
 
+def _http_run_kwargs(env) -> dict[str, Any]:
+    """Keyword arguments for `app.run()` in HTTP modes, from the environment.
+
+    MCP_TRANSPORT: "sse" -> SSE; "streamable-http" or "http" -> streamable HTTP,
+    stateless unless MCP_STATELESS_HTTP is 0/false/no/off. Always bound to
+    MCP_HOST (default 127.0.0.1) and MCP_PORT (default 9106). Confirmed against
+    fastmcp 2.14.1: FastMCP.run(transport, show_banner, **kw) forwards host, port
+    and stateless_http to run_http_async; SSE has no stateless mode.
+    """
+    mode = env.get("MCP_TRANSPORT", "stdio").lower()
+    host = env.get("MCP_HOST", "127.0.0.1")
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError(f"MCP_HOST must be loopback, got {host!r}")
+    kwargs: dict[str, Any] = {
+        "transport": "sse" if mode == "sse" else "streamable-http",
+        "host": host,
+        "port": int(env.get("MCP_PORT", "9106")),
+    }
+    if kwargs["transport"] == "streamable-http":
+        kwargs["stateless_http"] = env.get("MCP_STATELESS_HTTP", "1").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+            "off",
+        )
+    return kwargs
+
+
+_POST_WRITE_TASKS: set = set()
+
+# Entity types stored without a model-written [Context: ...] line. The memory check
+# (ops/memory_canary.py) writes one probe every 30 minutes; enriching it loaded the
+# 11 GB enrichment model, which pushed the embedding model off a shared GPU, and the
+# check's own next step then timed out (ai-lab, 2026-12-22).
+_NOT_ENRICHED_TYPES = frozenset({"canary_probe"})
+
+
+async def _post_write_work(
+    entities: list[dict[str, Any]], new_ids: list[int]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Vector indexing, then contextual enrichment, then a re-index so the
+    vector sees the [Context: ...] observation.
+
+    Indexing goes FIRST: enrichment waits on a model for up to
+    ENRICHMENT_OLLAMA_TIMEOUT_S per entity, and with enrichment first a new
+    memory stayed invisible to dense recall for that whole wait (measured
+    2026-11-12 on a staging stack: no vector point 60s after the write).
+    Never raises: failures are reported in the returned stats and the sweeper
+    retries indexing."""
+
+    async def _index() -> dict[str, Any]:
+        try:
+            from vector_write_indexer import index_entities as _vwi_index
+
+            if new_ids:
+                return await asyncio.to_thread(_vwi_index, new_ids)
+            return {}
+        except Exception as exc:
+            return {"indexed": 0, "error": str(exc)}
+
+    vector_stats = await _index()
+    to_enrich = [e for e in entities if e.get("entityType") not in _NOT_ENRICHED_TYPES]
+    if entities and not to_enrich:
+        return {"enriched": 0, "failed": 0, "skipped": len(entities)}, vector_stats
+    try:
+        enrichment_stats = await _enrich_new_entities(to_enrich)
+    except Exception as exc:
+        logger.error(f"background enrichment failed: {exc}")
+        enrichment_stats = {"enriched": 0, "failed": len(entities), "error": str(exc)}
+    if enrichment_stats.get("enriched"):
+        reindexed = await _index()
+        if reindexed.get("error") and not vector_stats.get("error"):
+            vector_stats["reindex_error"] = reindexed["error"]
+        elif reindexed.get("indexed"):
+            vector_stats = {**reindexed, "reindexed_after_enrichment": True}
+    return enrichment_stats, vector_stats
+
+
+def _spawn_post_write(
+    entities: list[dict[str, Any]], new_ids: list[int]
+) -> "asyncio.Task":
+    """Start _post_write_work as a task that outlives the request; a strong
+    reference is held until it finishes so it cannot be garbage collected."""
+    task = asyncio.ensure_future(_post_write_work(entities, new_ids))
+    _POST_WRITE_TASKS.add(task)
+    task.add_done_callback(_POST_WRITE_TASKS.discard)
+    return task
+
+
 @app.tool()
-async def create_entities(entities: list[dict[str, Any]]) -> dict[str, Any]:
+async def create_entities(
+    entities: list[dict[str, Any]], origin: str | dict[str, Any] | None = None
+) -> dict[str, Any]:
     """
     Create entities with compression, storage, automatic versioning, and contextual enrichment.
 
-    CONCURRENT ACCESS: Uses memory-db Unix socket service for database operations.
-    CONTEXTUAL ENRICHMENT: prepends one "[Context: ...]" observation per entity.
-    Since 2026-08-24 the prefix is generated by LOCAL ollama
-    (ENRICHMENT_OLLAMA_MODEL, default gemma4:e4b-it-q8_0, think disabled) when
-    the local daemon answers, else the TEMPLATE "[Context: This is a {type}
-    entity named '{name}'...]". The Anthropic branch stays dead by policy (no
-    direct AI SDK calls). Every prefix stored before 2026-08-24 is the
-    template (2,429/2,429 measured). The response's
-    `contextual_enrichment.backend` ("ollama"|"template") and `using_llm` say
-    which branch ran for THIS call; trust those, not this description.
+    Writes go through the memory-db socket service (safe under concurrent callers).
+    Each entity gets one "[Context: ...]" observation prepended: generated by the local
+    ollama model (ENRICHMENT_OLLAMA_MODEL) when the daemon answers, else a fixed template.
+    The entity is stored first; enrichment and vector indexing run in the background and
+    the call waits at most MEMORY_WRITE_ENRICH_WAIT_S (default 1.0). When they finish in
+    time, `contextual_enrichment.backend` ("ollama" | "template") and `using_llm` report
+    which ran; otherwise `contextual_enrichment` and `vector_indexing` are
+    {"status": "scheduled", "background": true}. Names must be unique; an existing name creates a new
+    version rather than a duplicate.
+
+    A new entity of an auto-generated type (default prefix `reasoning_lesson`) that is a
+    near-duplicate of a live same-type entity is not stored: it is reported under
+    `absorbed` (which entity took it) and the existing entity's reinforcement count rises.
 
     Args:
         entities: List of entity objects with name, entityType, and observations
+        origin: Who is writing: an agent/hook name, or {"agent", "session", "channel"}.
+            Provenance only, never used for authorization. Omitted writes are
+            recorded as agent "unknown" and counted in get_memory_status.
 
     Returns:
         Results with compression statistics and entity details
     """
     try:
-        # Delegate to memory-db service for concurrent access
-        response = await memory_client.create_entities(entities)
+        # Delegate to memory-db service for concurrent access. Origin rides on
+        # each entity copy (memory_client forwards entities verbatim, so no
+        # client change is needed; an old service ignores the extra key).
+        wire_entities = entities
+        if origin is not None:
+            wire_entities = [
+                {**e, "origin": e.get("origin", origin)} if isinstance(e, dict) else e
+                for e in entities
+            ]
+        response = await memory_client.create_entities(wire_entities)
 
         if response.get("success"):
-            # Apply contextual enrichment to newly created entities
-            enrichment_stats = await _enrich_new_entities(entities)
+            # Store first, enrich afterwards: the write has landed. Enrichment
+            # (LLM, up to ENRICHMENT_OLLAMA_TIMEOUT_S per entity) and vector
+            # indexing run in a background task; the caller waits at most
+            # MEMORY_WRITE_ENRICH_WAIT_S for them, so a slow or absent model
+            # host cannot hold up the write. The sweeper self-heals anything
+            # the task does not finish (vector_write_indexer.start_sweeper).
+            new_ids = [
+                r.get("id")
+                for r in response.get("results", [])
+                if isinstance(r, dict) and r.get("id") is not None
+            ]
+            stored_names = {
+                r.get("name") for r in response.get("results", []) if isinstance(r, dict)
+            }
+            # Absorbed/blocked entities were not stored: enrichment, indexing and tier
+            # scoring have nothing to act on for them. Scrub stored copies before
+            # enrichment/Qdrant indexing so neither Ollama nor vectors see raw secrets.
+            from secret_scrubber import scrub_entity as _scrub_entity
+            from memory_sanitization import strip_injected_memory as _strip_injected
+
+            stored_entities = []
+            for e in entities:
+                if not isinstance(e, dict) or e.get("name") not in stored_names:
+                    continue
+                cleaned_e, _ = _scrub_entity(e)
+                if cleaned_e is None:
+                    continue
+                cleaned_obs = [
+                    _strip_injected(o) if isinstance(o, str) else o
+                    for o in cleaned_e.get("observations", [])
+                ]
+                cleaned_e["observations"] = [o for o in cleaned_obs if o != ""]
+                stored_entities.append(cleaned_e)
+            post_write = _spawn_post_write(stored_entities, new_ids)
+            try:
+                wait_s = float(os.environ.get("MEMORY_WRITE_ENRICH_WAIT_S", "1.0"))
+            except ValueError:
+                wait_s = 1.0
+            try:
+                enrichment_stats, vector_stats = await asyncio.wait_for(
+                    asyncio.shield(post_write), timeout=max(0.0, wait_s)
+                )
+            except asyncio.TimeoutError:
+                enrichment_stats = {"status": "scheduled", "background": True}
+                vector_stats = {"status": "scheduled", "background": True}
 
             # Score importance and assign memory tiers via TPU
-            scoring_stats = await _score_and_tier_entities(entities)
+            scoring_stats = await _score_and_tier_entities(stored_entities)
 
-            # Phase 0 spine repair (2026-07-02): index new entities into the
-            # vector store immediately. Before this, create_entities never
-            # touched Qdrant and semantic_recall was blind to all new memory
-            # (audit: 364/9,841 indexed). Best-effort in a worker thread; the
-            # background sweeper self-heals anything missed here.
-            vector_stats: dict[str, Any] = {}
+            # Layer 1 Head C live write-surprise scoring (read-only on cached controller; fail-soft)
             try:
-                import asyncio as _aio
+                from neural_controller.live_serving import score_write_surprise_batch
 
-                from vector_write_indexer import index_entities as _vwi_index
+                write_surprise_stats = await asyncio.to_thread(
+                    score_write_surprise_batch, stored_entities
+                )
+            except Exception as _ws_exc:
+                write_surprise_stats = {
+                    "active": False,
+                    "reason": f"error:{type(_ws_exc).__name__}",
+                    "scored_count": 0,
+                }
 
-                new_ids = [
-                    r.get("id")
-                    for r in response.get("results", [])
-                    if isinstance(r, dict) and r.get("id") is not None
-                ]
-                if new_ids:
-                    vector_stats = await _aio.to_thread(_vwi_index, new_ids)
-            except Exception as _vwi_err:
-                vector_stats = {"indexed": 0, "error": str(_vwi_err)}
-
-            return {
+            out_payload = {
                 "created": response.get("count", 0),
-                "failed": 0,
+                "failed": response.get("failed", 0),
                 "results": response.get("results", []),
+                "absorbed_count": response.get("absorbed_count", 0),
+                "absorbed": response.get("absorbed", []),
                 "contextual_enrichment": enrichment_stats,
                 "tpu_scoring": scoring_stats,
+                "write_surprise": write_surprise_stats,
                 "vector_indexing": vector_stats,
             }
+            if response.get("secrets_redacted_count"):
+                out_payload["secrets_redacted_count"] = response["secrets_redacted_count"]
+            if response.get("secrets_blocked_count"):
+                out_payload["secrets_blocked_count"] = response["secrets_blocked_count"]
+            if response.get("secret_redactions"):
+                out_payload["secret_redactions"] = response["secret_redactions"]
+            return out_payload
         else:
             # A partial write reports what DID land. That is a measured fact,
             # not a zero-fill: `status: failed` and `error` are both present, so
@@ -661,11 +797,9 @@ async def store_fact_versioned(
     people: list[str] | None = None,
     use_llm: bool = True,
 ) -> dict[str, Any]:
-    """Bi-temporal fact write (Phase 2.2, memory roadmap 2026-07-02): verify
-    THEN execute. verify_fact_before_store only ever returned a decision;
-    nothing executed it, so contradicting facts accumulated side by side —
-    the knowledge-updates weakness every benchmarked memory system shares
-    (even LongMemEval leader MemOS falls there).
+    """Bi-temporal fact write: runs verify_fact_before_store, then applies its decision
+    (store, supersede the contradicted fact, or reject). Returns the decision and the
+    entity written.
 
     Pipeline:
       IGNORE            -> not stored (duplicate), returns the matched fact
@@ -854,6 +988,10 @@ async def _enrich_new_entities(entities: list[dict[str, Any]]) -> dict[str, Any]
                 """,
                     (entity_id, prefix, insert_time),
                 )
+                # Commit per entity: the next iteration awaits the model for up
+                # to OLLAMA_TIMEOUT_S, and an open write transaction held across
+                # that wait locks every other writer out of the database.
+                conn.commit()
 
                 enriched_count += 1
 
@@ -1018,7 +1156,9 @@ async def search_nodes(
             everything if the scope table is missing.
 
     Returns:
-        List of matching entities with version information
+        List of matching entities with version information. On a node that
+        holds the hub's names-only replica, `shared_from_hub` also lists
+        matching names whose note text is kept on the hub.
     """
     try:
         # Delegate to memory-db service for concurrent access
@@ -1026,13 +1166,23 @@ async def search_nodes(
 
         if response.get("success"):
             entities = response.get("results", response.get("entities", []))
-            return {
+            found = {
                 "query": query,
                 "count": len(entities),
                 "confidence": response.get("confidence", 0.0),
                 "low_confidence": response.get("low_confidence", True),
                 "results": entities,
             }
+            shared = hub_shared_matches(
+                shared_dir(MEMORY_DIR),
+                query,
+                limit,
+                scope,
+                frozenset(e["name"] for e in entities if e.get("name")),
+            )
+            if shared is not None:
+                found["shared_from_hub"] = shared
+            return found
         else:
             return _daemon_failure(
                 response.get("error", "Unknown error from memory-db service"),
@@ -1467,6 +1617,17 @@ async def get_memory_status() -> dict:
         response = await memory_client.get_memory_status()
 
         if response.get("success"):
+            # Enrich status with Layer 1/2/3 neural subsystem telemetry (additive, fail-soft)
+            try:
+                from neural_controller.live_serving import get_neural_layer_status
+
+                response["neural_layers"] = await asyncio.to_thread(
+                    get_neural_layer_status, DB_PATH
+                )
+            except Exception as neural_exc:
+                response["neural_layers"] = {
+                    "error": f"{type(neural_exc).__name__}: {neural_exc}"
+                }
             # Return the stats from memory-db
             return response
         else:
@@ -1491,13 +1652,8 @@ async def execute_code(
     """
         Execute Python code in secure sandbox with API access.
 
-        Implements Anthropic's code execution pattern for massive token reduction.
-        Agents write code using APIs instead of calling tools directly.
-
-        Token Savings:
-        - Progressive disclosure: 2,000 → 200 tokens (90% reduction)
-        - Local processing: 50,000 → 500 tokens (99% reduction)
-        - Average: 96.6% token reduction
+        Use it to batch several memory operations in one call or to process large
+        results locally and return only the subset you need.
 
         Security Features:
         - RestrictedPython compilation
@@ -1609,15 +1765,13 @@ except Exception as e:
 # of schema, EAGERLY LOADED into every context window of every session whether or
 # not memory is touched. That was 80% of the harness's entire eager tool-schema tax.
 #
-# MEASURED ON A CLEAN CLONE (stdio tools/list, Python 3.11): 186 tools with the
-# core dependency set, 204 with the optional backends. Both rise by 7 if
-# AGENTIC_SYSTEM_PATH points at a checkout containing scripts/graph-rag.py,
-# which is NOT shipped here. The 142 figure below is the historical decision
-# point, not a current count.
-#
-# If you re-measure, unset AGENTIC_SYSTEM_PATH first. An earlier draft of this
-# comment said 188 because it was measured on a machine that had it set, and
-# a second machine with the same variable "confirmed" it.
+# MEASURED ON THIS TREE 2026-08-15 (stdio tools/list, production venv, Python
+# 3.14): 211 tools. Identical with AGENTIC_SYSTEM_PATH set and unset, because
+# _get_storage_base() below resolves the checkout by platform detection and does
+# not consult that variable. The count was 195 until the AGI Phase 1 group was
+# repaired the same day: its 16 tools had been failing to register on every
+# startup, swallowed by a warning that only reached a log file under /tmp. The
+# 142 figure is the historical decision point, not a current count.
 #
 # Tool count is a selection-accuracy variable, not just a token-cost one: ~18 of
 # those tools were all "retrieve memories given a query" (search_nodes,
@@ -1626,7 +1780,7 @@ except Exception as e:
 # model to pick one of 18 near-synonyms, against 124 other distractors, is a
 # selection problem we manufactured for ourselves.
 #
-# Rather than RENAME every tool (which would break CLAUDE.md, ~15 agent prompts and
+# Rather than RENAME 142 tools (which would break CLAUDE.md, ~15 agent prompts and
 # several hooks that call these names by hand), we keep the front-door names the
 # harness already instructs and demote the long tail to hidden-but-callable:
 #
@@ -1674,8 +1828,8 @@ FRONT_DOOR_TOOLS = {
 def _stamp_front_door_meta() -> int:
     """Mark ONLY the front-door tools as eagerly-loaded, per-tool.
 
-    The better surface (see evaluation/mcp_selection_ab/RESULTS.md): register
-    every tool, but flag only the front door with `anthropic/alwaysLoad` so the
+    The better surface (see evaluation/mcp_selection_ab/RESULTS.md): register all
+    ~142 tools, but flag only the front door with `anthropic/alwaysLoad` so the
     client loads those schemas up front and leaves the rest deferred. The long
     tail then costs its NAMES, not its schemas, and the client's own ToolSearch
     reaches any of it in ONE hop.
@@ -1709,7 +1863,7 @@ def _consolidate_tool_surface() -> None:
     """
     # ENHANCED_MEMORY_SURFACE selects the tool surface:
     #
-    #   frontdoor (DEFAULT) register every tool; stamp ONLY the front door
+    #   frontdoor (DEFAULT) register all ~142 tools; stamp ONLY the front door
     #                       with anthropic/alwaysLoad so the client loads those
     #                       schemas eagerly and leaves the tail deferred. The
     #                       client's own ToolSearch reaches the tail in ONE hop.
@@ -1865,37 +2019,35 @@ if __name__ == "__main__":
     _check_db_path_agreement()
 
     def _run_transport() -> None:
+        try:
+            from mcp_hygiene import install_mcp_hygiene
+
+            install_mcp_hygiene(app)
+        except Exception as _hyg_exc:
+            logger.warning(f"MCP hygiene skipped: {_hyg_exc}")
         _consolidate_tool_surface()
         # Transport selection via MCP_TRANSPORT env:
-        #   "stdio" (default)         — one subprocess per local client
-        #   "sse" | "streamable-http" — HTTP daemon shared across sessions
+        #   "stdio" (default)  - one subprocess per local client
+        #   "sse"              - HTTP daemon, session state held in the process
+        #   "streamable-http" / "http" - HTTP daemon, STATELESS by default
+        #       (MCP_STATELESS_HTTP=0 turns session state back on): a server
+        #       restart does not strand clients holding an old session id.
         transport_mode = os.environ.get("MCP_TRANSPORT", "stdio").lower()
         if transport_mode in ("sse", "streamable-http", "http"):
-            host = os.environ.get("MCP_HOST", "127.0.0.1")
-            port = int(os.environ.get("MCP_PORT", "9106"))
-            try:
-                app.settings.host = host
-                app.settings.port = port
-            except AttributeError as host_err:
-                logger.warning(
-                    "FastMCP settings unavailable (%s) — using defaults", host_err
-                )
+            http_kwargs = _http_run_kwargs(os.environ)
+            host, port = http_kwargs["host"], http_kwargs["port"]
             logger.info(
                 f"Enhanced-memory HTTP transport on {host}:{port} ({transport_mode})"
             )
             # Arm SIGUSR1 stack dumps + timestamped logging (accept-then-stall
-            # self-diagnosis, 2026-08-23). Port-keyed so an operator can tell
-            # two HTTP daemons apart in $STACK_DUMP_DIR. The helper is
-            # fail-soft by design (see stack_dump_on_signal.py): it never
-            # takes the daemon down, so an ImportError here is a packaging
-            # defect and is reported loudly rather than swallowed.
+            # self-diagnosis). Port-keyed so an operator can tell two HTTP
+            # daemons apart in $STACK_DUMP_DIR. stack_dump_on_signal.py ships
+            # in this repository; fail-soft by design so it never takes the
+            # daemon down, while still surfacing a packaging ImportError loudly.
             from stack_dump_on_signal import install as _sd_install
 
             _sd_install(f"port-{port}")
-            app.run(
-                transport="sse" if transport_mode == "sse" else "streamable-http",
-                show_banner=False,
-            )
+            app.run(show_banner=False, **http_kwargs)
         else:
             # Disable banner to prevent stdout pollution (MCP protocol requirement)
             app.run(transport="stdio", show_banner=False)
@@ -2199,20 +2351,132 @@ if __name__ == "__main__":
     except Exception as e:
         logger.warning(f"⚠️  OmniMEM N-hop integration skipped: {e}")
 
-    # Register native semantic (vector) recall — searches the Qdrant
-    # enhanced_memory collection via fedora nomic-embed-text (added 2026-06-07).
+    # Register semantic_recall: dense (Qdrant, embeddinggemma via local ollama
+    # then the LAN host) fused with lexical search by RRF, degrading to whichever
+    # path works. Deliberately NOT wrapped in GuardedToolApp: the vector precheck
+    # would short-circuit the whole tool when the dense backend is down, but the
+    # fused tool must fall back to lexical-only and say so.
     try:
         from semantic_vector_tools import register_semantic_vector_tools
 
-        vector_app = (
-            GuardedToolApp(app, _vector_precheck) if GuardedToolApp is not None else app
-        )
-        register_semantic_vector_tools(vector_app, DB_PATH)
+        register_semantic_vector_tools(app, DB_PATH, memory_client.search_nodes)
         logger.info(
-            "✅ Semantic vector recall integrated (fedora nomic-embed-text, Qdrant enhanced_memory, guarded)"
+            "✅ semantic_recall integrated (fused dense + lexical RRF, local-first embedder)"
         )
     except Exception as e:
         logger.warning(f"⚠️  Semantic vector recall integration skipped: {e}")
+
+    # Register hybrid_recall: RRF (k=60) over search_nodes (lexical) and
+    # semantic_recall (dense). Reports mode="hybrid" only when both answered.
+    try:
+        from hybrid_recall_tools import register_hybrid_recall_tools
+
+        # Deliberately NOT wrapped in GuardedToolApp: the vector precheck would
+        # short-circuit the whole tool when the dense backend is down, but
+        # hybrid_recall must degrade to lexical-only instead.
+        register_hybrid_recall_tools(app, DB_PATH, memory_client.search_nodes)
+        logger.info("✅ hybrid_recall integrated (RRF k=60 over lexical + dense)")
+    except Exception as e:
+        logger.warning(f"⚠️  hybrid_recall integration skipped: {e}")
+
+    # Register Layer 2 RLM distilled_strategies search tool + neural status access.
+    try:
+        from neural_controller.live_serving import (
+            search_distilled_strategies as _search_distilled_strategies,
+        )
+
+        @app.tool()
+        async def search_distilled_strategies(
+            query: str = "",
+            limit: int = 5,
+            domain: str | None = None,
+            min_score: float = 0.15,
+            viewer_agent: str | None = None,
+            scope: str | None = None,
+        ) -> dict[str, Any]:
+            """Search verified Layer 2 procedural recovery strategies distilled from action outcomes.
+
+            Queries `distilled_strategies` (built nightly by the depth=1 RLM distiller)
+            using read-only SQLite + domain/lexical overlap weighted by calibrated confidence,
+            strictly enforcing `visibility IN ('cluster', 'public')` and optional scope filters.
+            Pass an empty query to list the highest-confidence shared active strategies.
+
+            Args:
+                query: Error, command, or task description (empty string lists top strategies).
+                limit: Max strategies to return (1..20, default 5).
+                domain: Optional domain filter (e.g. 'git_ops', 'testing_pytest', 'ssh_cluster').
+                min_score: Minimum relevance score when query is non-empty (default 0.15).
+                viewer_agent: Optional scoped viewer identifier (recorded and enforced fail-closed).
+                scope: Optional project scope filter matching search_nodes.
+            """
+            return await asyncio.to_thread(
+                _search_distilled_strategies,
+                DB_PATH,
+                query,
+                limit=limit,
+                domain=domain,
+                min_score=min_score,
+                viewer_agent=viewer_agent,
+                scope=scope,
+            )
+
+        logger.info(
+            "✅ Layer 2 distilled_strategies tool integrated (search_distilled_strategies)"
+        )
+    except Exception as e:
+        logger.warning(f"⚠️  Layer 2 distilled_strategies tool skipped: {e}")
+
+    # Register Layer 2 bounded depth=1 RLM cross-corpus scan escape hatch (`memory_deep_scan`).
+    try:
+        from neural_controller.deep_scan import run_memory_deep_scan as _run_memory_deep_scan
+
+        @app.tool()
+        async def memory_deep_scan(
+            query: str,
+            entity_type_prefix: str | None = None,
+            name_contains: str | None = None,
+            scope: str | None = None,
+            since_days: int | None = None,
+            max_entities: int = 200,
+            max_subcalls: int = 12,
+            use_llm: bool = True,
+        ) -> dict[str, Any]:
+            """Run a bounded depth=1 cross-corpus memory scan (RLM escape hatch).
+
+            Use for exhaustive multi-entity synthesis or contradiction audits across
+            dozens to hundreds of memories where top-k retrieval is too narrow. Exports
+            the redacted, visibility-filtered slice (`cluster`/`public`) to
+            `$MEMORY_WORK_TMP/em-deep-scan` (default `~/work-tmp/em-deep-scan`, mode
+            `0600`) and runs at most `max_subcalls` (hard ceiling 20) bounded local
+            Ollama map-reduce calls (or deterministic programmatic scan when
+            `use_llm=False`).
+
+            Args:
+                query: Audit or synthesis question over the scoped memory slice.
+                entity_type_prefix: Optional entity_type prefix filter (e.g. 'auto_memory/').
+                name_contains: Optional case-insensitive substring filter on entity name.
+                scope: Optional scope filter matching memory_scope.
+                since_days: Optional recency filter in days.
+                max_entities: Max eligible memories to scan (1..600, default 200).
+                max_subcalls: Max bounded depth=1 Ollama subcalls (1..20, default 12).
+                use_llm: Use local loopback Ollama map-reduce (True) or deterministic lexical scan (False).
+            """
+            return await asyncio.to_thread(
+                _run_memory_deep_scan,
+                DB_PATH,
+                query,
+                entity_type_prefix=entity_type_prefix,
+                name_contains=name_contains,
+                scope=scope,
+                since_days=since_days,
+                max_entities=max_entities,
+                max_subcalls=max_subcalls,
+                use_llm=use_llm,
+            )
+
+        logger.info("✅ Layer 2 RLM deep scan tool integrated (memory_deep_scan)")
+    except Exception as e:
+        logger.warning(f"⚠️  Layer 2 RLM deep scan tool skipped: {e}")
 
     # Register AtomMem upgrades (atomic facts, IDF keyword graph, residual-delta
     # verification, versioned temporal profiles — arXiv 2606.19847, added 2026-06-19).
@@ -2337,50 +2601,13 @@ if __name__ == "__main__":
     except Exception as e:
         logger.warning(f"⚠️  OmniMEM MAU migration skipped: {e}")
 
-    # Patch FastMCP to include _meta for large result size support.
-    # This allows Claude Code to accept tool results up to 500K characters
-    # instead of the default limit. Memory search and retrieval results
-    # can be very large.
-    _LARGE_RESULT_META = {"anthropic/maxResultSizeChars": 500000}
-    # FastMCP 2.x uses _call_tool_mcp(key, arguments) as the MCP-protocol entry point.
-    # Older versions used _mcp_call_tool or _call_tool(key, arguments).
-    # _call_tool in modern FastMCP takes (context) — wrong signature for this shim,
-    # so we prefer _call_tool_mcp when present.
-    if hasattr(app, "_mcp_call_tool"):
-        _call_tool_attr = "_mcp_call_tool"
-    elif hasattr(app, "_call_tool_mcp"):
-        _call_tool_attr = "_call_tool_mcp"
-    else:
-        _call_tool_attr = None
-
-    if _call_tool_attr is not None:
-        _original_call_tool = getattr(app, _call_tool_attr)
-
-        async def _patched_mcp_call_tool(key, arguments):
-            result = await _original_call_tool(key, arguments)
-            if isinstance(result, mcp_types.CallToolResult):
-                if result.meta is None:
-                    result.meta = _LARGE_RESULT_META
-                return result
-            if isinstance(result, tuple) and len(result) == 2:
-                content, structured = result
-                return mcp_types.CallToolResult(
-                    content=list(content),
-                    structuredContent=structured,
-                    meta=_LARGE_RESULT_META,
-                )
-            if isinstance(result, (list, tuple)):
-                return mcp_types.CallToolResult(
-                    content=list(result), meta=_LARGE_RESULT_META
-                )
-            return result
-
-        setattr(app, _call_tool_attr, _patched_mcp_call_tool)
-        logger.info(f"✅ Patched {_call_tool_attr} for 500K result meta")
-    else:
-        logger.warning(
-            "⚠️  Skipping result-meta patch: no compatible _call_tool method found"
-        )
+    # (Removed 2026-11-12: a shim that wrapped app._call_tool_mcp to add
+    # `anthropic/maxResultSizeChars` result meta. FastMCP 2.14.1 binds that
+    # method into the low-level handler at construction, so rebinding the
+    # attribute afterwards was never called; measured with an in-memory Client.
+    # FastMCP's supported per-call route is returning ToolResult(meta=...)
+    # from a tool; per-tool listing meta is set via tool.meta, as
+    # _stamp_front_door_meta does.)
 
     # Phase 0 spine repair (2026-07-02): background vector sweeper. Catches
     # writers that bypass create_entities (memory_promotion.py direct sqlite,

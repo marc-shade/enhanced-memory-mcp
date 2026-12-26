@@ -36,11 +36,13 @@ import difflib
 import hashlib
 import json
 import logging
-import pickle  # tolerant read of legacy zlib+pickle entity rows (first-party db)
 import re
 import sqlite3
 import zlib
+from datetime import date
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from payload_codec import legacy_pickle_allowed, load_legacy_pickle
 
 from atommem.idf_keyword_graph import jaccard_similarity
 from atommem.keywords import extract_keywords
@@ -143,12 +145,11 @@ def _decompress_entity_data(data: Optional[bytes]) -> Optional[Dict[str, Any]]:
     """Tolerant reader for entities.compressed_data — zlib+json, zlib+pickle,
     gzip, or plain text. Returns a dict (or None on empty/undecodable).
 
-    SECURITY NOTE on the pickle branch below: `pickle.loads` is only reached on
-    first-party rows in this server's OWN local memory.db (the same trust model
-    as memory_db_service._decompress_data — our own write path produces the
-    rows). The primary path in _entity_observations uses the plain-text
-    `observations` table and never touches compressed_data, so the pickle
-    fallback is cold except for legacy rows written before that table existed.
+    Legacy zlib+pickle rows are decoded by payload_codec's no-globals unpickler
+    (plain containers and scalars only; anything naming a class is refused) and
+    only while ENHANCED_MEMORY_LEGACY_PICKLE allows it. The primary path in
+    _entity_observations uses the plain-text `observations` table and never
+    touches compressed_data, so this branch is cold except for legacy rows.
     """
     if not data:
         return None
@@ -172,7 +173,9 @@ def _decompress_entity_data(data: Optional[bytes]) -> Optional[Dict[str, Any]]:
         # JSON failed; fall through to the pickle attempt (first-party rows only).
         pass
     try:
-        obj = pickle.loads(decompressed)
+        if not legacy_pickle_allowed():
+            raise ValueError("legacy pickle disabled")
+        obj = load_legacy_pickle(decompressed)
         if isinstance(obj, dict):
             return obj
         if isinstance(obj, list):

@@ -24,15 +24,17 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# Add perception module to path. Optional: absent on a standalone install, in
-# which case the perception import below degrades rather than failing.
-_DEFAULT_AGENTIC_ROOT = str(Path(__file__).resolve().parent.parent.parent)
-PERCEPTION_PATH = Path(
-    os.path.join(
-        os.environ.get("AGENTIC_SYSTEM_PATH", _DEFAULT_AGENTIC_ROOT),
-        "intelligent-agents/perception",
-    )
+# Add perception module to path. The default root is the checkout this file is
+# in (<root>/mcp-servers/enhanced-memory-mcp/visual_memory_tools.py), so no node
+# needs a hardcoded path; AGENTIC_SYSTEM_PATH still overrides it. An empty or
+# blank value counts as unset (a blank one used to give a path relative to the
+# working directory, which then went first on sys.path), and an override is
+# made absolute for the same reason.
+_ENV_AGENTIC_ROOT = os.environ.get("AGENTIC_SYSTEM_PATH", "").strip()
+_AGENTIC_ROOT = (
+    Path(_ENV_AGENTIC_ROOT).expanduser().resolve() if _ENV_AGENTIC_ROOT else Path(__file__).resolve().parents[2]
 )
+PERCEPTION_PATH = _AGENTIC_ROOT / "intelligent-agents" / "perception"
 sys.path.insert(0, str(PERCEPTION_PATH))
 
 
@@ -69,10 +71,12 @@ def register_visual_memory_tools(app, use_tpu: bool = True):
         person_present: bool = False,
     ) -> dict[str, Any]:
         """
-        Store a visual episode with TPU embedding for similarity search.
+        Insert an image episode into the visual_memories SQLite store.
 
-        Uses Edge TPU to extract visual embeddings for LVR-style reasoning.
-        Embeddings enable finding similar visual experiences later.
+        Dedupes by image hash. An embedding is computed only when an Edge TPU is
+        available; without one the row is saved with no embedding and can never be
+        found by visual similarity. Significance gets +0.3 when a face is detected.
+        Does not touch memory.db or Qdrant, and no other recall tool reads this store. Needs the perception module under AGENTIC_SYSTEM_PATH (default: the checkout this server runs from); if it cannot be imported the tool returns success false.
 
         Args:
             image_path: Path to image file
@@ -132,10 +136,10 @@ def register_visual_memory_tools(app, use_tpu: bool = True):
         require_person: bool | None = None,
     ) -> dict[str, Any]:
         """
-        Find visually similar episodes to a query image.
+        Cosine-similarity search over stored TPU embeddings for an image.
 
-        Uses cosine similarity on TPU embeddings to find
-        semantically similar visual experiences.
+        Only episodes stored with a TPU embedding are searchable, and the query image
+        also needs the TPU. With no TPU or an empty store the result is empty. Needs the perception module under AGENTIC_SYSTEM_PATH (default: the checkout this server runs from); if it cannot be imported the tool returns success false.
 
         Args:
             query_image_path: Path to query image
@@ -177,11 +181,11 @@ def register_visual_memory_tools(app, use_tpu: bool = True):
             return {"error": str(e), "success": False}
 
     @app.tool()
-    async def get_recent_visual_episodes(
-        hours: int = 24, limit: int = 50
-    ) -> dict[str, Any]:
+    async def get_recent_visual_episodes(hours: int = 24, limit: int = 50) -> dict[str, Any]:
         """
-        Get recent visual episodes from memory.
+        List visual episodes stored within the last N hours.
+
+        A SQLite read of the visual_memories store; no similarity or ranking.
 
         Args:
             hours: Lookback period in hours (default 24)
@@ -214,7 +218,10 @@ def register_visual_memory_tools(app, use_tpu: bool = True):
     @app.tool()
     async def get_visual_memory_stats() -> dict[str, Any]:
         """
-        Get statistics about visual memory system.
+        Return counts from the visual_memories store and whether a TPU is available.
+
+        Statistics only; an empty store reports zero episodes. Requires the perception
+        module (see store_visual_episode).
 
         Returns:
             Statistics including episode counts, embedding coverage,
@@ -240,11 +247,11 @@ def register_visual_memory_tools(app, use_tpu: bool = True):
     @app.tool()
     async def cluster_visual_memories(n_clusters: int = 10) -> dict[str, Any]:
         """
-        Cluster visual memories for manifold-based compression.
+        Run k-means over stored TPU embeddings and save cluster assignments.
 
-        Uses k-means clustering on embeddings to group similar
-        visual experiences. Implements the manifold hypothesis
-        from LVR research for organized visual concept space.
+        Operates only on episodes that have an embedding; the cluster labels are not
+        used by any search tool here. Returns an error entry if too few embeddings
+        exist.
 
         Args:
             n_clusters: Number of clusters to create (default 10)
@@ -279,14 +286,12 @@ def register_visual_memory_tools(app, use_tpu: bool = True):
         min_significance: float = 0.0,
     ) -> dict[str, Any]:
         """
-        Hybrid text + visual search across visual memories.
+        Combine substring text matching with TPU-embedding similarity over visual episodes.
 
-        Combines text-based search (context, activity, scene) with
-        visual similarity (TPU embeddings) for multimodal retrieval.
-
-        Implements LVR-style multimodal memory recall where both
-        semantic and visual signals contribute to finding relevant
-        past experiences.
+        Text score is a match on the context, activity and scene fields, not a
+        semantic embedding. The visual score exists only when query_image_path is
+        given, a TPU is available, and episodes carry embeddings. The weights are
+        applied as supplied. Does not touch memory.db or Qdrant, and no other recall tool reads this store.
 
         Args:
             text_query: Text to search in context/metadata
@@ -373,17 +378,15 @@ def register_visual_memory_tools(app, use_tpu: bool = True):
 
     @app.tool()
     async def find_similar_adapted(
-        query_image_path: str,
-        k: int = 5,
-        min_significance: float = 0.0,
-        use_adapted: bool = True,
+        query_image_path: str, k: int = 5, min_significance: float = 0.0, use_adapted: bool = True
     ) -> dict[str, Any]:
         """
-        Find similar episodes using adapter-enhanced embeddings.
+        Cosine search on 256-dim embeddings produced by a small linear adapter applied to 1001-dim TPU outputs.
 
-        Uses CLIP-Adapter style transformation for improved
-        semantic similarity. Transforms 1001-dim TPU logits
-        to 256-dim adapted embeddings.
+        Needs a trained adapter weights file (visual_adapter.npz) and episodes that
+        were re-encoded with it (reencode_visual_episodes); the adapter is a numpy
+        projection, not a vision-language model. Use get_adapted_visual_stats to see
+        whether it is trained and how many episodes have adapted embeddings.
 
         Args:
             query_image_path: Path to query image
@@ -428,11 +431,10 @@ def register_visual_memory_tools(app, use_tpu: bool = True):
     @app.tool()
     async def reencode_visual_episodes() -> dict[str, Any]:
         """
-        Re-encode all visual episodes with the trained adapter.
+        Recompute adapted embeddings for every stored episode that has a raw embedding.
 
-        Transforms existing 1001-dim embeddings to 256-dim adapted
-        embeddings. Run after training a new adapter to update
-        all stored episodes.
+        Rewrites the adapted-embedding column in the visual store; episodes without a
+        raw TPU embedding are skipped. It does not train the adapter.
 
         Returns:
             Statistics about re-encoding process
@@ -458,10 +460,10 @@ def register_visual_memory_tools(app, use_tpu: bool = True):
         query_image_path: str, k: int = 10
     ) -> dict[str, Any]:
         """
-        Compare raw vs adapted embedding similarity results.
+        Run the same query through raw and adapted embedding search and return both rankings.
 
-        Useful for evaluating adapter effectiveness. Shows
-        results from both methods side-by-side with statistics.
+        A diagnostic comparison of average similarity values; it does not measure
+        retrieval accuracy against any labels.
 
         Args:
             query_image_path: Path to query image
@@ -493,10 +495,9 @@ def register_visual_memory_tools(app, use_tpu: bool = True):
     @app.tool()
     async def get_adapted_visual_stats() -> dict[str, Any]:
         """
-        Get statistics about adapted visual memory system.
+        Return the adapter configuration (including whether it is trained) and how many episodes have raw and adapted embeddings.
 
-        Returns adapter configuration, embedding coverage, and
-        comparison between raw and adapted embedding counts.
+        Read-only statistics.
 
         Returns:
             Comprehensive statistics about the adapted visual memory
@@ -540,10 +541,10 @@ def register_visual_memory_tools(app, use_tpu: bool = True):
         prompt: str = "Describe this image in detail, including objects, scene, actions, and any text visible.",
     ) -> dict[str, Any]:
         """
-        Get natural language description of image using GPU vision model.
+        Send an image to a vision model (moondream) on the GPU node and return its text description.
 
-        Uses moondream vision-language model on GPU inference node for
-        rich semantic understanding of image content.
+        A live remote model call, not a memory lookup; nothing is stored. Returns an
+        error if the GPU node is unreachable.
 
         Args:
             image_path: Path to image file
@@ -581,10 +582,10 @@ def register_visual_memory_tools(app, use_tpu: bool = True):
         image_path: str, include_description: bool = True
     ) -> dict[str, Any]:
         """
-        Extract structured visual features using GPU vision model.
+        Ask the GPU-node vision model for objects, scene and an optional description of an image.
 
-        Extracts objects, scene type, and description from image
-        using moondream for structured understanding.
+        Output is model-generated text parsed into fields; the confidence value comes
+        from the extractor, not from calibration against labels. Nothing is stored.
 
         Args:
             image_path: Path to image file
@@ -629,14 +630,11 @@ def register_visual_memory_tools(app, use_tpu: bool = True):
     @app.tool()
     async def gpu_create_cross_modal_embedding(image_path: str) -> dict[str, Any]:
         """
-        Create cross-modal embedding for image via text description.
+        Describe an image with the GPU-node vision model, then embed that description text (1024 dims).
 
-        Bridges visual content to text embedding space:
-        1. Describe image with moondream vision model
-        2. Embed description with bge-m3 text model
-        3. Return 1024-dim embedding for hybrid search
-
-        Use for text-image alignment and multimodal retrieval.
+        The vector represents the generated description, not the pixels. It is returned
+        in the response only; nothing is stored (use add_crossmodal_to_episode to
+        persist one).
 
         Args:
             image_path: Path to image file
@@ -684,9 +682,9 @@ def register_visual_memory_tools(app, use_tpu: bool = True):
     @app.tool()
     async def check_gpu_visual_status() -> dict[str, Any]:
         """
-        Check GPU visual feature extraction availability.
+        Report whether the GPU vision node answers, plus its host, port and configured model names.
 
-        Returns GPU node status, available models, and configuration.
+        Connectivity and configuration only.
 
         Returns:
             Dict with availability status and configuration
@@ -698,11 +696,7 @@ def register_visual_memory_tools(app, use_tpu: bool = True):
         """
         extractor = get_gpu_extractor()
         if extractor is None:
-            return {
-                "success": False,
-                "available": False,
-                "error": "GPU extractor not initialized",
-            }
+            return {"success": False, "available": False, "error": "GPU extractor not initialized"}
 
         try:
             return {
@@ -726,10 +720,11 @@ def register_visual_memory_tools(app, use_tpu: bool = True):
         text_query: str, k: int = 10, min_significance: float = 0.0
     ) -> dict[str, Any]:
         """
-        Text-to-image search using cross-modal embeddings.
+        Embed the text query and rank episodes by similarity to their stored description embeddings.
 
-        Embeds the text query and finds visually similar episodes
-        based on their cross-modal (text description) embeddings.
+        Only episodes that already have a cross-modal embedding (see
+        add_crossmodal_to_episode, get_crossmodal_coverage) can match; others are
+        invisible to it. Matching is against a model-written description, not pixels.
 
         Args:
             text_query: Natural language query (e.g., "working at desk")
@@ -777,10 +772,11 @@ def register_visual_memory_tools(app, use_tpu: bool = True):
         min_significance: float = 0.0,
     ) -> dict[str, Any]:
         """
-        Multimodal search combining text and visual queries.
+        Weighted combination of text-to-description similarity and adapted-image similarity.
 
-        Performs hybrid search using both text (cross-modal embeddings)
-        and visual (adapted TPU embeddings) similarity signals.
+        Text matches need cross-modal embeddings on the episodes; the image part needs
+        the adapter and TPU. Missing signals contribute nothing. min_significance is
+        applied after ranking.
 
         Args:
             text_query: Text description to search for
@@ -824,9 +820,7 @@ def register_visual_memory_tools(app, use_tpu: bool = True):
 
             # Filter by min_significance if specified
             if min_significance > 0:
-                results = [
-                    r for r in results if r.get("significance", 0) >= min_significance
-                ]
+                results = [r for r in results if r.get("significance", 0) >= min_significance]
 
             return {
                 "success": True,
@@ -844,10 +838,9 @@ def register_visual_memory_tools(app, use_tpu: bool = True):
     @app.tool()
     async def add_crossmodal_to_episode(episode_id: int) -> dict[str, Any]:
         """
-        Add cross-modal embedding to an existing visual episode.
+        Generate a description of one stored episode's image on the GPU node, embed it, and save the vector on the episode row.
 
-        Uses GPU node to generate text description and 1024-dim
-        cross-modal embedding for the episode's image.
+        Requires the GPU node and the image file to still exist at its stored path.
 
         Args:
             episode_id: ID of the visual episode to process
@@ -877,10 +870,10 @@ def register_visual_memory_tools(app, use_tpu: bool = True):
         episode_ids: list[int] = None, limit: int = 50
     ) -> dict[str, Any]:
         """
-        Add cross-modal embeddings to multiple episodes.
+        Run add_crossmodal_to_episode over a list of episodes, or the first `limit` episodes that lack one.
 
-        Processes episodes that don't have cross-modal embeddings yet.
-        Uses GPU node for rich visual descriptions.
+        Each episode costs one remote vision-model call. Returns processed and failed
+        counts.
 
         Args:
             episode_ids: Specific episodes to process (optional)
@@ -899,9 +892,7 @@ def register_visual_memory_tools(app, use_tpu: bool = True):
             return {"error": "Adapted visual memory not initialized", "success": False}
 
         try:
-            result = memory.batch_add_crossmodal_embeddings(
-                episode_ids=episode_ids, limit=limit
-            )
+            result = memory.batch_add_crossmodal_embeddings(episode_ids=episode_ids, limit=limit)
             return result
 
         except Exception as e:
@@ -911,10 +902,9 @@ def register_visual_memory_tools(app, use_tpu: bool = True):
     @app.tool()
     async def get_crossmodal_coverage() -> dict[str, Any]:
         """
-        Get statistics about cross-modal embedding coverage.
+        Return how many episodes have a cross-modal embedding and the coverage percentage.
 
-        Shows how many episodes have cross-modal embeddings
-        and overall coverage percentage.
+        Read-only statistics; a low value means find_visual_by_text sees few episodes.
 
         Returns:
             Coverage statistics and recommendations
@@ -936,6 +926,4 @@ def register_visual_memory_tools(app, use_tpu: bool = True):
             logger.error(f"get_crossmodal_coverage error: {e}")
             return {"error": str(e), "success": False}
 
-    logger.info(
-        "Registered 19 visual memory tools (LVR Phase 2+3 + Adapter + GPU + CrossModal)"
-    )
+    logger.info("Registered 19 visual memory tools (LVR Phase 2+3 + Adapter + GPU + CrossModal)")

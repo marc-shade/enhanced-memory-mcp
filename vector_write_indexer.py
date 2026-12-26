@@ -19,9 +19,9 @@ jobs), so correctness comes from the SWEEP, not from catching every write site:
                               ttl_minutes=60; the dedicated working_memory
                               table was never used, tier lives on entities).
 
-Embedding: local ollama embeddinggemma (768d) via local_semantic_recall.embed,
-byte-identical to the query path used by semantic_recall — no doc/query model
-drift. Collection: collection_for(DEFAULT_MODEL). Archive/quarantine tiers are
+Embedding: ollama embeddinggemma (768d) via embedding_providers.embed_with_fallback
+(local ollama first, then the configured LAN host; the same helper and model as
+the query path in semantic_recall, so no doc/query model drift). Collection: collection_for(DEFAULT_MODEL). Archive/quarantine tiers are
 excluded from indexing and evicted from the collection if present.
 
 Fail-soft everywhere: an unreachable embedder leaves vector_indexed_at NULL and
@@ -41,9 +41,10 @@ from local_semantic_recall import (
     DEFAULT_MODEL,
     QDRANT,
     collection_for,
-    embed,
     ensure_collection,
 )
+from embedding_providers import embed_with_fallback
+from ops.recall_gate_sql import is_hook_eligible_entity_type
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +52,9 @@ EXCLUDED_TIERS = ("archive", "quarantine")
 SWEEP_INTERVAL_SECONDS = 300
 SWEEP_BATCH = 200
 WORKING_TTL_MINUTES = 60
+EVICT_INTERVAL_SECONDS = 3600
+_EVICT_LOOKUP_BATCH = 1000
+_last_evict: Optional[float] = None
 _TEXT_CAP = 4000
 _OBS_PER_ENTITY = 8
 
@@ -65,9 +69,30 @@ def _connect() -> sqlite3.Connection:
     return conn
 
 
+_archived_col: dict[str, bool] = {}
+
+
+def _not_archived(conn: sqlite3.Connection, prefix: str = "") -> str:
+    """SQL fragment that drops rows retired with `archived_at`.
+
+    The forgetting step, the quarantine tool and the file reconcile retire a
+    row by setting `archived_at` and may leave its tier alone. Every recall
+    path already hides such a row in SQL, but the indexer keyed on tier only:
+    on 2026-11-12 the live collection held 113 points for archived rows in the
+    core / reference / long_term tiers, and 194 such rows were still marked
+    indexed. Empty on a store older than the column.
+    """
+    if DB not in _archived_col:
+        _archived_col[DB] = any(
+            r[1] == "archived_at" for r in conn.execute("PRAGMA table_info(entities)").fetchall()
+        )
+    return f" AND {prefix}archived_at IS NULL" if _archived_col[DB] else ""
+
+
 def _entity_text(conn: sqlite3.Connection, entity_id: int) -> Optional[tuple]:
     row = conn.execute(
-        "SELECT id, name, entity_type, tier, superseded_by FROM entities WHERE id=?",
+        "SELECT id, name, entity_type, tier, superseded_by FROM entities WHERE id=?"
+        + _not_archived(conn),
         (entity_id,),
     ).fetchone()
     if (
@@ -104,7 +129,8 @@ def index_entities(entity_ids: Iterable[int]) -> dict:
         if not rows:
             return {"indexed": 0, "skipped": 0}
         try:
-            vecs = embed([r[4] for r in rows], DEFAULT_MODEL)
+            outcome = embed_with_fallback([r[4] for r in rows], DEFAULT_MODEL)
+            vecs = outcome.vectors
         except Exception as e:
             logger.warning(f"vector indexing skipped (embedder unavailable): {e}")
             return {"indexed": 0, "skipped": len(rows), "error": str(e)}
@@ -137,7 +163,12 @@ def index_entities(entity_ids: Iterable[int]) -> dict:
                 PointStruct(
                     id=r[0],
                     vector=v,
-                    payload={"name": r[1], "entity_type": r[2], "tier": r[3]},
+                    payload={
+                        "name": r[1],
+                        "entity_type": r[2],
+                        "tier": r[3],
+                        "hook_eligible": is_hook_eligible_entity_type(r[2], r[3]),
+                    },
                 )
                 for r, v in zip(rows, vecs)
             ],
@@ -152,7 +183,12 @@ def index_entities(entity_ids: Iterable[int]) -> dict:
                 [(s, eid) for eid, s in saliences.items()],
             )
         conn.commit()
-        return {"indexed": len(rows), "skipped": 0, "salience_scored": len(saliences)}
+        return {
+            "indexed": len(rows),
+            "skipped": 0,
+            "salience_scored": len(saliences),
+            "embedder": outcome.backend,
+        }
     except Exception as e:
         logger.warning(f"vector indexing error: {e}")
         return {"indexed": 0, "skipped": 0, "error": str(e)}
@@ -162,13 +198,14 @@ def index_entities(entity_ids: Iterable[int]) -> dict:
 
 def pending_ids(limit: int = SWEEP_BATCH) -> list[int]:
     """Entities needing (re-)indexing: never indexed, or observations newer
-    than the last indexing. Excludes archive/quarantine tiers."""
+    than the last indexing. Excludes archive/quarantine tiers, superseded rows
+    and rows retired with `archived_at`."""
     conn = _connect()
     try:
         rows = conn.execute(
             f"""SELECT e.id FROM entities e
                 WHERE COALESCE(e.tier,'') NOT IN {EXCLUDED_TIERS!r}
-                  AND e.superseded_by IS NULL
+                  AND e.superseded_by IS NULL{_not_archived(conn, "e.")}
                   AND (e.vector_indexed_at IS NULL
                        OR e.vector_indexed_at <
                           (SELECT MAX(o.created_at) FROM observations o
@@ -182,33 +219,56 @@ def pending_ids(limit: int = SWEEP_BATCH) -> list[int]:
 
 
 def evict_excluded() -> int:
-    """Remove archive/quarantine-tier points from the collection (hygiene)."""
-    try:
-        from qdrant_client import QdrantClient
+    """Remove the points of retired rows from the collection (hygiene):
+    archive/quarantine tiers, superseded rows, and rows with `archived_at` set.
 
-        conn = _connect()
+    Asks the collection which excluded-tier ids it actually holds, instead of
+    trusting `vector_indexed_at`: of 224 such points found on 2026-11-11, 194
+    belonged to archive rows whose flag was already NULL, so a flag-driven
+    eviction could never see them. Lets a failure raise; callers decide.
+    """
+    from qdrant_client import QdrantClient
+
+    conn = _connect()
+    try:
+        # Superseded rows are skipped by the indexer but were never evicted:
+        # on 2026-11-12 the live collection still held points for memories
+        # marked superseded. Recall filters them in SQL, so this is hygiene.
+        # The column is absent on stores older than the bi-temporal schema.
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(entities)").fetchall()}
+        superseded = " OR superseded_by IS NOT NULL" if "superseded_by" in cols else ""
+        if "archived_at" in cols:
+            superseded += " OR archived_at IS NOT NULL"
         ids = [
             r["id"]
             for r in conn.execute(
-                f"""SELECT id FROM entities
-                    WHERE COALESCE(tier,'') IN {EXCLUDED_TIERS!r}
-                      AND vector_indexed_at IS NOT NULL"""
+                f"SELECT id FROM entities WHERE COALESCE(tier,'') IN {EXCLUDED_TIERS!r}"
+                + superseded
             ).fetchall()
         ]
-        if ids:
-            QdrantClient(url=QDRANT).delete(
-                collection_for(DEFAULT_MODEL), points_selector=ids
+        if not ids:
+            return 0
+        client = QdrantClient(url=QDRANT)
+        coll = collection_for(DEFAULT_MODEL)
+        present: list[int] = []
+        for i in range(0, len(ids), _EVICT_LOOKUP_BATCH):
+            found = client.retrieve(
+                coll,
+                ids=ids[i : i + _EVICT_LOOKUP_BATCH],
+                with_payload=False,
+                with_vectors=False,
             )
+            present.extend(p.id for p in found)
+        if present:
+            client.delete(collection_name=coll, points_selector=present)
             conn.executemany(
                 "UPDATE entities SET vector_indexed_at=NULL WHERE id=?",
-                [(i,) for i in ids],
+                [(i,) for i in present],
             )
             conn.commit()
+        return len(present)
+    finally:
         conn.close()
-        return len(ids)
-    except Exception as e:
-        logger.warning(f"evict_excluded error: {e}")
-        return 0
 
 
 def demote_stale_working() -> int:
@@ -234,20 +294,46 @@ def sweep(limit: int = SWEEP_BATCH) -> dict:
     result = index_entities(ids) if ids else {"indexed": 0, "skipped": 0}
     result["pending_before"] = len(ids)
     result["ttl_demoted"] = demote_stale_working()
+    result["evicted"] = _evict_if_due()
     return result
+
+
+def _evict_if_due(now: Optional[float] = None) -> int:
+    """Run `evict_excluded` at most once per EVICT_INTERVAL_SECONDS.
+
+    Until 2026-11-11 nothing scheduled called it, so points for rows moved to an
+    excluded tier stayed recallable until someone ran the purge by hand. A
+    failure is logged and retried on the next due sweep; it does not stop the
+    sweep from indexing.
+    """
+    global _last_evict
+    now = time.monotonic() if now is None else now
+    if _last_evict is not None and now - _last_evict < EVICT_INTERVAL_SECONDS:
+        return 0
+    _last_evict = now
+    try:
+        n = evict_excluded()
+    except Exception as e:
+        logger.warning(f"evict_excluded failed: {e}")
+        return 0
+    if n:
+        logger.info(f"vector sweep evicted {n} archive/quarantine point(s)")
+    return n
 
 
 def coverage() -> dict:
     """Honest coverage stats for health reporting."""
     conn = _connect()
     try:
-        eligible = conn.execute(
-            f"SELECT COUNT(*) FROM entities WHERE COALESCE(tier,'') NOT IN {EXCLUDED_TIERS!r}"
-        ).fetchone()[0]
+        # "Eligible" is what the indexer would index: a retired row (archived
+        # or superseded) is not, and counting it made full coverage unreachable.
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(entities)").fetchall()}
+        live = f"COALESCE(tier,'') NOT IN {EXCLUDED_TIERS!r}" + _not_archived(conn)
+        if "superseded_by" in cols:
+            live += " AND superseded_by IS NULL"
+        eligible = conn.execute(f"SELECT COUNT(*) FROM entities WHERE {live}").fetchone()[0]
         indexed = conn.execute(
-            f"""SELECT COUNT(*) FROM entities
-                WHERE COALESCE(tier,'') NOT IN {EXCLUDED_TIERS!r}
-                  AND vector_indexed_at IS NOT NULL"""
+            f"SELECT COUNT(*) FROM entities WHERE {live} AND vector_indexed_at IS NOT NULL"
         ).fetchone()[0]
     finally:
         conn.close()
@@ -319,7 +405,7 @@ def _sweeper_loop(interval: float) -> None:
     while not _stop.wait(interval):
         try:
             r = sweep()
-            if r.get("indexed") or r.get("ttl_demoted"):
+            if r.get("indexed") or r.get("ttl_demoted") or r.get("evicted"):
                 logger.info(f"vector sweep: {r}")
         except Exception as e:
             logger.warning(f"vector sweeper iteration failed: {e}")

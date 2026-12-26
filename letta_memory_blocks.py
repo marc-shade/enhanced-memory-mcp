@@ -17,6 +17,7 @@ Based on Letta (MemGPT) architecture:
 https://github.com/letta-ai/letta
 """
 
+import os
 import sqlite3
 import json
 from datetime import datetime

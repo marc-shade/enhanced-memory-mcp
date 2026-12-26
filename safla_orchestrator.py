@@ -12,6 +12,8 @@ Integrates with enhanced-memory MCP to provide:
 import sqlite3
 import json
 import logging
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -32,17 +34,18 @@ class SAFLAOrchestrator:
         self.db_path = db_path
         self._init_safla_tables()
 
-    def _connect(self) -> sqlite3.Connection:
-        """Connection with busy-timeout discipline.
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        """Connection with busy-timeout discipline and deterministic closing.
 
         The nightly consolidation run shares memory.db with live sessions;
         the sqlite default 5s timeout caused recurring 'database is locked'
-        failures in autonomous_memory_curation (nightly runs failed Jun 3-8
-        2026). Matches ConsolidationEngine._get_connection.
+        failures in autonomous_memory_curation. Matches ConsolidationEngine._get_connection.
         """
-        conn = sqlite3.connect(self.db_path, timeout=30.0)
-        conn.execute("PRAGMA busy_timeout = 30000")
-        return conn
+        with closing(sqlite3.connect(self.db_path, timeout=30.0)) as conn:
+            conn.execute("PRAGMA busy_timeout = 30000")
+            with conn:
+                yield conn
 
     def _init_safla_tables(self):
         """Initialize SAFLA-specific tables."""
@@ -565,14 +568,40 @@ class SAFLAOrchestrator:
                 WHERE access_count >= 5 AND promoted_to IS NULL
             """).fetchall()
 
-            # 3. Read high-significance episodes eligible for consolidation
-            episode_rows = conn.execute("""
-                SELECT event_type, episode_data, significance_score, id
-                FROM episodic_memory
-                WHERE significance_score >= 0.8 AND consolidated_to_semantic = 0
-                ORDER BY significance_score DESC
-                LIMIT 20
-            """).fetchall()
+            # 3. Select event_types that actually reach the >=3 consolidation threshold
+            # BEFORE applying a per-type row limit. Previously, ORDER BY significance_score
+            # DESC LIMIT 20 selected 20 singleton/pair score=1.0 rows and permanently starved
+            # 160+ eligible episodes across recurring event_types (0/44 runs on mbp-max).
+            eligible_types = [
+                r["event_type"]
+                for r in conn.execute(
+                    """
+                    SELECT event_type, COUNT(*) AS cnt, MAX(significance_score) AS max_sig
+                    FROM episodic_memory
+                    WHERE significance_score >= 0.8 AND consolidated_to_semantic = 0
+                    GROUP BY event_type
+                    HAVING COUNT(*) >= 3
+                    ORDER BY max_sig DESC, cnt DESC
+                    LIMIT 10
+                    """
+                ).fetchall()
+            ]
+            episode_rows = []
+            for etype in eligible_types:
+                episode_rows.extend(
+                    conn.execute(
+                        """
+                        SELECT event_type, episode_data, significance_score, id
+                        FROM episodic_memory
+                        WHERE event_type = ?
+                          AND significance_score >= 0.8
+                          AND consolidated_to_semantic = 0
+                        ORDER BY significance_score DESC, id ASC
+                        LIMIT 20
+                        """,
+                        (etype,),
+                    ).fetchall()
+                )
 
             conn.commit()
 
@@ -597,10 +626,33 @@ class SAFLAOrchestrator:
         consolidated_ids = []
         for event_type, episodes in episode_groups.items():
             if len(episodes) >= 3:  # Need pattern of 3+ episodes
+                snippets = []
+                for ep in episodes[:3]:
+                    raw = ep[1]
+                    try:
+                        parsed = json.loads(raw) if isinstance(raw, str) else raw
+                    except (ValueError, TypeError):
+                        parsed = raw
+                    if isinstance(parsed, dict):
+                        val = (
+                            parsed.get("summary")
+                            or parsed.get("content")
+                            or parsed.get("title")
+                            or parsed.get("description")
+                            or parsed.get("name")
+                        )
+                        if val:
+                            snippets.append(str(val).strip()[:100])
+                    elif isinstance(parsed, str) and parsed.strip():
+                        snippets.append(parsed.strip()[:100])
+                detail = f" (examples: {'; '.join(snippets)})" if snippets else ""
                 self.add_concept(
                     concept_name=f"pattern_{event_type}",
                     concept_type="learned_pattern",
-                    definition=f"Learned pattern from {len(episodes)} high-significance episodes",
+                    definition=(
+                        f"Learned pattern from {len(episodes)} high-significance "
+                        f"{event_type} episodes{detail}"
+                    ),
                     confidence_score=sum(e[2] for e in episodes) / len(episodes),
                 )
                 consolidated_ids.extend(e[3] for e in episodes)
@@ -622,6 +674,12 @@ class SAFLAOrchestrator:
                 conn.commit()
             stats["promoted_to_episodic"] = len(promoted)
 
+        stats["episodes_consolidated"] = len(consolidated_ids)
+        stats["memories_promoted"] = (
+            stats["promoted_to_episodic"]
+            + stats["promoted_to_semantic"]
+            + stats["promoted_to_procedural"]
+        )
         return stats
 
     async def analyze_memory_usage_patterns(self) -> Dict:

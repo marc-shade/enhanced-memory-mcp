@@ -23,10 +23,14 @@ import sys
 import hashlib
 import re  # noqa: F401  — used by search_nodes FTS tokenisation
 import zlib
-import pickle
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from simhash_dedup import find_near_duplicate, near_dup_policy
+import payload_codec
+import write_gate
+import secret_scrubber
+import memory_sanitization
 from typing import Dict, List, Any, Optional
 
 from socket_guard import SocketInUseError, claim_socket_path
@@ -60,6 +64,46 @@ else:
 MEMORY_DIR.mkdir(parents=True, exist_ok=True)
 
 
+def _busy_timeout_ms() -> int:
+    """SQLite busy timeout in ms (MEMORY_DB_BUSY_TIMEOUT_MS, default 15000)."""
+    raw = os.environ.get("MEMORY_DB_BUSY_TIMEOUT_MS", "15000")
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"MEMORY_DB_BUSY_TIMEOUT_MS must be an integer, got {raw!r}")
+    if value < 0:
+        raise ValueError(f"MEMORY_DB_BUSY_TIMEOUT_MS must be >= 0, got {raw!r}")
+    return value
+
+
+def connect_db(db_path, *, set_wal: bool = False) -> sqlite3.Connection:
+    """The single way this service opens the memory database.
+
+    Other processes write the same file directly, so every connection waits on
+    a lock (busy_timeout) instead of failing at once with "database is locked".
+    WAL lets readers proceed during a write; the mode is stored in the file, so
+    it is set once at startup (set_wal=True) rather than on every connection.
+    """
+    timeout_ms = _busy_timeout_ms()
+    conn = sqlite3.connect(db_path, timeout=timeout_ms / 1000.0)
+    conn.execute(f"PRAGMA busy_timeout = {int(timeout_ms)}")
+    if set_wal:
+        mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        if str(mode).lower() != "wal":
+            conn.execute("PRAGMA journal_mode=WAL")
+    return conn
+
+
+# Terms ignored by search_nodes(match="any"); they carry no retrieval signal
+# and would otherwise make every observation a candidate.
+_ANY_MATCH_STOPWORDS = frozenset(
+    """a an and are as at be but by can did do does for from had has have how i if in
+    into is it its me my no not of on or our should so than that the their them then
+    there these they this to up was we were what when where which who why will with
+    would you your""".split()
+)
+
+
 class MemoryDatabase:
     """Central memory database with concurrent access support"""
 
@@ -74,7 +118,7 @@ class MemoryDatabase:
         # rather than inheriting the umask (0644 on a default macOS or Linux
         # account) and being tightened later, if anyone re-ran the installer.
         existed = os.path.exists(self.db_path)
-        conn = sqlite3.connect(self.db_path)
+        conn = connect_db(self.db_path, set_wal=True)
         if not existed:
             try:
                 os.chmod(self.db_path, 0o600)
@@ -216,6 +260,7 @@ class MemoryDatabase:
         self._converge_to_migration_ddl(cursor)
         self._apply_agi_migrations(cursor)
         self._ensure_version_tables(cursor)
+        write_gate.ensure_tables(cursor)
 
         conn.commit()
         conn.close()
@@ -451,87 +496,39 @@ class MemoryDatabase:
         return new_number
 
     def _compress_data(self, data: Any) -> bytes:
-        """Serialize as JSON, then zlib-compress.
-
-        Was `pickle.dumps`. rules/security.md: "JSON only for new data. Never
-        introduce unsafe deserialization." Pickle on the write path meant every
-        future read had to unpickle attacker-influenceable-in-principle rows;
-        JSON removes the code-execution primitive from the read path entirely
-        as old rows age out.
-
-        No migration is required and nothing is rewritten: existing zlib+pickle
-        rows stay readable through the tolerant `_decompress_data`, which
-        already handled zlib+json because ~76% of the DB was json anyway. This
-        changes only what NEW writes produce.
-
-        `default=str` keeps values pickle accepted but JSON does not (datetime,
-        Path, sets) writable, degrading them to their string form rather than
-        raising on a write that used to succeed.
-        """
-        serialized = json.dumps(data, default=str).encode("utf-8")
-        return zlib.compress(serialized, level=9)
+        """Serialize as JSON, then zlib-compress (rules/security.md: JSON only
+        for new data). `default=str` keeps datetime/Path/set values writable."""
+        return payload_codec.encode_payload(data)
 
     def _decompress_data(self, compressed: bytes) -> Any:
-        """Decompress and deserialize, tolerant of every historical encoding.
-
-        entities.compressed_data holds four shapes accumulated over time:
-        zlib+pickle (the current write path), zlib+json, zlib+plain-text
-        (episodic / insight entities), and gzip (service_event, magic 1f 8b).
-
-        This previously assumed zlib+pickle unconditionally, so a single
-        JSON-encoded row in a result set raised `invalid load key, '{'` and the
-        whole search returned zero rows. Because search_nodes reports that as
-        `count: 0`, the failure read as "no such memory" rather than "search is
-        broken" — a silent recall failure. Mirrors the tolerant readers already
-        in server.py and memory_db_service_v2.py so all callers see one shape.
-
-        SECURITY: the pickle source is this system's own local memory.db,
-        written by this service's own compress path. First-party data, not
-        external input. Read-path only; the write path is unchanged.
-        """
-        # NULL / empty payload: 261 live rows (plus 18 quarantined) have
-        # compressed_data IS NULL — mostly pattern_* rollups and doc stubs that
-        # were row-created without a body. zlib.decompress(None) raises
-        # TypeError, which is NOT a zlib.error, so it escaped the handler below
-        # and took the whole search down with `count: 0` — the same silent
-        # zero-results failure as the pickle bug. An empty entity is a real, if
-        # useless, row; return it empty rather than failing the query it
-        # happened to appear in.
-        if not compressed:
-            return {"observations": []}
-        try:
-            decompressed = zlib.decompress(compressed)
-        except zlib.error:
-            import gzip
-
-            decompressed = gzip.decompress(compressed)
-        except TypeError:
-            return {"observations": []}
-        try:
-            return pickle.loads(decompressed)
-        except (
-            pickle.UnpicklingError,
-            EOFError,
-            AttributeError,
-            ImportError,
-            IndexError,
-            ValueError,
-        ):
-            try:
-                return json.loads(decompressed.decode("utf-8"))
-            except (json.JSONDecodeError, UnicodeDecodeError):
-                return {
-                    "observations": [decompressed.decode("utf-8", errors="replace")]
-                }
+        """Decode any historical encoding (zlib+json, gzip+json, plain text,
+        NULL, and legacy zlib+pickle through a no-globals unpickler; see
+        payload_codec). A pickled row raises LegacyPickleError once
+        ENHANCED_MEMORY_LEGACY_PICKLE=0, never a silent empty result."""
+        return payload_codec.decode_payload(compressed)
 
     def _calculate_checksum(self, data: bytes) -> str:
         """Calculate SHA-256 checksum"""
         return hashlib.sha256(data).hexdigest()
 
-    def create_entities(self, entities: List[Dict[str, Any]]) -> Dict[str, Any]:
-        """Create or update entities in the database"""
-        conn = sqlite3.connect(self.db_path)
+    def create_entities(
+        self, entities: List[Dict[str, Any]], origin: Any = None
+    ) -> Dict[str, Any]:
+        """Create or update entities in the database.
+
+        origin: provenance of the write (str agent, or dict agent/session/
+        channel), request-wide; an entity's own `origin` key overrides it.
+        Absent origin is recorded as agent='unknown'. Provenance only, never
+        authorization. A NEW entity of a gated type (write_gate) that is a
+        near-duplicate of a live same-family entity is absorbed into it, not
+        stored; see results["absorbed"].
+        """
+        conn = connect_db(self.db_path)
         cursor = conn.cursor()
+        write_gate.ensure_tables(cursor)
+        gate_on = write_gate.gate_enabled()
+        gate_prefixes = write_gate.gate_prefixes()
+        gate_distance = write_gate.gate_max_distance()
 
         # `success` is decided AFTER the loop from the failure count, never
         # assumed here. It previously stayed True even when every entity failed,
@@ -546,6 +543,11 @@ class MemoryDatabase:
             "observations_near_dup_stored": 0,
             "observations_near_dup_skipped": 0,
             "near_duplicates": [],
+            "absorbed": [],
+            "absorbed_count": 0,
+            "secrets_redacted_count": 0,
+            "secrets_blocked_count": 0,
+            "secret_redactions": [],
             "results": [],
             "errors": [],
         }
@@ -553,23 +555,62 @@ class MemoryDatabase:
         try:
             for entity in entities:
                 try:
+                    scrubbed_entity, secret_hits = secret_scrubber.scrub_entity(entity)
+                    if secret_hits:
+                        if scrubbed_entity is None:
+                            write_gate.bump(cursor, "secrets_blocked")
+                            results["secrets_blocked_count"] += 1
+                            results["failed"] += 1
+                            results["secret_redactions"].append(
+                                {
+                                    "name": entity.get("name"),
+                                    "action": "blocked",
+                                    "hits": secret_hits,
+                                }
+                            )
+                            results["errors"].append(
+                                f"Entity '{entity.get('name')}' blocked by secret_scrubber "
+                                f"({', '.join(sorted({h['pattern'] for h in secret_hits}))})"
+                            )
+                            continue
+                        write_gate.bump(cursor, "secrets_redacted")
+                        results["secrets_redacted_count"] += 1
+                        results["secret_redactions"].append(
+                            {
+                                "name": scrubbed_entity.get("name"),
+                                "action": "redacted",
+                                "hits": secret_hits,
+                            }
+                        )
+                        entity = scrubbed_entity
+
                     name = entity.get("name")
                     entity_type = entity.get("entityType", "general")
-                    observations = entity.get("observations", [])
+                    raw_observations = entity.get("observations", [])
+                    observations = []
+                    for _obs in raw_observations:
+                        if isinstance(_obs, str):
+                            _cleaned_obs = memory_sanitization.strip_injected_memory(_obs)
+                            if _cleaned_obs:
+                                observations.append(_cleaned_obs)
+                        else:
+                            observations.append(_obs)
+                    ent_origin = write_gate.normalize_origin(
+                        entity.get("origin", origin)
+                    )
 
                     # MAU fields (OmniMEM: modality + raw data pointer)
                     modality = entity.get("modality", "text")
                     raw_data_pointer = entity.get("raw_data_pointer")
 
-                    # Compress entity data (pickle is used here intentionally for
-                    # internal-only serialization of trusted entity data structures)
+                    # Compress entity data (JSON + zlib)
                     entity_data = {
                         "name": name,
                         "type": entity_type,
                         "observations": observations,
                     }
                     compressed = self._compress_data(entity_data)
-                    original_size = len(pickle.dumps(entity_data))
+                    original_size = len(json.dumps(entity_data, default=str).encode("utf-8"))
                     compressed_size = len(compressed)
                     compression_ratio = (
                         compressed_size / original_size if original_size > 0 else 1.0
@@ -580,6 +621,39 @@ class MemoryDatabase:
                     cursor.execute("SELECT id, checksum FROM entities WHERE name = ?", (name,))
                     existing = cursor.fetchone()
 
+                    # Write gate: only for a NEW entity of an auto-generated
+                    # type family. An absorbed write stores nothing; the
+                    # absorbing entity records the reinforcement.
+                    family = (
+                        write_gate.family_of(entity_type, gate_prefixes)
+                        if gate_on and not existing
+                        else None
+                    )
+                    if family is not None:
+                        hit = write_gate.find_absorber(
+                            cursor, family, observations, gate_distance
+                        )
+                        if hit is not None:
+                            absorber_id, absorber_name, distance = hit
+                            reinforced = write_gate.reinforce(cursor, absorber_id)
+                            write_gate.bump(cursor, "gate_absorbed")
+                            write_gate.record_origin(
+                                cursor, absorber_id, "absorbed", ent_origin
+                            )
+                            results["absorbed_count"] += 1
+                            results["absorbed"].append(
+                                {
+                                    "name": name,
+                                    "absorbed_by": absorber_name,
+                                    "absorbed_by_id": absorber_id,
+                                    "distance": distance,
+                                    "max_distance": gate_distance,
+                                    "reinforcement_count": reinforced,
+                                }
+                            )
+                            continue
+                        write_gate.bump(cursor, "gate_passed")
+
                     if existing:
                         # Update existing entity
                         cursor.execute(
@@ -588,7 +662,7 @@ class MemoryDatabase:
                             SET entity_type = ?, compressed_data = ?, original_size = ?,
                                 compressed_size = ?, compression_ratio = ?, checksum = ?,
                                 modality = ?, raw_data_pointer = ?,
-                                access_count = access_count + 1, last_accessed = CURRENT_TIMESTAMP,
+                                last_accessed = CURRENT_TIMESTAMP,
                                 current_version = current_version + 1
                             WHERE name = ?
                         """,
@@ -606,6 +680,13 @@ class MemoryDatabase:
                         )
                         results["updated"] += 1
                         entity_id = existing[0]
+                        write_gate.record_origin(cursor, entity_id, "update", ent_origin)
+                        # observations may change below; drop the stale
+                        # fingerprint so the gate recomputes it lazily
+                        cursor.execute(
+                            "DELETE FROM entity_fingerprint WHERE entity_id = ?",
+                            (entity_id,),
+                        )
                         if existing[1] != checksum:
                             self._record_version(
                                 cursor, entity_id, compressed, entity_data,
@@ -637,6 +718,11 @@ class MemoryDatabase:
                         self._record_version(
                             cursor, entity_id, compressed, entity_data, "create"
                         )
+                        write_gate.record_origin(cursor, entity_id, "create", ent_origin)
+                        if family is not None:
+                            write_gate.record_fingerprint(
+                                cursor, entity_id, family, observations
+                            )
 
                     # Store observations. Exact-content duplicates are skipped
                     # (issue #8): re-importing an unchanged entity used to
@@ -741,7 +827,7 @@ class MemoryDatabase:
         the same tables via governance_tools; the CREATE IF NOT EXISTS here makes
         the search-time ACL filter robust even if governance tools never ran.
         """
-        conn = sqlite3.connect(self.db_path)
+        conn = connect_db(self.db_path)
         try:
             conn.execute(
                 """
@@ -786,8 +872,24 @@ class MemoryDatabase:
         limit: int = 10,
         viewer_agent: Optional[str] = None,
         scope: Optional[str] = None,
+        match: str = "all",
+        count_access: bool = False,
     ) -> Dict[str, Any]:
         """Search for entities matching the query.
+
+        match="all" (default) requires every query term in one observation.
+        match="any" is for natural-language questions: stopwords and one- or
+        two-letter terms are dropped and the rest are OR-ed, so bm25 ranks
+        observations by how many and how rare the matched terms are. With
+        "all", a full sentence matched nothing (measured 2026-11-12: 0 lexical
+        hits for 8 of 8 question-style queries).
+
+        count_access=False (default): a search hit is a read and does not touch
+        access_count / last_accessed, so those columns stop mixing "was
+        retrieved" with "was used". Callers that want the old behavior opt in
+        per request (wire param `count_access`). Note the name/type fallback
+        in this method orders by access_count, so with counting off that
+        ordering reflects history only.
 
         viewer_agent scopes results fail-closed: a viewer sees only PUBLIC/CLUSTER
         entities plus PRIVATE ones they own or are granted. When viewer_agent is
@@ -806,7 +908,7 @@ class MemoryDatabase:
         the caller cannot tell a scope with little content from a scope whose
         content sorted below the cut.
         """
-        conn = sqlite3.connect(self.db_path)
+        conn = connect_db(self.db_path)
         cursor = conn.cursor()
 
         try:
@@ -958,6 +1060,7 @@ class MemoryDatabase:
             # marker, zero content recall is indistinguishable from "nothing
             # stored". Set on both degraded paths, surfaced in the response.
             degraded = None
+            match_note = None
             if not self._has_obs_fts:
                 degraded = "name-only (observations_fts missing)"
 
@@ -973,7 +1076,31 @@ class MemoryDatabase:
                 # quoting (a stray -, *, NEAR or OR can no longer reach the FTS
                 # parser) while restoring implicit AND across terms.
                 tokens = re.findall(r"[\w']+", query)
-                fts_query = " ".join('"' + t.replace('"', '""') + '"' for t in tokens)
+                content = [
+                    t
+                    for t in tokens
+                    if len(t) > 2 and t.lower() not in _ANY_MATCH_STOPWORDS
+                ]
+
+                def _quoted(terms, joiner):
+                    return joiner.join('"' + t.replace('"', '""') + '"' for t in terms)
+
+                if match == "any" and content:
+                    fts_query = _quoted(content, " OR ")
+                else:
+                    fts_query = _quoted(tokens, " ")
+                # All-terms matching needs every term inside ONE observation,
+                # so a multi-word query that is not a near-phrase returned
+                # nothing: "ruff premature imports" found 0 while "ruff" found
+                # 5, and a held-out eval scored this tool 0.0 recall on 57
+                # questions (measured 2026-11-12). When the strict query finds
+                # no observation, retry once with any-term matching and SAY SO
+                # in the response, so an empty result means "nothing stored".
+                fallback_query = (
+                    _quoted(content, " OR ")
+                    if match != "any" and len(content) >= 2
+                    else None
+                )
                 try:
                     # bm25() is not usable under GROUP BY aggregation ("unable
                     # to use function bm25 in the requested context", verified
@@ -1000,9 +1127,48 @@ class MemoryDatabase:
                         (fts_query, limit),
                     )
                     rows = cursor.fetchall()
+                    if not rows and fallback_query:
+                        cursor.execute(
+                            f"""
+                            SELECT e.id, e.name, e.entity_type, e.compressed_data,
+                                   e.compression_ratio, e.access_count, e.created_at,
+                                   e.last_accessed, e.tier, sub.rank
+                            FROM (
+                                SELECT o.entity_id AS eid,
+                                       MIN(observations_fts.rank) AS rank
+                                FROM observations_fts
+                                JOIN observations o ON o.id = observations_fts.rowid
+                                WHERE observations_fts MATCH ?
+                                GROUP BY o.entity_id
+                            ) sub
+                            JOIN entities e ON e.id = sub.eid
+                            WHERE 1=1{_visibility("e.", viewer_agent)}
+                            ORDER BY sub.rank
+                            LIMIT ?
+                        """,
+                            (fallback_query, limit),
+                        )
+                        rows = cursor.fetchall()
+                        if rows:
+                            match_note = (
+                                "any-term (no single observation held every term)"
+                            )
                 except sqlite3.OperationalError:
                     rows = []  # FTS syntax edge case; name/type search still runs
                     degraded = "name-only (FTS query error)"
+
+            # An exact entity name is also a lookup key. Observation matches
+            # can fill the page, including mentions of that key in other rows.
+            exact = cursor.execute(
+                "SELECT id, name, entity_type, compressed_data, compression_ratio, "
+                "access_count, created_at, last_accessed, tier, 0 AS rank "
+                "FROM entities WHERE name = ?" + archived_clause,
+                (query,),
+            ).fetchone()
+            if exact is not None:
+                # Preserve the FTS rank when the exact row also matched by text.
+                exact_match = next((row for row in rows if row[0] == exact[0]), exact)
+                rows = [exact_match] + [row for row in rows if row[0] != exact[0]]
 
             seen_ids = {r[0] for r in rows}
             if len(rows) < limit:
@@ -1067,18 +1233,17 @@ class MemoryDatabase:
                     }
                 )
 
-            # Update access count
-            for entity in results:
-                cursor.execute(
-                    """
-                    UPDATE entities
-                    SET access_count = access_count + 1, last_accessed = CURRENT_TIMESTAMP
-                    WHERE id = ?
-                """,
-                    (entity["id"],),
-                )
-
-            conn.commit()
+            if count_access:
+                for entity in results:
+                    cursor.execute(
+                        """
+                        UPDATE entities
+                        SET access_count = access_count + 1, last_accessed = CURRENT_TIMESTAMP
+                        WHERE id = ?
+                    """,
+                        (entity["id"],),
+                    )
+                conn.commit()
 
             # Append-only retrieval telemetry. Swallowed: telemetry must never
             # break a retrieval. session_id is not carried on the request
@@ -1105,6 +1270,8 @@ class MemoryDatabase:
             }
             if degraded:
                 response["degraded"] = degraded
+            if match_note:
+                response["match"] = match_note
             return response
 
         except Exception as e:
@@ -1117,9 +1284,40 @@ class MemoryDatabase:
         finally:
             conn.close()
 
+    def _write_path_status(self, conn) -> Dict[str, Any]:
+        """Gate and origin counters. Read-only; tables may not exist on a
+        database this daemon has not initialised yet."""
+        try:
+            c = write_gate.counters(conn)
+            unknown = c.get("origin_unknown", 0)
+            known = c.get("origin_known", 0)
+            total = unknown + known
+            return {
+                "gate": {
+                    "enabled": write_gate.gate_enabled(),
+                    "type_prefixes": write_gate.gate_prefixes(),
+                    "max_distance": write_gate.gate_max_distance(),
+                    "absorbed": c.get("gate_absorbed", 0),
+                    "passed": c.get("gate_passed", 0),
+                },
+                "origin": {
+                    "unknown": unknown,
+                    "known": known,
+                    "unknown_share": round(unknown / total, 4) if total else None,
+                },
+                "secret_defense": {
+                    "action": secret_scrubber.secret_action(),
+                    "pattern_count": len(secret_scrubber.KNOWN_PATTERN_LABELS),
+                    "redacted": c.get("secrets_redacted", 0),
+                    "blocked": c.get("secrets_blocked", 0),
+                },
+            }
+        except sqlite3.Error as exc:
+            return {"error": str(exc)}
+
     def get_memory_status(self) -> Dict[str, Any]:
         """Get memory system status and statistics"""
-        conn = sqlite3.connect(self.db_path)
+        conn = connect_db(self.db_path)
         cursor = conn.cursor()
 
         try:
@@ -1145,9 +1343,12 @@ class MemoryDatabase:
             """)
             tier_distribution = {row[0]: row[1] for row in cursor.fetchall()}
 
+            write_path = self._write_path_status(conn)
+
             return {
                 "success": True,
                 "entities": {"total": total_entities},
+                "write_path": write_path,
                 "compression": {
                     # Savings computed from byte totals; the per-entity
                     # compression_ratio column mixes two unit conventions
@@ -1188,51 +1389,109 @@ class MemoryDBServer:
         self.server = None
         # Only a process that bound the socket itself may remove the file.
         self._owns_socket = False
+        self._write_pool = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="memdb-write"
+        )
+        self._read_pool = ThreadPoolExecutor(
+            max_workers=4, thread_name_prefix="memdb-read"
+        )
+
+    # Largest request accepted. A request over this is refused with an error
+    # instead of being truncated into malformed JSON.
+    MAX_REQUEST_BYTES = 64 * 1024 * 1024
+    # Idle time allowed between request chunks before the connection is dropped.
+    READ_IDLE_TIMEOUT_S = 30.0
+    # Methods that only read; they run on a pool, writes on one ordered thread.
+    READ_METHODS = frozenset({"search_nodes", "get_memory_status", "ping"})
+
+    async def _read_request(self, reader: asyncio.StreamReader) -> bytes:
+        """Read one request, however many chunks it arrives in.
+
+        Framing is compatible with both client generations: a request is
+        complete at EOF (new clients half-close after writing) or as soon as
+        the bytes received so far parse as one JSON document (old clients
+        write once and keep the connection open waiting for the answer).
+        """
+        buf = bytearray()
+        while True:
+            chunk = await asyncio.wait_for(
+                reader.read(1024 * 1024), timeout=self.READ_IDLE_TIMEOUT_S
+            )
+            if not chunk:
+                return bytes(buf)
+            buf += chunk
+            if len(buf) > self.MAX_REQUEST_BYTES:
+                raise ValueError(
+                    f"request exceeds {self.MAX_REQUEST_BYTES} bytes"
+                )
+            tail = bytes(buf[-8:]).rstrip()
+            if tail.endswith(b"}"):
+                try:
+                    json.loads(bytes(buf).decode())
+                except ValueError:
+                    continue
+                return bytes(buf)
+
+    def _dispatch(self, method: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Run one request against the database (blocking; call off-loop)."""
+        if method == "create_entities":
+            return self.db.create_entities(
+                params.get("entities", []), origin=params.get("origin")
+            )
+        if method == "search_nodes":
+            return self.db.search_nodes(
+                params.get("query", ""),
+                params.get("limit", 10),
+                params.get("viewer_agent"),
+                params.get("scope"),
+                "any" if params.get("match") == "any" else "all",
+                count_access=params.get("count_access") is True,
+            )
+        if method == "get_memory_status":
+            return self.db.get_memory_status()
+        if method == "ping":
+            return {"success": True, "status": "ok"}
+        return {"success": False, "error": f"Unknown method: {method}"}
 
     async def handle_request(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ):
         """Handle incoming client request"""
         try:
-            # Read request
-            request_data = await reader.read(10 * 1024 * 1024)  # 10MB max
+            request_data = await self._read_request(reader)
             if not request_data:
                 return
 
             request = json.loads(request_data.decode())
             method = request.get("method")
-            params = request.get("params", {})
+            params = request.get("params") or {}
 
             logger.info(f"Received request: {method}")
 
-            # Route to appropriate handler
-            if method == "create_entities":
-                result = self.db.create_entities(params.get("entities", []))
-            elif method == "search_nodes":
-                result = self.db.search_nodes(
-                    params.get("query", ""),
-                    params.get("limit", 10),
-                    params.get("viewer_agent"),
-                    params.get("scope"),
-                )
-            elif method == "get_memory_status":
-                result = self.db.get_memory_status()
-            else:
-                result = {"error": f"Unknown method: {method}"}
+            # Blocking sqlite work must not run on the event loop. Writes share
+            # one worker thread so they commit in arrival order; reads fan out.
+            loop = asyncio.get_running_loop()
+            pool = self._read_pool if method in self.READ_METHODS else self._write_pool
+            result = await loop.run_in_executor(pool, self._dispatch, method, params)
 
-            # Send response
-            response = json.dumps(result).encode()
-            writer.write(response)
+            writer.write(json.dumps(result).encode())
             await writer.drain()
 
         except Exception as e:
             logger.error(f"Error handling request: {e}")
-            error_response = json.dumps({"error": str(e)}).encode()
-            writer.write(error_response)
-            await writer.drain()
+            try:
+                writer.write(
+                    json.dumps({"success": False, "error": str(e)}).encode()
+                )
+                await writer.drain()
+            except OSError:
+                pass
         finally:
             writer.close()
-            await writer.wait_closed()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
 
     async def start(self):
         """Start the Unix socket server.
@@ -1244,13 +1503,19 @@ class MemoryDBServer:
             logger.warning("removed stale socket file %s", self.socket_path)
 
         # Start server
-        self.server = await asyncio.start_unix_server(
-            self.handle_request, path=self.socket_path
-        )
+        # Bind under a restrictive umask so the socket is never reachable by
+        # other users, not even briefly before the chmod below.
+        old_umask = os.umask(0o177)
+        try:
+            self.server = await asyncio.start_unix_server(
+                self.handle_request, path=self.socket_path
+            )
+        finally:
+            os.umask(old_umask)
         self._owns_socket = True
 
-        # Set socket permissions
-        os.chmod(self.socket_path, 0o666)
+        # Owner-only: the store holds private memory.
+        os.chmod(self.socket_path, 0o600)
 
         logger.info(f"Memory-DB service listening on {self.socket_path}")
 
@@ -1270,6 +1535,8 @@ class MemoryDBServer:
             os.unlink(self.socket_path)
             self._owns_socket = False
 
+        self._write_pool.shutdown(wait=True)
+        self._read_pool.shutdown(wait=True)
         logger.info("Memory-DB service stopped")
 
 

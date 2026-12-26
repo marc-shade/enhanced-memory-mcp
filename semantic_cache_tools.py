@@ -18,8 +18,8 @@ from pathlib import Path
 from typing import Dict, Any, Optional
 
 # Add the repo's scripts/ dir to the import path so the semantic cache modules
-# resolve on any host. Resolved relative to this file, with $STORAGE_BASE as a
-# fallback; an absolute path here would silently disable the cache elsewhere.
+# resolve on any node. The previous hardcoded /mnt/agentic-system/scripts path
+# only existed on the Linux builder nodes and silently killed the cache on macOS.
 _SCRIPTS_CANDIDATES = [
     Path(__file__).resolve().parent.parent.parent
     / "scripts",  # repo-relative (macOS + Linux)
@@ -79,10 +79,15 @@ def register_semantic_cache_tools(app):
         query: str, context: Optional[str] = None
     ) -> Dict[str, Any]:
         """
-        Check semantic cache for similar query.
+        Look up a previously stored response whose query embedding is similar to this query.
 
-        Returns cached response if similarity >= 0.90 threshold.
-        Use this BEFORE expensive LLM/reasoning operations.
+        This is a cache of caller-stored query/response pairs in semantic_cache.db, not
+        a search of memories. Embeddings come from the all-MiniLM-L6-v2 sentence
+        model, loaded lazily from the repo's scripts/ directory (the tool errors if
+        that module or model is unavailable). A hit needs cosine similarity >= 0.90
+        against an entry younger than 24 hours; the lookup is a full scan of the table.
+        The context argument is stored hashed on write but is NOT used for matching on
+        read, so it does not make lookups context-aware.
 
         Args:
             query: Query string to search for
@@ -132,9 +137,10 @@ def register_semantic_cache_tools(app):
         metadata: Optional[Dict] = None,
     ) -> Dict[str, Any]:
         """
-        Store query-response pair in semantic cache.
+        Add a query/response pair to semantic_cache.db with its MiniLM embedding.
 
-        Call this AFTER successful expensive operations to cache the result.
+        Stores exactly what the caller provides; nothing checks the response is
+        correct. context is saved only as a short hash, and metadata is stored as given.
 
         Args:
             query: Query that was processed
@@ -159,10 +165,10 @@ def register_semantic_cache_tools(app):
     @app.tool()
     async def semantic_cache_stats() -> Dict[str, Any]:
         """
-        Get semantic cache statistics.
+        Return counters and entry counts for the semantic cache.
 
-        Returns hit rate, entry counts, top cached queries.
-        Use to monitor cache effectiveness.
+        In-process hit/miss counters reset when the server restarts; entry counts come
+        from the SQLite file.
 
         Returns:
             Dict with comprehensive cache statistics
@@ -181,10 +187,10 @@ def register_semantic_cache_tools(app):
     @app.tool()
     async def semantic_cache_search(query: str, top_k: int = 5) -> Dict[str, Any]:
         """
-        Search for top-k most similar cached queries.
+        Return the top-k stored queries most similar to the given query, with similarity scores.
 
-        Use for analysis and debugging cache content.
-        Does NOT update access stats.
+        Debug view of the same table semantic_cache_get uses, over unexpired entries,
+        with no threshold applied; it does not update access statistics.
 
         Args:
             query: Query to search for
@@ -215,7 +221,9 @@ def register_semantic_cache_tools(app):
     @app.tool()
     async def semantic_cache_cleanup(force: bool = False) -> Dict[str, Any]:
         """
-        Clean up expired cache entries.
+        Delete cache rows older than the TTL, or every row when force is true.
+
+        Only touches semantic_cache.db; memories are not affected.
 
         Args:
             force: If True, delete ALL entries regardless of TTL
@@ -240,14 +248,14 @@ def register_semantic_cache_tools(app):
         query: str, domain: str = "reasoning", context: Optional[str] = None
     ) -> Dict[str, Any]:
         """
-        AGI-optimized cache check for reasoning tasks.
+        Look up a similar stored result in a per-domain cache file (semantic_cache_<domain>.db).
 
-        Domains have optimized thresholds:
-        - reasoning: 0.92 threshold, 24h TTL (high precision)
-        - consolidation: 0.90 threshold, 7d TTL (pattern caching)
-        - research: 0.88 threshold, 3d TTL (research insights)
-        - api_calls: 0.90 threshold, 24h TTL (API responses)
-        - embeddings: 0.95 threshold, 7d TTL (cached embeddings)
+        Same mechanism as semantic_cache_get with domain defaults: reasoning 0.92 and
+        24h, consolidation 0.90 and 7d, research 0.88 and 3d, api_calls 0.90 and 24h,
+        embeddings 0.95 and 7d; an unknown domain gets 0.90 and 24h. context is not
+        used for matching. It caches only what callers stored with
+        agi_cache_store_result; nothing here runs any reasoning. Hit and miss counts
+        are in-process and reset on restart.
 
         Args:
             query: Reasoning query
@@ -314,7 +322,10 @@ def register_semantic_cache_tools(app):
         context: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Store AGI reasoning result in domain-specific cache.
+        Store a caller-supplied result (dicts and lists as JSON) in the domain's cache file.
+
+        Nothing verifies the result. Increments an in-process call counter that resets
+        on restart.
 
         Args:
             query: The reasoning query
@@ -348,7 +359,11 @@ def register_semantic_cache_tools(app):
     @app.tool()
     async def agi_cache_metrics(domain: Optional[str] = None) -> Dict[str, Any]:
         """
-        Get AGI cache metrics for all or specific domain.
+        Return in-process hit/miss counters and file statistics for cache domains.
+
+        Counters cover only this server process since it started; per-domain config
+        values are returned alongside. Without a domain argument it covers only
+        domains initialized since startup.
 
         Args:
             domain: Optional domain filter. If None, returns all domains.
@@ -382,7 +397,10 @@ def register_semantic_cache_tools(app):
     @app.tool()
     async def semantic_cache_available() -> Dict[str, Any]:
         """
-        Check if semantic cache is available and functioning.
+        Report whether the cache modules import and the embedding model loads.
+
+        Calling it loads the model if not already loaded, and a failure is reported in
+        the cache_error fields rather than raised.
 
         Returns:
             Dict with 'available', 'model_loaded', 'cache_initialized'

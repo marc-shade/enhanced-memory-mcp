@@ -24,7 +24,16 @@ def register_nmf_tools(app: FastMCP):
         metadata: Dict[str, Any] = None,
     ) -> Dict[str, Any]:
         """
-        Store a new memory in the Neural Memory Fabric.
+        Insert a memory into the Neural Memory Fabric (NMF) store.
+
+        NMF keeps its own SQLite file (NMF_SQLITE_PATH, default nmf.db), separate from
+        the entities and observations that search_nodes and the per-prompt recall read.
+        Keywords, summary and importance come from a Gemini call only when
+        GOOGLE_API_KEY is set; otherwise heuristics are used (first 5 long words,
+        first 200 characters, importance 0.5 plus small bumps, or metadata.importance
+        if given). An embedding is written to Qdrant, and a graph node to Neo4j, only
+        if those backends are configured. Similar memories are auto-linked when an
+        embedding exists. Not implemented: file-system storage.
 
         Args:
             content: The memory content to store
@@ -54,7 +63,15 @@ def register_nmf_tools(app: FastMCP):
         limit: int = 10,
     ) -> List[Dict[str, Any]]:
         """
-        Retrieve memories from the Neural Memory Fabric.
+        Search the NMF store (not the main memory graph).
+
+        semantic: Qdrant vector search when configured. graph and temporal: there is
+        no graph traversal and no time logic; both run a plain substring LIKE on
+        content, ordered by stored importance then timestamp. hybrid: vector hits and
+        substring hits merged with fixed weights (0.7 x similarity, 0.3 x importance).
+        SQLite substring search is also the fallback when the vector search returns
+        nothing. No reranking is performed. Each returned memory has its access_count
+        incremented. Query results are cached in Redis when it is configured.
 
         Args:
             query: Search query string
@@ -72,7 +89,10 @@ def register_nmf_tools(app: FastMCP):
     @app.tool()
     async def nmf_open_block(agent_id: str, block_name: str) -> Dict[str, Any]:
         """
-        Load a memory block into context (Letta-style).
+        Read a named block (caller-written text) from the NMF store and mark it open.
+
+        Sets an is_open flag in the NMF SQLite file; it does not inject anything into
+        any model context. Fails if the block was never created with nmf_edit_block.
 
         Args:
             agent_id: The agent ID
@@ -90,7 +110,10 @@ def register_nmf_tools(app: FastMCP):
         agent_id: str, block_name: str, new_value: str
     ) -> Dict[str, Any]:
         """
-        Edit a memory block (Letta-style).
+        Create or overwrite a named block of text for an agent in the NMF store.
+
+        Stores new_value as given and increments the block version. No merging,
+        validation or size limit is applied.
 
         Args:
             agent_id: The agent ID
@@ -107,7 +130,10 @@ def register_nmf_tools(app: FastMCP):
     @app.tool()
     async def nmf_close_block(agent_id: str, block_name: str) -> Dict[str, Any]:
         """
-        Close a memory block (remove from active context).
+        Set the block's is_open flag to 0 and stamp closed_at.
+
+        A status flag in the NMF SQLite file only; it removes nothing from any context.
+        Fails if the block does not exist.
 
         Args:
             agent_id: The agent ID
@@ -123,7 +149,11 @@ def register_nmf_tools(app: FastMCP):
     @app.tool()
     async def nmf_get_status() -> Dict[str, Any]:
         """
-        Get Neural Memory Fabric system status.
+        Return row counts from the NMF store.
+
+        Reports total memories, total links, memories per tier, and whether the
+        SQLite, vector, graph and Redis backends are connected. It is not a health
+        check of retrieval quality.
 
         Returns:
             System statistics and health information
@@ -135,7 +165,10 @@ def register_nmf_tools(app: FastMCP):
     @app.tool()
     async def nmf_list_blocks(agent_id: str) -> List[Dict[str, Any]]:
         """
-        List all memory blocks for an agent.
+        List an agent's NMF blocks with a 100-character preview of each value.
+
+        A direct SQLite read of the NMF block table; includes version, is_open and
+        timestamps.
 
         Args:
             agent_id: The agent ID

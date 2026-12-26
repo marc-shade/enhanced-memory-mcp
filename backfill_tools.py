@@ -20,6 +20,9 @@ import sqlite3
 from pathlib import Path
 from typing import Dict, Any, Optional
 
+from memory_sanitization import resolve_repo_scope, strip_injected_memory
+from secret_scrubber import scrub_text
+
 logger = logging.getLogger("backfill")
 
 _MAX_PROMPTS = 20
@@ -71,8 +74,9 @@ def _extract_transcript(transcript_path: str) -> dict:
                     ).strip()
                 else:
                     continue
+                text = strip_injected_memory(text)
                 if text and not text.startswith(("<", "Caveat:")):
-                    prompts.append(text[:_MAX_CHARS_PER_PROMPT])
+                    prompts.append(scrub_text(text).text[:_MAX_CHARS_PER_PROMPT])
             elif typ == "assistant":
                 content = msg.get("content")
                 if isinstance(content, list):
@@ -81,8 +85,9 @@ def _extract_transcript(transcript_path: str) -> dict:
                         for c in content
                         if isinstance(c, dict) and c.get("type") == "text"
                     ).strip()
+                    text = strip_injected_memory(text)
                     if text:
-                        final_assistant = text
+                        final_assistant = scrub_text(text).text
     if not prompts:
         return {"ok": False, "reason": "no user prompts found"}
     return {
@@ -111,6 +116,7 @@ def _ingest_transcripts(db_path: str, sessions_dir: str, limit: int) -> Dict[str
             if not extracted.get("ok"):
                 stats["errors"] += 1
                 continue
+            repo_info = resolve_repo_scope(f.parent)
             episode_data = {
                 "source": "backfill",
                 "transcript_path": str(f),
@@ -120,6 +126,9 @@ def _ingest_transcripts(db_path: str, sessions_dir: str, limit: int) -> Dict[str
                 )[:500],
                 "final_assistant_preview": extracted["final_assistant"][:500],
             }
+            if repo_info.get("scope_key"):
+                episode_data["repo_scope"] = repo_info["scope_key"]
+                episode_data["is_worktree"] = bool(repo_info.get("is_worktree"))
             cur.execute(
                 """
                 INSERT INTO episodic_memory

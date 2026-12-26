@@ -26,10 +26,15 @@ from memory_paths import get_db_path
 
 logger = logging.getLogger(__name__)
 
-# Get agentic system path from environment
-AGENTIC_SYSTEM_PATH = os.environ.get(
-    "AGENTIC_SYSTEM_PATH",
-    str(Path(__file__).resolve().parent.parent.parent),
+# Get agentic system path from environment. Expand variables before the blank
+# check so an unset/empty variable does not resolve to the working directory.
+_ENV_AGENTIC_ROOT = os.path.expandvars(
+    os.environ.get("AGENTIC_SYSTEM_PATH", "")
+).strip()
+AGENTIC_SYSTEM_PATH = str(
+    Path(_ENV_AGENTIC_ROOT).expanduser().resolve()
+    if _ENV_AGENTIC_ROOT
+    else Path(__file__).resolve().parent.parent.parent
 )
 
 
