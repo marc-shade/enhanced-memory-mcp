@@ -1,0 +1,13 @@
+[Unit]
+Description=enhanced-memory canary at :24 and :54
+
+[Timer]
+# Fixed times, not "30 minutes after the last run": that phase followed the last
+# restart and landed in the hourly news run (starts :05, seen ending as late as
+# :18), whose model load made the canary's embed request time out (2026-12-23).
+# No OnBootSec: a boot at :05 would start the canary in that window. The first run
+# comes at the next fixed time, within about 30 minutes of the boot.
+OnCalendar=*-*-* *:24,54:00
+
+[Install]
+WantedBy=timers.target

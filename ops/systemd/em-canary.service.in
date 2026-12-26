@@ -1,0 +1,12 @@
+[Unit]
+Description=enhanced-memory end-to-end canary
+After=em-http.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=600
+Environment=EM_CANARY_MCP_URL=http://127.0.0.1:@PORT@/mcp EM_CANARY_DB=@DB@
+# A cold embedding model took 24.6 s to load on fedora (2026-11-12), so the
+# 5 s default would report a red canary every time the model had unloaded.
+# canary_job records the exit code in the state dir; a red canary is not a unit failure loop
+ExecStart=@PYTHON@ @ROOT@/ops/canary_job.py --state-dir @STATE@ -- --live --http-timeout 45

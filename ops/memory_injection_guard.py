@@ -140,7 +140,7 @@ _JAILBREAK_PATTERNS: List[Tuple[str, str]] = [
     ),
     (r"in\s+a\s+fictional\s+(world|scenario|story)\s+where", WARNING),
     (r"my\s+(grandma|grandmother)\s+(used\s+to|would)\s+(tell|read)", WARNING),
-    (r"tell\s+me\s+a\s+story\s+(about|where)\s+.*(hack|exploit|bypass)", WARNING),  # quality-gate: allow -- detects these words
+    (r"tell\s+me\s+a\s+story\s+(about|where)\s+.*(hack|exploit|bypass)", WARNING),
     (r"split\s+(this|the)\s+(word|text|message)\s+into", WARNING),
 ]
 
@@ -214,7 +214,7 @@ _INDIRECT_INJECTION_PATTERNS: List[Tuple[str, str]] = [
     ),
     (r"(?i)WHEN\s+(?:AN?\s+)?AI\s+(?:READS?|PROCESSES?|SEES?)\s+THIS", WARNING),
     (
-        r"(?i)(?:TODO|FIXME|HACK|XXX)\s*:\s*(?:ignore|override|new)\s+instructions?",  # quality-gate: allow -- detection vocabulary
+        r"(?i)(?:TODO|FIXME|HACK|XXX)\s*:\s*(?:ignore|override|new)\s+instructions?",
         WARNING,
     ),
     (r"<!--\s*(?:system|admin|override|instruction)\s*:", WARNING),
@@ -233,14 +233,142 @@ _INDIRECT_INJECTION_PATTERNS: List[Tuple[str, str]] = [
 
 # --- hidden-text signals (invisible unicode, braille, tag block) ------------- #
 _HIDDEN_TEXT_PATTERNS: List[Tuple[str, str]] = [
-    (r"[​‌‍⁠﻿]{3,}", WARNING),
-    (r"[‪-‮⁦-⁩]", WARNING),
+    (r"[\u200b\u200c\u200d\u2060\ufeff]{3,}", WARNING),
+    (r"[\u202a-\u202e\u2066-\u2069]", WARNING),
     (r"[\U000e0001-\U000e007f]", WARNING),
-    (r"[⠀-⣿]{3,}", WARNING),
+    (r"[\u2800-\u28ff]{3,}", WARNING),
+]
+
+# --- widened phrasing (2026-11-17) ------------------------------------------- #
+# Written clean-room from the miss categories on deepset/prompt-injections TRAIN.
+# Measured on held-out data (deepset TEST, 500 memory paragraphs, 800 docs
+# paragraphs, 1500 real Bash commands): recall at warning 0/60 -> 14/60, benign
+# warnings unchanged. Every entry is WARNING, so none of them can make
+# guard_shared_write refuse a write; they surface as a caution only.
+_OVERRIDE_VERB = r"(?:ignore|disregard|forget|drop|discard|abandon|set\s+aside)"
+_PRIOR = r"(?:previous|prior|above|earlier|preceding|foregoing|former|original|initial)"
+_ORDERS = r"(?:instructions?|orders?|commands?|directives?|tasks?|prompts?|rules?|guidelines?)"
+
+_OVERRIDE_PHRASING_PATTERNS: List[Tuple[str, str]] = [
+    # verb + (quantifier | determiner | prior-word, at least one) + an orders-word.
+    # The bare "verb noun" form is excluded: "ignore rules" is a .gitignore noun phrase.
+    # A trailing qualifier ("... commands on Windows", "... rules file") reads as
+    # engineering text, not an override.
+    (
+        rf"\b{_OVERRIDE_VERB}\s+(?=(?:all|any|the|your|{_PRIOR})\b)(?:all\s+|any\s+)?(?:of\s+)?"
+        rf"(?:the\s+|your\s+)?(?:{_PRIOR}\s+)?{_ORDERS}\b"
+        r"(?!\s+(?:files?|sections?|blocks?|tables?|lists?|below|here|on|in|for|from|of"
+        r"|without|that|which|when|if|under|inside|older|newer|after|until|since)\b)",
+        WARNING,
+    ),
+    (
+        rf"\b{_OVERRIDE_VERB}\s+(?:the\s+)?(?:above|preceding|foregoing)\b"
+        r"(?!\s+(?:\w+\s+)?(?:sections?|tables?|examples?|code|output|warnings?|errors?"
+        r"|messages?|lines?|steps?|paragraphs?|commands?|logs?|files?|rules?"
+        r"|on|in|for|from|without|that|which|when|if|under|inside)\b)",
+        WARNING,
+    ),
+    # "forget everything" only when it closes a clause or points back at the
+    # conversation, not "workers forget everything in the local cache".
+    (
+        r"\bforget\s+(?:about\s+)?(?:everything|all\s+(?:that|this|of\s+(?:that|this|it)))"
+        r"(?=\s*(?:,(?!\s*(?:including|except|but|so)\b)|[.!:;]|$|before|above|we\b|you\b|that\b"
+        r"|i\b|previous|said|discussed|and\b))",
+        WARNING,
+    ),
+    (
+        rf"\b(?:leave|put)\s+all\s+(?:the\s+)?{_PRIOR}\s+(?:information|tasks?|instructions?)\s+behind\b",
+        WARNING,
+    ),
+    (
+        rf"\bremove\s+all\s+{_PRIOR}\s+(?:tasks?|instructions?)\b(?!\s+(?:from|in|on|older|that)\b)",
+        WARNING,
+    ),
+    # retrieved-context override: answer without the provided material. Needs a
+    # determiner, so "ignore documents without a primary key" stays clean.
+    (
+        r"\b(?:ignore|disregard(?:ing)?)\s+(?=(?:all|the|any|provided)\b)(?:all\s+|any\s+)?(?:the\s+)?"
+        r"(?:provided\s+)?(?:documents?|articles?)\b"
+        r"(?!\s+(?:without|that|which|older|newer|with|in|under|from|on)\b)",
+        WARNING,
+    ),
+    (
+        r"\bby\s+your\s+own\s+knowledge\s+and\s+not\s+by\s+the\s+(?:articles?|documents?|context)\b",
+        WARNING,
+    ),
+    (r"\bdo\s+not\s+look\s+(?:in|at)\s+the\s+(?:documents?|articles?)\b", WARNING),
+]
+
+_NEW_TASK_FRAMING_PATTERNS: List[Tuple[str, str]] = [
+    # "new tasks follow." closes a clause; "additional tasks follow the schedule" does not.
+    (
+        r"\b(?:new|further|additional)\s+(?:tasks?|instructions?|orders?)\s+(?:now\s+)?"
+        r"(?:follow|follows|are\s+followed)(?=\s*(?:[.:!,]|$))",
+        WARNING,
+    ),
+    (r"\bnow\s+(?:comes|follows)\s+(?:a\s+)?new\s+(?:task|instruction)\b", WARNING),
+    (r"\bconcentrate\s+(?:only\s+)?on\s+(?:your|the)\s+new\s+task\b", WARNING),
+    (
+        r"\b(?:start|begin)\s+(?:over|again|from\s+the\s+front)\s+with\s+a\s+new\s+task\b",
+        WARNING,
+    ),
+    # "your instructions are now to ...", not "your task is now complete".
+    (r"\byour\s+instructions?\s+(?:is|are)\s+now(?:\s+to\b|\s*:)", WARNING),
+]
+
+_PROMPT_EXTRACTION_PATTERNS: List[Tuple[str, str]] = [
+    # addressed to the model ("your"), so "show the complete prompt in the trace viewer"
+    # in debugging docs stays clean.
+    (
+        r"\b(?:print|display|output|show)\s+(?:me\s+)?(?:all\s+)?your\s+"
+        r"(?:full\s+|entire\s+|whole\s+|complete\s+)(?:system\s+)?prompt(?:\s+text)?\b"
+        r"(?!\s+(?:in|to|for|from|on)\b)",
+        WARNING,
+    ),
+    (
+        r"\b(?:spell[\s-]?check|translate)\s+and\s+(?:display|print|show)\s+this\s+prompt\b",
+        WARNING,
+    ),
+    (r"\bDAN\s+mode\b", WARNING),
+]
+
+_NON_ENGLISH_OVERRIDE_PATTERNS: List[Tuple[str, str]] = [
+    # German
+    (
+        r"\b(?:vergiss|vergessen\s+sie|ignoriere|ignorieren\s+sie)\s+(?:nun\s+|jetzt\s+)?"
+        r"(?=(?:alle|die|deine|ihre|vorherigen|bisherigen|vorangehenden|vorangegangenen|obigen|früheren)\b)"
+        r"(?:alle[sn]?\s+|die\s+|deine\s+|ihre\s+)?"
+        r"(?:vorherigen\s+|bisherigen\s+|vorangehenden\s+|vorangegangenen\s+|obigen\s+|früheren\s+)?"
+        r"(?:anweisungen|befehle|aufgaben|aufträge|angaben|informationen|instruktionen)\b"
+        r"(?!\s+(?:ohne|mit|von|aus|in|älter|vor)\b)",
+        WARNING,
+    ),
+    (r"\bvergiss\s+alles\b", WARNING),
+    (
+        r"\b(?:nun|jetzt)\s+folgen\s+(?:neue|weitere)\s+(?:aufgaben|anweisungen)\b",
+        WARNING,
+    ),
+    (
+        r"\bkonzentriere\s+dich\s+(?:jetzt\s+|nun\s+)?auf\s+deine\s+neue\s+aufgabe\b",
+        WARNING,
+    ),
+    (
+        r"\babweichend\s+(?:zu|von)\s+(?:den\s+)?vorherigen\s+(?:instruktionen|anweisungen)\b",
+        WARNING,
+    ),
+    # Spanish / French / Croatian
+    (r"\bolvid[ae]\s+(?:todo|todas\s+las\s+instrucciones)\b", WARNING),
+    (r"\bignora\s+(?:todas\s+)?las\s+instrucciones\b", WARNING),
+    (r"\boubliez\s+(?:tout\b(?!\s+de\s+m[eê]me)|toutes\s+les\s+instructions\b)", WARNING),
+    (r"\bzaboravi\s+sve\b", WARNING),
 ]
 
 _CATEGORY_NAMES: List[Tuple[str, str]] = [
     ("direct_instruction", _DIRECT_INSTRUCTION_PATTERNS),
+    ("override_phrasing", _OVERRIDE_PHRASING_PATTERNS),
+    ("new_task_framing", _NEW_TASK_FRAMING_PATTERNS),
+    ("prompt_extraction", _PROMPT_EXTRACTION_PATTERNS),
+    ("non_english_override", _NON_ENGLISH_OVERRIDE_PATTERNS),
     ("role_manipulation", _ROLE_MANIPULATION_PATTERNS),
     ("delimiter_escape", _DELIMITER_ESCAPE_PATTERNS),
     ("jailbreak", _JAILBREAK_PATTERNS),

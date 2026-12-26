@@ -1,0 +1,9 @@
+[Unit]
+Description=enhanced-memory Layer 1 neural shadow and online OWM controller updater
+After=em-http.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=300
+Environment=ENHANCED_MEMORY_DB_PATH=@DB@
+ExecStart=@PYTHON@ @ROOT@/neural_controller/shadow_daemon.py --state-dir @STATE@/neural_controller --db @DB@

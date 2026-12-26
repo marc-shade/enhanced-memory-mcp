@@ -1,0 +1,886 @@
+#!/usr/bin/env python3
+"""Reconcile the DB's auto_memory/* entities with the memory file tree.
+
+The markdown memory files are the source of truth; the DB is a derived index.
+One idempotent pass:
+
+  add      a promotable file whose entity name is not in the DB
+  update   an entity whose observations (context observations ignored) or type
+           differ from what the file now says
+  retire   a live auto_memory/* entity that this tooling can PROVE came from a
+           file (a memory_scope row or a .sync_state.json entry) whose name no
+           longer appears in any promotable file. Retired = archived_at set,
+           tier 'archive', vector_indexed_at cleared: the same suppression the
+           recall hook gate and search paths already honor. Never deleted; an
+           audit line with the reversing UPDATE goes to the state dir.
+
+Entities with no link to a file (not in memory_scope, not in .sync_state.json)
+and whose name is not in the tree are reported as `unmatched` and NEVER retired.
+
+Entities another node shared through the replica pull are reported as
+`pulled_kept` and NEVER retired. The proof is a row in replica_pull_origin_v2
+keyed by the entity's id: the pull writes it in the same transaction as the
+entity and keeps it forever, and the entities table is AUTOINCREMENT, so the id
+is never reused by a local entity. The pull also copies the peer's
+memory_scope row, which made such an entity look like it came from a file here;
+archiving it changed the hub copy, and the pull then counted it as a hub veto
+(2026-12-20: 20 entities from two nodes). This holds even after a local file of
+the same name updated the entity: removing that file leaves the entity live.
+
+Supersession marker: a file whose frontmatter carries `superseded_by: <name>`
+(the `name:` of the memory that replaces it; `[[name]]` also accepted) stays in
+the tree as history, but its entity gets `superseded_by` = the successor's id
+and a `valid_until`, which the recall paths and the prompt hook already exclude.
+Added because orphaned entities turned out NOT to be why stale memories
+surface: a held-out eval found a stale item in the top five on 75% of
+knowledge-update queries while this pass found one orphan to retire; the
+retired rules still exist as files with nothing marking them replaced
+(measured 2026-11-12). A marker naming an unknown memory, or the file itself,
+is reported under `supersede_unknown_target` and otherwise ignored. Removing
+the marker does not un-supersede: that row then shows under `name_conflicts`.
+
+Naming/type mapping is the SessionStart hook's (~/.claude/hooks/memory_promotion.py):
+name = frontmatter `name` else file stem; type = `auto_memory/<type>`; body =
+description + blank line + body split on blank lines into observations; reserved
+filenames (MEMORY.md, index.md, log.md, any case) and archive/ quarantine/
+_scratch/ _probe_scope/ directories never promote.
+
+Writes: new/changed content goes through the server's real write path
+(create_entities over MCP, so it is enriched and vector-indexed). create_entities
+APPENDS observations to an existing name, so an update first deletes the
+entity's observations by SQL, then re-creates them through the server. Retire
+and the memory_scope side table are direct parameterized SQL (the server has no
+archive tool). Dry-run is the default and opens the DB read-only; --apply is
+required to write. A retire count above the threshold (default: the larger of
+25 and 10% of live curated entities, not counting pulled ones) refuses the WHOLE apply
+unless --force.
+
+Exit: 0 ok / dry run; 2 bad arguments; 3 refused (retire threshold); 4 a write
+failed or could not be verified.
+
+Gaps / not covered: --apply was never run against the live stack by the author
+(the contract forbids it), so the MCP write path, the observation delete and
+re-create sequence, and re-indexing are exercised only against fakes and temp
+DBs. Retired entities keep their Qdrant point (the recall gate checks the DB,
+but a vector query still returns the point; eviction is not done here).
+Entities archived by other jobs while their file exists are reported as
+`stale_archived` and only revived with --revive. The hook's own direct writes
+and .sync_state.json are untouched: until the hook's promotion step is retired
+it can overwrite content this tool wrote through the server (without re-index).
+Observation comparison ignores "[Context:" observations only; a server-side
+near-duplicate skip policy of `skip` could make an entity re-update each pass.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import math
+import os
+import re
+import sqlite3
+import sys
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+RESERVED = {"memory.md", "index.md", "log.md"}
+EXCLUDED_DIRS = {"archive", "quarantine", "_scratch", "_probe_scope"}
+NON_SCOPE_DIRS = {"attachments", "assets"}
+FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---[ \t]*(?:\n(.*))?$", re.DOTALL)
+CONTEXT_PREFIX = "[Context:"
+DEFAULT_ROOT = Path.home() / ".claude/projects/-Users-marc/memory"
+DEFAULT_DB = Path.home() / ".claude/enhanced_memories/memory.db"
+DEFAULT_STATE = Path.home() / ".local/state/enhanced-memory"
+BATCH = 20
+
+
+VALID_VISIBILITIES = ("private", "cluster", "public")
+# Written by the replica pull (memory_replica/pull_import.py) for every entity it imports.
+PULL_ORIGIN_TABLE = "replica_pull_origin_v2"
+
+
+@dataclass
+class Desired:
+    name: str
+    entity_type: str
+    observations: list[str]
+    rel: str
+    scope: str
+    subpath: str
+    superseded_by: str | None = None
+    visibility: str | None = None  # None = omitted in frontmatter (preserve existing private)
+    invalid_visibility: str | None = None
+
+
+@dataclass
+class Plan:
+    add: list[str] = field(default_factory=list)
+    update: list[str] = field(default_factory=list)
+    retire: list[str] = field(default_factory=list)
+    unmatched: list[str] = field(default_factory=list)
+    stale_archived: list[str] = field(default_factory=list)
+    quarantined: list[str] = field(default_factory=list)
+    name_conflicts: list[str] = field(default_factory=list)
+    duplicate_names: list[str] = field(default_factory=list)
+    supersede: list[list[str]] = field(default_factory=list)  # [name, successor]
+    supersede_unknown_target: list[str] = field(default_factory=list)
+    visibility_update: list[list[str]] = field(default_factory=list)  # [name, target_visibility]
+    invalid_visibility: list[list[str]] = field(default_factory=list)  # [name, raw_value]
+    pulled_kept: list[str] = field(default_factory=list)  # pulled from another node, no file: kept live
+    unchanged: int = 0
+    curated: int = 0
+
+
+def parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
+    m = FRONTMATTER_RE.match(text)
+    if not m:
+        return {}, text
+    meta: dict[str, str] = {}
+    for line in m.group(1).splitlines():
+        line = line.strip()
+        if ":" in line:
+            k, _, v = line.partition(":")
+            key = k.strip().strip("'\"")
+            meta[key] = v.strip().strip("'\"")
+    return meta, (m.group(2) or "").strip()
+
+
+def _extract_raw_frontmatter_value(text: str, field_name: str) -> tuple[bool, str]:
+    """Return (key_present, raw_unstripped_value) for a YAML frontmatter key.
+
+    Matches both bare and quoted keys (`visibility:` / `"visibility":` / `'visibility':`)
+    without stripping quotes from the value, so quoted strings containing `#` are not
+    misclassified as inline YAML comments.
+    """
+    m = FRONTMATTER_RE.match(text)
+    if not m:
+        return False, ""
+    found = False
+    raw_val = ""
+    for line in m.group(1).splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or ":" not in stripped:
+            continue
+        k, _, v = stripped.partition(":")
+        if k.strip().strip("'\"") == field_name:
+            found = True
+            raw_val = v.strip()
+    return found, raw_val
+
+
+def _dedupe(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out = []
+    for i in items:
+        if i not in seen:
+            seen.add(i)
+            out.append(i)
+    return out
+
+
+def _parse_visibility(present: bool, raw: str) -> tuple[str | None, str | None]:
+    """Parse optional YAML visibility value strictly.
+
+    - Only an ABSENT `visibility` key returns (None, None) (omission path).
+    - A PRESENT key with an empty value, comment-only value, or unrecognized scalar
+      (including quoted values containing `#`, e.g. `"cluster # local"`) fails closed
+      to `'private'` and records the raw value in `invalid_visibility`.
+    - Valid unquoted values with inline YAML comments (`private # local only`) and
+      quoted valid values (`'private' # note`, `"cluster"`) parse cleanly.
+    """
+    if not present:
+        return None, None
+    s = raw.strip()
+    if not s:
+        return "private", "<empty>"
+    if s[0] in ("'", '"'):
+        q = s[0]
+        end = s.find(q, 1)
+        if end == -1:
+            return "private", raw.strip()
+        scalar = s[1:end].strip().lower()
+        rest = s[end + 1 :].strip()
+        if rest and not rest.startswith("#"):
+            return "private", raw.strip()
+    else:
+        scalar = re.sub(r"(?:^|\s+)#.*$", "", s).strip().lower()
+    if scalar in VALID_VISIBILITIES:
+        return scalar, None
+    return "private", raw.strip() or "<empty>"
+
+
+def desired_from_file(root: Path, md: Path) -> Desired | None:
+    """The hook's mapping for one file; None when the file must not promote."""
+    if md.name.lower() in RESERVED:
+        return None
+    rel = md.relative_to(root)
+    if any(p in EXCLUDED_DIRS for p in rel.parts[:-1]):
+        return None
+    text = md.read_text(encoding="utf-8", errors="replace")
+    text = re.sub(r"<system-reminder>.*?</system-reminder>\n?", "", text, flags=re.DOTALL).strip()
+    meta, body = parse_frontmatter(text)
+    name = meta.get("name", md.stem)
+    etype = meta.get("type", "auto_memory")
+    tagged = etype if etype.startswith("auto_memory") else "auto_memory/" + etype
+    desc = meta.get("description", "")
+    content = desc + "\n\n" + body if desc and not body.startswith(desc) else body
+    obs = [p.strip() for p in re.split(r"\n\n+", content) if p.strip()]
+    if not obs:
+        obs = [content or "Memory from " + md.name]
+    parts = rel.parts[:-1]
+    if not parts or parts[0] in NON_SCOPE_DIRS:
+        scope, subpath = "global", (str(rel.parent) if parts else "")
+    else:
+        scope, subpath = parts[0], str(rel.parent)
+    successor = meta.get("superseded_by", "").strip()
+    if successor.startswith("[[") and successor.endswith("]]"):
+        successor = successor[2:-2].strip()
+    vis_present, vis_raw = _extract_raw_frontmatter_value(text, "visibility")
+    vis, bad_vis = _parse_visibility(vis_present, vis_raw)
+    return Desired(name, tagged, obs, str(rel), scope, subpath, successor or None, vis, bad_vis)
+
+
+def _raise(exc: OSError) -> None:
+    raise exc
+
+
+def _memory_files(root: Path) -> list[Path]:
+    """Every *.md under root, sorted. A folder that cannot be listed raises: a glob
+    passes over it in silence, and its memories would then be planned as deleted
+    files and archived."""
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root, onerror=_raise):
+        # Excluded folders never promote, so one of them being unreadable is not an error.
+        dirnames[:] = [d for d in dirnames if d not in EXCLUDED_DIRS]
+        found.extend(Path(dirpath) / f for f in filenames if f.endswith(".md"))
+    return sorted(found)
+
+
+def scan_tree(root: Path) -> tuple[dict[str, Desired], list[str]]:
+    desired: dict[str, Desired] = {}
+    dups: list[str] = []
+    for md in _memory_files(root):
+        d = desired_from_file(root, md)
+        if d is None:
+            continue
+        if d.name in desired:
+            dups.append(d.name)  # last file wins, as in the hook
+        desired[d.name] = d
+    return desired, sorted(set(dups))
+
+
+@dataclass
+class DbState:
+    entities: dict[str, dict[str, Any]]  # name -> row (all types)
+    observations: dict[int, list[str]]  # entity id -> contents (auto_memory only)
+    linked_names: set[str]  # names proven to come from a file
+    visibilities: dict[int, str] = field(default_factory=dict)  # entity id -> visibility
+    has_visibility_table: bool = False
+    pulled_ids: set[int] = field(default_factory=set)  # entity ids the replica pull imported
+
+
+def ro_connect(path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def load_db(conn: sqlite3.Connection, root: Path) -> DbState:
+    ents = {
+        r["name"]: dict(r)
+        for r in conn.execute(
+            "SELECT id, name, entity_type, tier, archived_at, superseded_by FROM entities"
+        )
+    }
+    obs: dict[int, list[str]] = {}
+    for r in conn.execute(
+        "SELECT o.entity_id, o.content FROM observations o "
+        "JOIN entities e ON e.id = o.entity_id "
+        "WHERE e.entity_type LIKE 'auto_memory%' ORDER BY o.id"
+    ):
+        obs.setdefault(r[0], []).append(r[1])
+    linked: set[str] = set()
+    try:
+        linked |= {r[0] for r in conn.execute("SELECT entity_name FROM memory_scope")}
+    except sqlite3.OperationalError:
+        pass  # table absent: no scope links
+    state_file = root / ".sync_state.json"
+    try:
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        linked |= {v["name"] for v in state.values() if isinstance(v, dict) and v.get("name")}
+    except (OSError, ValueError):
+        pass
+    visibilities: dict[int, str] = {}
+    has_vis_table = (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='entity_visibility'"
+        ).fetchone()
+        is not None
+    )
+    if has_vis_table:
+        for r in conn.execute("SELECT entity_id, visibility FROM entity_visibility"):
+            visibilities[int(r[0])] = str(r[1])
+    # Only an absent table means "nothing was pulled"; a table that is present but
+    # cannot be read raises, so the pass fails instead of retiring pulled entities.
+    # SQLite table names ignore case, so the lookup must too: a differently spelled
+    # table is still the pull's, never "nothing was pulled".
+    has_pull_table = (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ? COLLATE NOCASE",
+            (PULL_ORIGIN_TABLE,),
+        ).fetchone()
+        is not None
+    )
+    pulled: set[int] = set()
+    if has_pull_table:
+        pulled = {int(r[0]) for r in conn.execute(f"SELECT entity_id FROM {PULL_ORIGIN_TABLE}")}
+    return DbState(ents, obs, linked, visibilities, has_vis_table, pulled)
+
+
+def _is_live(row: dict[str, Any]) -> bool:
+    return (
+        row["archived_at"] is None
+        and row["superseded_by"] is None
+        and (row["tier"] or "") not in ("archive", "quarantine")
+    )
+
+
+def _comparable(obs: list[str]) -> list[str]:
+    return _dedupe([o for o in obs if not o.startswith(CONTEXT_PREFIX)])
+
+
+def _effective_visibility(d: Desired, current_vis: str | None) -> str:
+    """Resolve target visibility without silently widening an operator-set private tag.
+
+    - Explicit frontmatter `visibility:` (or fail-closed invalid -> 'private') wins.
+    - When frontmatter omits `visibility:`, preserve an existing `private` restriction;
+      otherwise default untagged curated files to `cluster`.
+    """
+    if d.visibility is not None:
+        return d.visibility
+    if current_vis == "private":
+        return "private"
+    return current_vis or "cluster"
+
+
+def build_plan(desired: dict[str, Desired], dups: list[str], db: DbState) -> Plan:
+    p = Plan(duplicate_names=dups)
+    for name, d in sorted(desired.items()):
+        if d.invalid_visibility is not None:
+            p.invalid_visibility.append([name, d.invalid_visibility])
+        row = db.entities.get(name)
+        successor = d.superseded_by
+        if successor and (
+            successor == name
+            or (successor not in desired and successor not in db.entities)
+        ):
+            p.supersede_unknown_target.append(name)
+            successor = None
+        if row is None:
+            p.add.append(name)
+            if successor:
+                p.supersede.append([name, successor])
+            continue
+        if successor and row["entity_type"].startswith("auto_memory"):
+            target = db.entities.get(successor)
+            if (
+                target is not None
+                and row["superseded_by"] is not None
+                and row["superseded_by"] == target["id"]
+            ):
+                p.unchanged += 1
+            else:
+                p.supersede.append([name, successor])
+            continue
+        if not row["entity_type"].startswith("auto_memory"):
+            p.name_conflicts.append(name)
+            continue
+        if row["tier"] == "quarantine":
+            p.quarantined.append(name)
+            continue
+        if row["superseded_by"] is not None:
+            p.name_conflicts.append(name)
+            continue
+        if not _is_live(row):
+            p.stale_archived.append(name)
+            continue
+        same = row["entity_type"] == d.entity_type and _comparable(
+            db.observations.get(row["id"], [])
+        ) == _dedupe(d.observations)
+        cur_vis = db.visibilities.get(row["id"]) if db.has_visibility_table else None
+        target_vis = _effective_visibility(d, cur_vis)
+        if not db.has_visibility_table or cur_vis != target_vis:
+            p.visibility_update.append([name, target_vis])
+        if same:
+            p.unchanged += 1
+        else:
+            p.update.append(name)
+    for name, row in sorted(db.entities.items()):
+        if not row["entity_type"].startswith("auto_memory") or not _is_live(row):
+            continue
+        if row["id"] in db.pulled_ids:
+            # another node's entity: its file was never ours to watch. It can never be
+            # retired, so it does not raise the refusal limit for own entities either.
+            if name not in desired:
+                p.pulled_kept.append(name)
+            continue
+        p.curated += 1
+        if name in desired:
+            continue
+        (p.retire if name in db.linked_names else p.unmatched).append(name)
+    return p
+
+
+def retire_limit(curated: int, override: int | None) -> int:
+    return override if override is not None else max(25, math.ceil(0.10 * curated))
+
+
+# --- writers ----------------------------------------------------------------
+
+
+class McpWriter:
+    """Writes through the server's create_entities tool."""
+
+    def __init__(self, url: str):
+        self.url = url
+
+    async def create_entities(self, entities: list[dict[str, Any]]) -> Any:
+        from memory_canary import McpSession  # sibling module in ops/
+
+        async with McpSession(self.url) as mcp:
+            return await mcp.call("create_entities", {"entities": entities})
+
+
+def _check_create_result(res: Any, names: list[str]) -> list[str]:
+    """Names that the server did not confirm with an id."""
+    if not isinstance(res, dict):
+        return names
+    ok = {
+        r.get("name")
+        for r in res.get("results") or []
+        if isinstance(r, dict) and r.get("id") is not None
+    }
+    missing = [n for n in names if n not in ok]
+    if res.get("failed") or res.get("success") is False:
+        return missing or names
+    return missing
+
+
+def rw_connect(path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(path), timeout=30)
+    conn.execute("PRAGMA busy_timeout=30000")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS memory_scope (
+               entity_name TEXT PRIMARY KEY, scope TEXT NOT NULL, subpath TEXT,
+               source_file TEXT, updated_at TEXT DEFAULT CURRENT_TIMESTAMP)"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS entity_visibility (
+               entity_id INTEGER PRIMARY KEY,
+               visibility TEXT NOT NULL CHECK (visibility IN ('private', 'cluster', 'public')),
+               set_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+               set_by TEXT DEFAULT 'system',
+               owner_agent TEXT)"""
+    )
+    return conn
+
+
+def apply_plan(
+    plan: Plan,
+    desired: dict[str, Desired],
+    db: DbState,
+    db_path: Path,
+    state_dir: Path,
+    writer: Any,
+    revive: bool,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "written": 0,
+        "retired": 0,
+        "revived": 0,
+        "visibility_updated": 0,
+        "write_failures": [],
+    }
+    conn = rw_connect(db_path)
+    audit: list[dict[str, Any]] = []
+    ts = datetime.now(timezone.utc).isoformat()
+
+    def _apply_vis(target_map: dict[str, tuple[str, bool]]) -> None:
+        """Apply visibility updates.
+
+        When `explicit` is False (frontmatter omitted `visibility:`), uses
+        INSERT OR IGNORE so a concurrent operator setting `private` while
+        reconciliation is in flight can never be overwritten with `cluster`.
+        """
+        if not target_map:
+            return
+        for n, (target_vis, explicit) in sorted(target_map.items()):
+            id_row = conn.execute(
+                "SELECT id FROM entities WHERE name = ?", (n,)
+            ).fetchone()
+            if id_row is None:
+                continue
+            eid = int(id_row[0])
+            prior_vis = conn.execute(
+                "SELECT visibility FROM entity_visibility WHERE entity_id = ?", (eid,)
+            ).fetchone()
+            if not explicit:
+                if prior_vis is not None:
+                    continue
+                cur = conn.execute(
+                    """INSERT OR IGNORE INTO entity_visibility (entity_id, visibility, set_at, set_by)
+                       VALUES (?, ?, CURRENT_TIMESTAMP, 'reconcile_file_memories')""",
+                    (eid, target_vis),
+                )
+                if cur.rowcount == 0:
+                    continue
+            else:
+                if prior_vis and prior_vis[0] == target_vis:
+                    continue
+                conn.execute(
+                    """INSERT INTO entity_visibility (entity_id, visibility, set_at, set_by)
+                       VALUES (?, ?, CURRENT_TIMESTAMP, 'reconcile_file_memories')
+                       ON CONFLICT(entity_id) DO UPDATE SET
+                         visibility = excluded.visibility,
+                         set_at = CURRENT_TIMESTAMP,
+                         set_by = excluded.set_by""",
+                    (eid, target_vis),
+                )
+            out["visibility_updated"] += 1
+            audit.append(
+                {
+                    "ts": ts,
+                    "id": eid,
+                    "name": n,
+                    "visibility": target_vis,
+                    "prior_visibility": prior_vis[0] if prior_vis else None,
+                    "reversal": (
+                        "UPDATE entity_visibility SET visibility=? WHERE entity_id=?"
+                        if prior_vis
+                        else "DELETE FROM entity_visibility WHERE entity_id=?"
+                    ),
+                    "reversal_args": [prior_vis[0], eid] if prior_vis else [eid],
+                }
+            )
+        conn.commit()
+
+    try:
+        upserts = plan.add + plan.update + (plan.stale_archived if revive else [])
+        # Security ordering: apply restrictive visibility ('private') BEFORE deleting
+        # or replacing entity observations, so an interruption or concurrent reader
+        # can never observe private body text under a previous 'cluster'/'public' tag.
+        pre_restrict: dict[str, tuple[str, bool]] = {
+            n: (v, desired[n].visibility is not None)
+            for n, v in plan.visibility_update
+            if v == "private" and n in desired
+        }
+        if revive:
+            for n in plan.stale_archived:
+                row = db.entities.get(n)
+                cur_vis = db.visibilities.get(row["id"]) if (row and db.has_visibility_table) else None
+                if _effective_visibility(desired[n], cur_vis) == "private":
+                    pre_restrict[n] = ("private", desired[n].visibility is not None)
+        _apply_vis(pre_restrict)
+        # Stale observations must go first: create_entities only appends.
+        for name in plan.update + (plan.stale_archived if revive else []):
+            conn.execute(
+                "DELETE FROM observations WHERE entity_id = ?", (db.entities[name]["id"],)
+            )
+        conn.commit()
+        for i in range(0, len(upserts), BATCH):
+            names = upserts[i : i + BATCH]
+            payload = [
+                {
+                    "name": n,
+                    "entityType": desired[n].entity_type,
+                    "observations": desired[n].observations,
+                    "origin": {
+                        "agent": "reconcile_file_memories",
+                        "channel": "file:" + desired[n].rel,
+                    },
+                }
+                for n in names
+            ]
+            try:
+                res = asyncio.run(writer.create_entities(payload))
+                missing = _check_create_result(res, names)
+            except Exception as exc:  # reported, never swallowed
+                out["write_failures"].append({"names": names, "error": str(exc)[:300]})
+                continue
+            if missing:
+                out["write_failures"].append({"names": missing, "error": "server did not confirm"})
+            for n in names:
+                if n in missing:
+                    continue
+                d = desired[n]
+                conn.execute(
+                    """INSERT INTO memory_scope (entity_name, scope, subpath, source_file, updated_at)
+                       VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                       ON CONFLICT(entity_name) DO UPDATE SET scope=excluded.scope,
+                         subpath=excluded.subpath, source_file=excluded.source_file,
+                         updated_at=CURRENT_TIMESTAMP""",
+                    (n, d.scope, d.subpath, d.rel),
+                )
+                out["written"] += 1
+            conn.commit()
+        if revive:
+            for n in plan.stale_archived:
+                conn.execute(
+                    "UPDATE entities SET archived_at = NULL, tier = 'reference', "
+                    "vector_indexed_at = NULL WHERE id = ?",
+                    (db.entities[n]["id"],),
+                )
+                out["revived"] += 1
+            conn.commit()
+        for n in plan.retire:
+            row = db.entities[n]
+            cur = conn.execute(
+                "UPDATE entities SET archived_at = CURRENT_TIMESTAMP, tier = 'archive', "
+                "vector_indexed_at = NULL WHERE id = ? AND archived_at IS NULL",
+                (row["id"],),
+            )
+            if cur.rowcount:
+                out["retired"] += 1
+                audit.append(
+                    {
+                        "ts": ts,
+                        "id": row["id"],
+                        "name": n,
+                        "prior_tier": row["tier"],
+                        "reversal": "UPDATE entities SET archived_at=NULL, tier=? WHERE id=?",
+                        "reversal_args": [row["tier"] or "reference", row["id"]],
+                    }
+                )
+        conn.commit()
+        post_vis: dict[str, tuple[str, bool]] = {
+            n: (v, desired[n].visibility is not None)
+            for n, v in plan.visibility_update
+            if v != "private" and n in desired
+        }
+        for n in upserts:
+            if n in desired and not any(n in f.get("names", []) for f in out["write_failures"]):
+                row = db.entities.get(n)
+                cur_vis = db.visibilities.get(row["id"]) if (row and db.has_visibility_table) else None
+                post_vis[n] = (_effective_visibility(desired[n], cur_vis), desired[n].visibility is not None)
+        _apply_vis(post_vis)
+        out["superseded"] = 0
+        out["supersede_failures"] = []
+        for name, successor in plan.supersede:
+            ids = {
+                r[0]: r[1]
+                for r in conn.execute(
+                    "SELECT name, id FROM entities WHERE name IN (?, ?)", (name, successor)
+                )
+            }
+            if name not in ids or successor not in ids:
+                out["supersede_failures"].append([name, successor])
+                continue
+            prior = conn.execute(
+                "SELECT superseded_by, valid_until FROM entities WHERE id = ?", (ids[name],)
+            ).fetchone()
+            cur = conn.execute(
+                "UPDATE entities SET superseded_by = ?, "
+                "valid_until = COALESCE(valid_until, CURRENT_TIMESTAMP), "
+                "vector_indexed_at = NULL "
+                "WHERE id = ? AND (superseded_by IS NULL OR superseded_by != ?)",
+                (ids[successor], ids[name], ids[successor]),
+            )
+            if cur.rowcount:
+                out["superseded"] += 1
+                audit.append(
+                    {
+                        "ts": ts,
+                        "id": ids[name],
+                        "name": name,
+                        "superseded_by": successor,
+                        "reversal": "UPDATE entities SET superseded_by=?, valid_until=? WHERE id=?",
+                        "reversal_args": [prior[0], prior[1], ids[name]],
+                    }
+                )
+        conn.commit()
+    finally:
+        conn.close()
+    if audit:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        with open(state_dir / "reconcile_audit.jsonl", "a", encoding="utf-8") as fh:
+            for a in audit:
+                fh.write(json.dumps(a) + "\n")
+    # Verify: every written name is now in the DB.
+    ro = ro_connect(db_path)
+    try:
+        want = plan.add
+        have = {r[0] for r in ro.execute("SELECT name FROM entities")}
+        out["verify_missing_after_add"] = [n for n in want if n not in have]
+    finally:
+        ro.close()
+    return out
+
+
+def run(
+    root: Path,
+    db_path: Path,
+    apply: bool = False,
+    force: bool = False,
+    revive: bool = False,
+    max_retire: int | None = None,
+    state_dir: Path = DEFAULT_STATE,
+    writer: Any = None,
+) -> tuple[dict[str, Any], int]:
+    desired, dups = scan_tree(root)
+    conn = ro_connect(db_path)
+    try:
+        db = load_db(conn, root)
+    finally:
+        conn.close()
+    plan = build_plan(desired, dups, db)
+    limit = retire_limit(plan.curated, max_retire)
+    over = len(plan.retire) > limit
+    report: dict[str, Any] = {
+        "mode": "apply" if apply else "dry-run",
+        "root": str(root),
+        "db": str(db_path),
+        "files_promotable": len(desired),
+        "curated_live_entities": plan.curated,
+        "counts": {
+            "add": len(plan.add),
+            "update": len(plan.update),
+            "retire": len(plan.retire),
+            "unmatched": len(plan.unmatched),
+            "stale_archived": len(plan.stale_archived),
+            "quarantined": len(plan.quarantined),
+            "name_conflicts": len(plan.name_conflicts),
+            "duplicate_names": len(plan.duplicate_names),
+            "supersede": len(plan.supersede),
+            "supersede_unknown_target": len(plan.supersede_unknown_target),
+            "visibility_update": len(plan.visibility_update),
+            "invalid_visibility": len(plan.invalid_visibility),
+            "pulled_kept": len(plan.pulled_kept),
+            "unchanged": plan.unchanged,
+        },
+        "retire_threshold": limit,
+        "would_refuse_without_force": over,
+        "add": plan.add,
+        "update": plan.update,
+        "retire": plan.retire,
+        "unmatched": plan.unmatched,
+        "stale_archived": plan.stale_archived,
+        "quarantined": plan.quarantined,
+        "name_conflicts": plan.name_conflicts,
+        "duplicate_names": plan.duplicate_names,
+        "supersede": plan.supersede,
+        "supersede_unknown_target": plan.supersede_unknown_target,
+        "visibility_update": plan.visibility_update,
+        "invalid_visibility": plan.invalid_visibility,
+        "pulled_kept": plan.pulled_kept,
+    }
+    if not apply:
+        return report, 0
+    if over and not force:
+        report["refused"] = f"{len(plan.retire)} retires exceeds threshold {limit}; pass --force"
+        return report, 3
+    result = apply_plan(plan, desired, db, db_path, state_dir, writer, revive)
+    report["applied"] = result
+    # A supersede mark that could not be set leaves a replaced memory in recall.
+    bad = (
+        result["write_failures"]
+        or result.get("supersede_failures")
+        or result["verify_missing_after_add"]
+    )
+    return report, 4 if bad else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Reconcile file memories into the DB (dry-run unless --apply).")
+    ap.add_argument("--root", default=os.environ.get("EM_MEMORY_ROOT", str(DEFAULT_ROOT)))
+    ap.add_argument("--db", default=os.environ.get("EM_RECONCILE_DB", str(DEFAULT_DB)))
+    ap.add_argument(
+        "--mcp-url",
+        default=os.environ.get("EM_RECONCILE_MCP_URL")
+        or os.environ.get("EM_CANARY_MCP_URL", "http://127.0.0.1:9106/mcp"),
+    )
+    ap.add_argument("--state-dir", default=os.environ.get("EM_STATE_DIR", str(DEFAULT_STATE)))
+    ap.add_argument("--apply", action="store_true", help="write (default is a dry run)")
+    ap.add_argument("--force", action="store_true", help="allow retires above the threshold")
+    ap.add_argument("--revive", action="store_true", help="un-archive entities whose file exists")
+    ap.add_argument("--max-retire", type=int, default=None)
+    ap.add_argument(
+        "--verbose",
+        action="store_true",
+        help="print the full report even when an --apply pass changed nothing",
+    )
+    a = ap.parse_args(argv)
+    root, db_path = Path(a.root).expanduser(), Path(a.db).expanduser()
+    sd = Path(a.state_dir).expanduser()
+    mode = "apply" if a.apply else "dry-run"
+    report: dict[str, Any] = {}
+    code = 2
+    try:
+        # Inside the try: a folder that cannot be read raises here, it does not answer False.
+        missing = not root.is_dir() or not db_path.is_file()
+        if not missing:
+            report, code = run(
+                root,
+                db_path,
+                apply=a.apply,
+                force=a.force,
+                revive=a.revive,
+                max_retire=a.max_retire,
+                state_dir=sd,
+                writer=McpWriter(a.mcp_url) if a.apply else None,
+            )
+    except BaseException as exc:  # a cancelled server call is not an Exception
+        if a.apply:  # recorded, then raised: the traceback still reaches the job's log
+            err = f"{type(exc).__name__}: {exc}"[:500]
+            _write_last(sd, {"mode": mode, "root": str(root), "db": str(db_path), "error": err, "exit_code": 1})
+        raise
+    if missing:
+        msg = f"root or db missing: {root} {db_path}"
+        print(msg, file=sys.stderr)
+        if a.apply:  # a pass that could not start must not leave the last good result standing
+            _write_last(sd, {"mode": mode, "root": str(root), "db": str(db_path), "error": msg, "exit_code": 2})
+        return 2
+    report["exit_code"] = code
+    # When this pass finished, in the record itself: a copied or restored file keeps
+    # this even though its modification time changes.
+    report["ts"] = datetime.now(timezone.utc).isoformat()
+    if a.apply:
+        _write_last(sd, report)
+    # Under launchd this runs every minute with stdout appended to a log file.
+    # A pass that changed nothing prints nothing (about 2 MB a day otherwise);
+    # reconcile_last.json is rewritten every pass and is the heartbeat.
+    if a.verbose or not a.apply or code != 0 or _changed(report):
+        print(json.dumps(report, indent=2))
+    return code
+
+
+def _write_last(sd: Path, report: dict[str, Any]) -> None:
+    """Write reconcile_last.json whole. It is written beside the result and moved into
+    place: the canary and the session hook read this file while a pass may be writing
+    it, and half a record would be reported as an unreadable result."""
+    report.setdefault("ts", datetime.now(timezone.utc).isoformat())
+    sd.mkdir(parents=True, exist_ok=True)
+    tmp = sd / f"reconcile_last.json.{os.getpid()}.tmp"
+    try:
+        tmp.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        os.replace(tmp, sd / "reconcile_last.json")
+    except BaseException:
+        tmp.unlink(missing_ok=True)  # a full disk must not leave one file per pass behind
+        raise
+
+
+def _changed(report: dict[str, Any]) -> bool:
+    applied = report.get("applied") or {}
+    return bool(
+        report.get("refused")
+        or any(applied.get(k) for k in ("written", "retired", "revived", "superseded", "visibility_updated"))
+        or applied.get("write_failures")
+        or applied.get("supersede_failures")
+        or applied.get("verify_missing_after_add")
+    )
+
+
+if __name__ == "__main__":
+    sys.exit(main())

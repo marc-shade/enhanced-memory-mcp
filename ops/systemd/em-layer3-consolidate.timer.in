@@ -1,0 +1,10 @@
+[Unit]
+Description=enhanced-memory Layer 3 weekly CUDA continual consolidation (Sundays 04:15, yields to kev-server)
+
+[Timer]
+OnCalendar=Sun *-*-* 04:15:00
+RandomizedDelaySec=600
+Persistent=false
+
+[Install]
+WantedBy=timers.target

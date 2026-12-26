@@ -1,0 +1,11 @@
+[Unit]
+Description=enhanced-memory Layer 3 CUDA QLoRA SDFT continual consolidation (fail-closed, GPU-yielding)
+After=em-http.service
+
+[Service]
+Type=oneshot
+# Exit 75 (EX_TEMPFAIL) means GPU VRAM is busy (e.g. kev-server active) and Layer 3 deferred cleanly.
+SuccessExitStatus=75
+TimeoutStartSec=28800
+Nice=15
+ExecStart=@LAYER3_PYTHON@ @ROOT@/neural_controller/layer3/consolidate_runner.py --backend cuda --python-bin @LAYER3_PYTHON@ --model qwen3_8b_nf4 --method phase314_qwen3_8b_anchor1 --dataset-dir @LAYER3_DATASET@ --out-root @LAYER3_OUT_ROOT@ --state-dir @STATE@/neural_controller --min-free-vram-mib 11500 --auto-promote

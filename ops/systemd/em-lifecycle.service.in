@@ -1,0 +1,16 @@
+[Unit]
+Description=enhanced-memory nightly lifecycle
+After=em-http.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=7200
+# The runner refuses lesson_dedup and forgetting when --db is not the default
+# store unless it is told which vector collection belongs to that store. The
+# installer supplies that argument only when EM_QDRANT_COLLECTION is set, so a
+# unit rendered for a COPY of the store can never delete the live vectors
+# (ai-lab's live store is at a non-default path and is installed with it set).
+# The runner also takes the collection from this variable; an inherited value
+# would undo the refusal above, so only the argument below can name it.
+UnsetEnvironment=MEMORY_QDRANT_COLLECTION
+ExecStart=@PYTHON@ @ROOT@/ops/lifecycle_run.py --state-dir @STATE@ --db @DB@@QDRANT_ARG@ --mcp-url http://127.0.0.1:@PORT@/mcp --agentic-root @AGENTIC@ --workflows-dir @AGENTIC@/workflows/inngest

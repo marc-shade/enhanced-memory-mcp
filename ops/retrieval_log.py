@@ -80,7 +80,36 @@ CREATE TABLE IF NOT EXISTS retrieval_log (
 CREATE INDEX IF NOT EXISTS idx_retrieval_log_entity  ON retrieval_log(entity_id);
 CREATE INDEX IF NOT EXISTS idx_retrieval_log_session ON retrieval_log(session_id);
 CREATE INDEX IF NOT EXISTS idx_retrieval_log_time    ON retrieval_log(retrieved_at);
+
+CREATE TABLE IF NOT EXISTS retrieval_utility (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id     TEXT NOT NULL,
+    entity_id      INTEGER NOT NULL,
+    entity_name    TEXT,
+    cited          INTEGER NOT NULL DEFAULT 0,
+    utility_score  REAL NOT NULL DEFAULT 0.0,
+    evidence       TEXT,
+    source         TEXT NOT NULL DEFAULT 'transcript_feedback',
+    evaluated_at   TIMESTAMP NOT NULL,
+    UNIQUE(session_id, entity_id, source)
+);
+CREATE INDEX IF NOT EXISTS idx_retrieval_utility_entity ON retrieval_utility(entity_id);
+CREATE INDEX IF NOT EXISTS idx_retrieval_utility_time   ON retrieval_utility(evaluated_at);
 """
+
+CANARY_QUERY_MARKERS = (
+    "who recalibrates the copper kettle in the lighthouse annex",
+    "canary:memory-pipeline-probe",
+    "canary-nonce:",
+)
+
+
+def is_canary_query(query: str | None) -> bool:
+    """True when query belongs to the 30-min memory canary probe."""
+    q = (query or "").strip().lower()
+    if not q:
+        return False
+    return any(m in q for m in CANARY_QUERY_MARKERS)
 
 
 def init_schema(db_path: str | None = None) -> None:
@@ -102,13 +131,21 @@ def log_retrieval(
     entity_ids,
     source: str = "unknown",
     db_path: str | None = None,
+    *,
+    skip_canary: bool = True,
 ) -> int:
     """Append one row per returned entity. Returns rows written.
 
     Defensive by design: a telemetry failure must NEVER break a retrieval, so
     the caller should wrap this in try/except and ignore errors. It does not
     raise on an empty result set; it simply writes nothing.
+
+    Canary paraphrase probes (48x/day) accounted for 96.4% of retrieval_log
+    rows in 30d (measured 2026-12-19); they are skipped by default so real
+    retrieval telemetry is not drowned out.
     """
+    if skip_canary and is_canary_query(query):
+        return 0
     ids = [int(e) for e in (entity_ids or [])]
     if not ids:
         return 0
@@ -123,6 +160,71 @@ def log_retrieval(
         )
         conn.commit()
         return len(rows)
+    finally:
+        conn.close()
+
+
+_SENTINEL_SESSIONS = frozenset({"", "unknown", "none", "null"})
+
+
+def record_utility(
+    session_id: str,
+    entity_id: int,
+    *,
+    entity_name: str = "",
+    cited: bool = False,
+    utility_score: float = 0.0,
+    evidence: str = "",
+    source: str = "transcript_feedback",
+    db_path: str | None = None,
+) -> dict:
+    """Record closed-loop utility feedback idempotently and mirror cited=1 into retrieval_log.
+
+    Uses BEGIN IMMEDIATE so concurrent writers for the same (session_id, entity_id, source)
+    serialize and never double-mark retrieval_log rows. Rejects sentinel session IDs
+    (such as 'unknown') from updating retrieval_log because they identify no single session.
+    """
+    init_schema(db_path)
+    conn = _connect(db_path)
+    conn.isolation_level = None  # explicit BEGIN IMMEDIATE for concurrency safety
+    try:
+        ts = _now()
+        c_int = 1 if cited else 0
+        u_val = max(0.0, min(1.0, float(utility_score)))
+        sid_clean = (session_id or "").strip()
+        conn.execute("BEGIN IMMEDIATE")
+        prior = conn.execute(
+            "SELECT cited FROM retrieval_utility WHERE session_id=? AND entity_id=? AND source=?",
+            (sid_clean, int(entity_id), source),
+        ).fetchone()
+        already_cited = bool(prior and int(prior[0]) == 1)
+        conn.execute(
+            """INSERT INTO retrieval_utility
+                   (session_id, entity_id, entity_name, cited, utility_score, evidence, source, evaluated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(session_id, entity_id, source) DO UPDATE SET
+                   cited = MAX(retrieval_utility.cited, excluded.cited),
+                   utility_score = MAX(retrieval_utility.utility_score, excluded.utility_score),
+                   evidence = CASE WHEN excluded.utility_score >= retrieval_utility.utility_score
+                                   THEN excluded.evidence ELSE retrieval_utility.evidence END,
+                   evaluated_at = excluded.evaluated_at""",
+            (sid_clean, int(entity_id), entity_name, c_int, u_val, evidence[:240], source, ts),
+        )
+        updated_log = 0
+        if c_int and not already_cited and sid_clean.lower() not in _SENTINEL_SESSIONS:
+            cur = conn.execute(
+                "UPDATE retrieval_log SET cited=1 WHERE id = ("
+                "  SELECT id FROM retrieval_log WHERE session_id=? AND entity_id=? AND cited=0 "
+                "  ORDER BY retrieved_at DESC LIMIT 1)",
+                (sid_clean, int(entity_id)),
+            )
+            updated_log = cur.rowcount
+        conn.execute("COMMIT")
+        return {"recorded": True, "cited": c_int, "retrieval_log_updated": updated_log}
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
     finally:
         conn.close()
 
@@ -155,10 +257,32 @@ def status(db_path: str | None = None) -> dict:
         s = conn.execute(
             "SELECT COUNT(DISTINCT session_id) FROM retrieval_log"
         ).fetchone()[0]
-        cited = conn.execute(
+        cited_all = conn.execute(
             "SELECT COUNT(*) FROM retrieval_log WHERE cited=1"
         ).fetchone()[0]
-        return {"exists": True, "rows": n, "sessions": s, "cited": cited}
+        canary_rows = conn.execute(
+            "SELECT COUNT(*) FROM retrieval_log "
+            "WHERE LOWER(COALESCE(query,'')) LIKE '%who recalibrates the copper kettle in the lighthouse annex%' "
+            "   OR LOWER(COALESCE(query,'')) LIKE '%canary:memory-pipeline-probe%' "
+            "   OR LOWER(COALESCE(query,'')) LIKE '%canary-nonce:%'"
+        ).fetchone()[0]
+        cited_real = conn.execute(
+            "SELECT COUNT(*) FROM retrieval_log WHERE cited=1 "
+            "  AND LOWER(COALESCE(query,'')) NOT LIKE '%who recalibrates the copper kettle in the lighthouse annex%' "
+            "  AND LOWER(COALESCE(query,'')) NOT LIKE '%canary:memory-pipeline-probe%' "
+            "  AND LOWER(COALESCE(query,'')) NOT LIKE '%canary-nonce:%'"
+        ).fetchone()[0]
+        real_rows = max(0, n - canary_rows)
+        return {
+            "exists": True,
+            "rows": n,
+            "real_rows": real_rows,
+            "canary_rows": canary_rows,
+            "sessions": s,
+            "cited": cited_real,
+            "cited_all": cited_all,
+            "citation_rate": round(cited_real / real_rows, 4) if real_rows else 0.0,
+        }
     finally:
         conn.close()
 

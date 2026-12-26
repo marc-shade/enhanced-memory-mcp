@@ -1,0 +1,9 @@
+[Unit]
+Description=enhanced-memory Layer 1 neural shadow updater every 15 min
+
+[Timer]
+OnBootSec=180
+OnUnitActiveSec=900
+
+[Install]
+WantedBy=timers.target

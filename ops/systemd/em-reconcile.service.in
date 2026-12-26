@@ -1,0 +1,6 @@
+[Unit]
+Description=enhanced-memory: make the database follow the memory files
+
+[Service]
+Type=oneshot
+ExecStart=@PYTHON@ @ROOT@/ops/reconcile_file_memories.py --apply --root @MEMORY_ROOT@ --db @DB@ --state-dir @STATE@

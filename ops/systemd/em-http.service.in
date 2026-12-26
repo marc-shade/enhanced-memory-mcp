@@ -1,0 +1,15 @@
+[Unit]
+Description=enhanced-memory MCP over loopback HTTP (for the lifecycle and canary jobs)
+After=memory-db.service
+Wants=memory-db.service
+
+[Service]
+WorkingDirectory=@ROOT@
+ExecStart=@PYTHON@ @ROOT@/server.py
+Environment=MCP_TRANSPORT=streamable-http MCP_HOST=127.0.0.1 MCP_PORT=@PORT@ PYTHONUNBUFFERED=1
+@EXTRA_ENV@
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
