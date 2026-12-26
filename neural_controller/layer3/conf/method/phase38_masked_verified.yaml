@@ -1,0 +1,37 @@
+name: phase38_masked_verified
+# Tests the two hypotheses isolated by the Phase 3.4-3.7 2x2 ablation on seed 137:
+#   Arm 1 (sdft_mk1_anchor1_s137): mask_first_k=1 (protect opening token 0) +
+#          anchor_kl_every=1 (anchor every step) + verified teacher rollouts.
+#   Arm 2 (sdft_mk3_verified_ep10_s137): mask_first_k=3 (proven 0.00% loops) +
+#          verified teacher rollouts + 10 epochs (6 teacher) + anchor_kl_every=1.
+lora_rank: 16
+lora_scale: 2.0
+lora_dropout: 0.0
+unfreeze_norms: true
+epochs: 8
+teacher_rollout_epochs: 5
+teacher_rollout_temp: 0.2
+verify_teacher_rollouts: true
+allow_teacher_ref_fallback: true
+teacher_rollout_max_retries: 2
+grad_accum: 2
+lr: 7.5e-5
+lr_schedule: cosine
+lr_min_ratio: 0.2
+norm_lr: 3.0e-4
+max_grad_norm: 1.0
+ema_alpha: 0.04
+kl_mode: forward
+context_mode: text_plus_qa
+mask_first_k: 1
+arm1_mask_first_k: 1
+arm2_mask_first_k: 3
+arm2_epochs: 10
+arm2_teacher_rollout_epochs: 6
+arm2_max_train_steps: 880
+anchor_kl_every: 1
+rollout_temp: 0.7
+rollout_max_tokens: 96
+max_train_steps: 720
+wss_s_norm_safe: 0.03
+wss_s_norm_cliff: 0.25

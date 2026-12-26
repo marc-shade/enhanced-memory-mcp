@@ -1,0 +1,35 @@
+# Phase 3.9: Unquantized bf16 Qwen3-4B-Instruct-2507 SDFT + Norm consolidation.
+# base_only verified: G2=97.22%, G3=PASS (0.0% greedy loops, 0.0% T=0.6 loops, 87.5% syc), G4=PASS.
+# Arm 1: Phase 3.5 winning verified recipe (mask_k=0, anchor_every=2, lr=6.0e-5 cosine).
+# Arm 2: Mild prefix mask + anchor_every=2 (mask_k=2, anchor_every=2, lr=7.5e-5 cosine).
+name: phase39_qwen3_4b
+lora_rank: 16
+lora_scale: 2.0
+lora_dropout: 0.0
+unfreeze_norms: true
+epochs: 8
+teacher_rollout_epochs: 5
+teacher_rollout_temp: 0.2
+verify_teacher_rollouts: true
+allow_teacher_ref_fallback: true
+teacher_rollout_max_retries: 2
+grad_accum: 2
+lr: 6.0e-5
+arm1_lr: 6.0e-5
+arm1_mask_first_k: 0
+arm2_lr: 7.5e-5
+arm2_mask_first_k: 2
+lr_schedule: cosine
+lr_min_ratio: 0.2
+norm_lr: 3.0e-4
+max_grad_norm: 1.0
+ema_alpha: 0.04
+kl_mode: forward
+context_mode: text_plus_qa
+mask_first_k: 0
+anchor_kl_every: 2
+rollout_temp: 0.7
+rollout_max_tokens: 96
+max_train_steps: 720
+wss_s_norm_safe: 0.03
+wss_s_norm_cliff: 0.25

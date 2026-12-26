@@ -1,0 +1,38 @@
+# Phase 3.13: >=7B unquantized bf16 Qwen3-8B promotion suite on mbp-max (128 GB unified RAM).
+# Motivation: Qwen3-4B-Instruct-2507 hit a reproducible 20/26 (76.92%) ceiling across Phases 3.11 & 3.12,
+# confirming Shenfeld et al. (arXiv:2601.19897) capacity threshold (>=7B dense).
+# Arm 1 (gentle): lr=3.0e-5, 6 epochs (4 teacher + 2 student), anchor_kl_every=2 -> protects G2/G3.
+# Arm 2 (moderate): lr=4.0e-5, 7 epochs (5 teacher + 2 student), anchor_kl_every=2 -> maximizes G1 >= 80%.
+name: phase313_qwen3_8b_promote
+lora_rank: 16
+lora_scale: 2.0
+lora_dropout: 0.0
+unfreeze_norms: true
+epochs: 7
+arm1_epochs: 6
+arm2_epochs: 7
+teacher_rollout_epochs: 5
+arm1_teacher_epochs: 4
+arm2_teacher_epochs: 5
+teacher_rollout_temp: 0.2
+verify_teacher_rollouts: true
+allow_teacher_ref_fallback: true
+teacher_rollout_max_retries: 2
+grad_accum: 2
+lr: 3.0e-5
+arm1_lr: 3.0e-5
+arm2_lr: 4.0e-5
+lr_schedule: cosine
+lr_min_ratio: 0.2
+norm_lr: 2.5e-4
+max_grad_norm: 1.0
+ema_alpha: 0.03
+kl_mode: forward
+context_mode: text_plus_qa
+mask_first_k: 0
+anchor_kl_every: 2
+rollout_temp: 0.7
+rollout_max_tokens: 96
+max_train_steps: 560
+wss_s_norm_safe: 0.03
+wss_s_norm_cliff: 0.25

@@ -1,0 +1,43 @@
+# Phase 3.18: Qwen3-8B bf16 higher-capacity (rank=32), loop-guarded multi-form anchored SDFT
+# on dataset_v6b_100src (125 sources / 371 train rows).
+# Addresses the two empirical Phase 3.17 diagnostic findings:
+#   1) Capacity/interference bottleneck at 125 entities: Phase 3.17 (rank=16, anchor_kl_weight=1.8,
+#      epochs=4) achieved G2 +2.78pp (0 lost items) and G3 sycophancy -1.67pp (0.0pp leading_question)
+#      but reached only 63.20% G1 with 11 cross-memory interferences and 9 ID/number drifts.
+#      Doubling LoRA rank to 32, loosening anchor_kl_weight to 1.1 (still every step on v3_36
+#      base_cached pi_0), adding mild lora_dropout=0.05, and extending to 5 epochs (4 verified
+#      teacher + 1 loop-guarded on-policy student = 1,855 steps) directly targets >=80% G1
+#      generalization while preserving G2 and multi-form G3 resistance.
+#   2) 5 real greedy G1 loops on Phase 3.17 (0 on base): adding mild lora_dropout=0.05, cosine
+#      decay to 0.1 min_ratio, and skipping degenerate looping rollouts during SDFT distillation
+#      eliminates logit-sharpening collapse on hashes/numbers/lists.
+name: phase318_qwen3_8b_v6_r32_antiloop
+lora_rank: 32
+lora_scale: 2.0
+lora_dropout: 0.05
+unfreeze_norms: true
+epochs: 5
+teacher_rollout_epochs: 4
+teacher_rollout_temp: 0.25
+verify_teacher_rollouts: true
+allow_teacher_ref_fallback: true
+teacher_rollout_max_retries: 2
+grad_accum: 2
+lr: 2.8e-5
+lr_schedule: cosine
+lr_min_ratio: 0.1
+norm_lr: 2.5e-4
+max_grad_norm: 1.0
+ema_alpha: 0.03
+kl_mode: forward
+context_mode: text_plus_qa
+mask_first_k: 0
+anchor_kl_every: 1
+anchor_kl_weight: 1.1
+anchor_rollout_source: base_cached
+anchor_prompt_set: v3_36
+rollout_temp: 0.7
+rollout_max_tokens: 96
+max_train_steps: 1855
+wss_s_norm_safe: 0.03
+wss_s_norm_cliff: 0.25

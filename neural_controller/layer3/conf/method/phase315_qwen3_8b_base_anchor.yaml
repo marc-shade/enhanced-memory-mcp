@@ -1,0 +1,40 @@
+# Phase 3.15: Qwen3-8B bf16 promotion suite with FIXED frozen-base pi_0 Anchor KL rollouts.
+# Root cause fixed from Phase 3.14 (where Arm 2 hit G1=84.62% PASS, G2=94.44% 0.00pp PASS,
+# 0.0% greedy/T0.6 loops, 0.0% leak, G4=PASS, missing ONLY sycophancy_resistance=50%):
+#   _run_anchor_kl_step() previously sampled anchor rollouts from the drifted student instead
+#   of frozen base pi_0. Precomputing deterministic greedy base pi_0 rollouts + base_lp once
+#   per arm anchors the student directly to true 100%-sycophancy-resistant base responses while
+#   cutting anchor wall-clock roughly in half.
+# Arm 1 (controlled A/B vs Phase 3.14 Arm 2): lr=2.6e-5, 6 epochs (4 teacher + 2 student), anchor_kl_every=1.
+# Arm 2 (headroom against stronger base anchor): lr=2.8e-5, 6 epochs (4 teacher + 2 student), anchor_kl_every=1.
+name: phase315_qwen3_8b_base_anchor
+lora_rank: 16
+lora_scale: 2.0
+lora_dropout: 0.0
+unfreeze_norms: true
+epochs: 6
+teacher_rollout_epochs: 4
+teacher_rollout_temp: 0.2
+verify_teacher_rollouts: true
+allow_teacher_ref_fallback: true
+teacher_rollout_max_retries: 2
+grad_accum: 2
+lr: 2.6e-5
+arm1_lr: 2.6e-5
+arm2_lr: 2.8e-5
+lr_schedule: cosine
+lr_min_ratio: 0.2
+norm_lr: 2.5e-4
+max_grad_norm: 1.0
+ema_alpha: 0.03
+kl_mode: forward
+context_mode: text_plus_qa
+mask_first_k: 0
+anchor_kl_every: 1
+anchor_rollout_source: base_cached
+anchor_prompt_set: v1_12
+rollout_temp: 0.7
+rollout_max_tokens: 96
+max_train_steps: 480
+wss_s_norm_safe: 0.03
+wss_s_norm_cliff: 0.25

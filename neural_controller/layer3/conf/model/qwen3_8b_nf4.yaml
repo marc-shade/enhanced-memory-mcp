@@ -1,0 +1,10 @@
+name: qwen3_8b_nf4
+# Local cached checkout on ai-lab (fail-closed: remote Hub IDs require a pinned 40-char commit SHA in `revision`).
+local_path: /data/models/Qwen3-8B
+revision: null
+backend: cuda_nf4
+param_billions: 8.2
+quantization: nf4
+compute_dtype: bfloat16
+min_free_vram_mib: 11500
+chunk_kl_tokens: 64

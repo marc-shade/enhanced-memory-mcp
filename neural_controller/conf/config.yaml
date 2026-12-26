@@ -1,0 +1,30 @@
+defaults:
+  - _self_
+
+data:
+  shadow_jsonl: ${oc.env:HOME}/.local/state/decider/recall_shadow.jsonl
+  model_filter: autotrust-jev:9b-mxfp8
+  useful_threshold: 0.50
+  noise_threshold: 0.30
+  max_rows: 5000
+
+model:
+  bow_dim: 64
+  ctx_dim: 32
+  hidden_dim: 192
+  owm_alpha: 1.0
+  owm_beta: 1.0
+  forget_lambda: 1.0
+  lr: 0.06
+  epochs: 12
+  batch_size: 64
+  seed: 42
+
+eval:
+  n_folds: 5
+  wss_scale: 0.05
+  latency_repeats: 200
+
+hydra:
+  run:
+    dir: ${oc.env:MEMORY_WORK_TMP,${oc.env:HOME}/work-tmp}/em-neural-outputs/${now:%Y-%m-%d_%H-%M-%S}

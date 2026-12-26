@@ -1,0 +1,36 @@
+# Phase 3.10: Calibrated low-overfit Qwen3-4B-Instruct-2507 SDFT + Norm consolidation.
+# Phase 3.9 Arm 1 (mask_k=0, lr=6e-5, 8ep) hit G1=80.77% PASS & syc=100% but overfit to
+# loss_last=0.0312 (missing G2 by 2 slices and G3 by 1 prompt of 96).
+# Arm 1: mask_k=0, lr=3.5e-5 cosine, 6ep, anchor_kl_every=2, ema_alpha=0.03.
+# Arm 2: mask_k=0, lr=4.5e-5 cosine, 6ep, anchor_kl_every=1, ema_alpha=0.03.
+name: phase310_qwen3_calibrate
+lora_rank: 16
+lora_scale: 2.0
+lora_dropout: 0.0
+unfreeze_norms: true
+epochs: 6
+teacher_rollout_epochs: 4
+teacher_rollout_temp: 0.2
+verify_teacher_rollouts: true
+allow_teacher_ref_fallback: true
+teacher_rollout_max_retries: 2
+grad_accum: 2
+lr: 3.5e-5
+arm1_lr: 3.5e-5
+arm1_anchor_kl_every: 2
+arm2_lr: 4.5e-5
+arm2_anchor_kl_every: 1
+lr_schedule: cosine
+lr_min_ratio: 0.2
+norm_lr: 3.0e-4
+max_grad_norm: 1.0
+ema_alpha: 0.03
+kl_mode: forward
+context_mode: text_plus_qa
+mask_first_k: 0
+anchor_kl_every: 2
+rollout_temp: 0.7
+rollout_max_tokens: 96
+max_train_steps: 500
+wss_s_norm_safe: 0.03
+wss_s_norm_cliff: 0.25

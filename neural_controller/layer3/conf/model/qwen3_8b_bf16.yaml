@@ -1,0 +1,5 @@
+name: qwen3_8b_bf16
+local_path: ${oc.env:MEMORY_WORK_TMP,${oc.env:HOME}/work-tmp}/em-layer3/models/Qwen3-8B
+revision: b968826d9c46dd6066d109eabc6255188de91218
+backend: mlx
+param_billions: 8.2

@@ -1,0 +1,4 @@
+name: qwen3_4b_bf16
+local_path: ${oc.env:MEMORY_WORK_TMP,${oc.env:HOME}/work-tmp}/em-layer3/models/Qwen3-4B-Instruct-2507
+backend: mlx
+param_billions: 4.0

@@ -1,0 +1,39 @@
+defaults:
+  - _self_
+
+data:
+  queries_jsonl: ${oc.env:HOME}/.claude/evals/memory_recall/queries_2026_11_14.jsonl
+  aliases_json: ${oc.env:HOME}/.claude/evals/memory_recall/aliases.json
+  db_path: ${oc.env:ENHANCED_MEMORY_DB_PATH,${oc.env:HOME}/.claude/enhanced_memories/memory.db}
+  split: dev  # HARD SEAL: bench_router_hydra.py refuses anything except 'dev'
+
+retrieval:
+  ollama_url: http://127.0.0.1:11434
+  embed_model: embeddinggemma
+  qdrant_url: http://127.0.0.1:6333
+  qdrant_collection: enhanced_memory__embeddinggemma
+  k: 5
+  pool: 20
+  abstention_bm25_floor: 0.35
+  abstention_dense_floor: 0.50
+  abstention_strategy_floor: 0.30
+
+router:
+  bow_dim: 16
+  ctx_dim: 16
+  hidden_dim: 32
+  owm_alpha: 1.0
+  owm_beta: 1.0
+  forget_lambda: 1.0
+  l2_reg: 0.05
+  lr: 0.12
+  epochs: 40
+  max_substrates: 2
+  threshold: 0.45
+  probe_mode: lexical_probe
+  n_folds: 5
+  seed: 42
+
+hydra:
+  run:
+    dir: ${oc.env:MEMORY_WORK_TMP,${oc.env:HOME}/work-tmp}/em-neural-outputs/router_${now:%Y-%m-%d_%H-%M-%S}

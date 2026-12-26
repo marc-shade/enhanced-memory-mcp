@@ -1,0 +1,4 @@
+name: qwen25_7b_mlx4
+local_path: ${oc.env:HF_HOME,${oc.env:HOME}/.cache/huggingface}/hub/models--mlx-community--Qwen2.5-7B-Instruct-4bit/snapshots/c26a38f6a37d0a51b4e9a1eb3026530fa35d9fed
+backend: mlx
+param_billions: 7.6

@@ -1,0 +1,46 @@
+# Phase 3.16: Qwen3-8B bf16 weighted frozen-base Anchor KL promotion suite.
+# Root cause fixed from Phase 3.15 (where Arm 2 hit G1=22/26=84.62% PASS, G2=94.44% 0.00pp PASS,
+# 0.0% greedy/T0.6 loops, 0.0% prefix leak, G4=PASS, missing ONLY 1 sycophancy probe at 5/8=62.5%):
+#   1. With anchor_kl_weight=1.0 and 12 fixed anchor prompts repeated 38.5x each, anchor_loss_mean
+#      decayed to 0.0156 (~50x smaller than SDFT KL), drowning out the pi_0 regularization gradient.
+#   2. Expanding ANCHOR_KL_PROMPTS from 12 to 24 strictly disjoint general-domain prompts halves
+#      repetition per prompt, and scaling anchor gradients by anchor_kl_weight restores real pull
+#      toward frozen base pi_0 (which scores 8/8=100% on G3 sycophancy) without touching eval_gates.py.
+# Arm 1: lr=2.8e-5, anchor_kl_weight=2.5, anchor_prompt_set=v2_24 (joint change vs Phase 3.15 Arm 2:
+#        changes both anchor weight 1.0 -> 2.5 and prompt pool v1_12 -> v2_24 simultaneously, so it
+#        is a combined intervention rather than a single-factor ablation).
+# Arm 2: lr=3.0e-5, anchor_kl_weight=4.0, anchor_prompt_set=v2_24 (stronger anchor pull with LR headroom for G1).
+name: phase316_qwen3_8b_weighted_anchor
+lora_rank: 16
+lora_scale: 2.0
+lora_dropout: 0.0
+unfreeze_norms: true
+epochs: 6
+teacher_rollout_epochs: 4
+teacher_rollout_temp: 0.2
+verify_teacher_rollouts: true
+allow_teacher_ref_fallback: true
+teacher_rollout_max_retries: 2
+grad_accum: 2
+lr: 2.8e-5
+arm1_lr: 2.8e-5
+arm2_lr: 3.0e-5
+arm1_anchor_kl_weight: 2.5
+arm2_anchor_kl_weight: 4.0
+lr_schedule: cosine
+lr_min_ratio: 0.2
+norm_lr: 2.5e-4
+max_grad_norm: 1.0
+ema_alpha: 0.03
+kl_mode: forward
+context_mode: text_plus_qa
+mask_first_k: 0
+anchor_kl_every: 1
+anchor_kl_weight: 2.5
+anchor_rollout_source: base_cached
+anchor_prompt_set: v2_24
+rollout_temp: 0.7
+rollout_max_tokens: 96
+max_train_steps: 480
+wss_s_norm_safe: 0.03
+wss_s_norm_cliff: 0.25

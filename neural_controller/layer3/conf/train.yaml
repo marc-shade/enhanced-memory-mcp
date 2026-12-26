@@ -1,0 +1,13 @@
+defaults:
+  - model: qwen25_7b_mlx4
+  - method: suite
+  - _self_
+
+seed: 42
+
+data:
+  dataset_dir: ${oc.env:MEMORY_WORK_TMP,${oc.env:HOME}/work-tmp}/em-layer3/dataset
+
+hydra:
+  run:
+    dir: ${oc.env:MEMORY_WORK_TMP,${oc.env:HOME}/work-tmp}/em-layer3-outputs/run_${now:%Y-%m-%d_%H-%M-%S}

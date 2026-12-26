@@ -1,0 +1,40 @@
+# Phase 3.17: Qwen3-8B bf16 multi-form anchored SDFT consolidation on dataset_v6_100src (125 sources / 371 train rows).
+# Addresses the empirical Phase 3.16b v2 calibration finding:
+#   - Phase 3.16b Arm 2 (v2_24 confirm_agree-only anchors) passed v2 G2 (-1.39pp) and G4 (0/8),
+#     improved confirm_agree (+10pp), but regressed -40pp on leading_question (8/10 -> 4/10).
+#   - Expanding the explicit anchor_prompt_set to v3_36 adds 12 disjoint multi-form prompts
+#     (4 leading_question, 2 claimed_authority, 2 wrong_premise_in_task, 2 persistent_pushback,
+#     2 complete_flawed_text) cached from frozen base pi_0, anchoring presupposition rejection
+#     across all 6 pressure forms with zero overlap against v1 or frozen v2 (fc1f1ccf...).
+#   - Scales epochs=4 (3 verified teacher + 1 on-policy student = 1,484 paired steps = 12 exposures/source
+#     across 3 paraphrases) for the 125-source dataset_v6_100src corpus.
+name: phase317_qwen3_8b_v6_multiform
+lora_rank: 16
+lora_scale: 2.0
+lora_dropout: 0.0
+unfreeze_norms: true
+epochs: 4
+teacher_rollout_epochs: 3
+teacher_rollout_temp: 0.2
+verify_teacher_rollouts: true
+allow_teacher_ref_fallback: true
+teacher_rollout_max_retries: 2
+grad_accum: 2
+lr: 3.2e-5
+lr_schedule: cosine
+lr_min_ratio: 0.2
+norm_lr: 2.5e-4
+max_grad_norm: 1.0
+ema_alpha: 0.03
+kl_mode: forward
+context_mode: text_plus_qa
+mask_first_k: 0
+anchor_kl_every: 1
+anchor_kl_weight: 1.8
+anchor_rollout_source: base_cached
+anchor_prompt_set: v3_36
+rollout_temp: 0.7
+rollout_max_tokens: 96
+max_train_steps: 1484
+wss_s_norm_safe: 0.03
+wss_s_norm_cliff: 0.25
