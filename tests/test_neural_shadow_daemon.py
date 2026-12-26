@@ -358,6 +358,25 @@ def test_partial_line_log_rotation_kill_switch_dry_run_and_lock(tmp_path):
     assert r_rot["duplicates_skipped"] == 1
     assert r_rot["prospective_prompts_scored"] == 1
 
+    # Same-inode, larger-file rotation (reproduces Linux ext4 inode reuse on unlink+create):
+    # Rewrite in-place (preserving exact st_ino) with a larger file whose first line changed.
+    line4 = _make_shadow_line(
+        prompt="Verify Linux ext4 inode-reuse log rotation detection with longer payload text",
+        prompt_sha="fedcba9876543210",
+        session_id="s4",
+        ts="2026-12-19T18:06:00-0500",
+        cands=[{"entity_id": 101, "name": "reference-thunderbolt-bridge", "rank": 0, "cosine": 0.63, "incumbent": True, "text": "tb-ext4-rotation-test-padding", "p_useful": 0.74}],
+    )
+    prev_ino = shadow_log.stat().st_ino
+    with shadow_log.open("r+", encoding="utf-8") as fh:
+        fh.seek(0)
+        fh.truncate(0)
+        fh.write(line3 + "\n" + line4 + "\n")
+    assert shadow_log.stat().st_ino == prev_ino
+    r_rot_same_ino = run_cycle(state_dir=state_dir, shadow_log=shadow_log, db_path=db_path, skip_citation_feedback=True)
+    assert r_rot_same_ino["duplicates_skipped"] == 1
+    assert r_rot_same_ino["prospective_prompts_scored"] == 1
+
     # Lock contention skips cleanly.
     lock_fh = open(state_dir / "shadow_daemon.lock", "w", encoding="utf-8")
     fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)

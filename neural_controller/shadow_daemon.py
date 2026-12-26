@@ -192,14 +192,37 @@ def _reconcile_eval_log_boundary(eval_path: Path, committed_bytes: int | None) -
     return cur_size
 
 
+_HEAD_FINGERPRINT_BYTES = 256
+
+
+def _fd_head_fingerprint(fh: BinaryIO, max_bytes: int) -> tuple[str | None, int]:
+    """Return `(sha256_hex, n_bytes)` over the first `min(max_bytes, 256)` bytes of `fh`."""
+    n = min(max(0, int(max_bytes)), _HEAD_FINGERPRINT_BYTES)
+    if n <= 0:
+        return None, 0
+    fh.seek(0)
+    head = fh.read(n)
+    if not head:
+        return None, 0
+    return hashlib.sha256(head).hexdigest(), len(head)
+
+
 def _read_complete_lines_fd(
-    fh: BinaryIO, offset: int, expected_inode: int | None
+    fh: BinaryIO,
+    offset: int,
+    expected_inode: int | None,
+    *,
+    expected_head_sha: str | None = None,
+    expected_head_len: int = 0,
 ) -> tuple[list[str], int, int, bool]:
     """Read complete newline-terminated lines from an ALREADY-OPEN file handle.
 
     Uses `os.fstat(fh.fileno())` so inode and file size always describe the exact open
-    descriptor (zero pathname-vs-fd TOCTOU race on log rotation). Never advances past
-    an incomplete trailing line lacking `\\n`. Returns `(lines, new_offset, inode, rotated)`.
+    descriptor (zero pathname-vs-fd TOCTOU race on log rotation). Also checks a prefix
+    fingerprint (`expected_head_sha` over the first `expected_head_len` bytes) so log
+    rotation is still detected when Linux ext4 reuses the exact same inode for a larger
+    replacement file. Never advances past an incomplete trailing line lacking `\\n`.
+    Returns `(lines, new_offset, inode, rotated)`.
     """
     st = os.fstat(fh.fileno())
     inode = int(st.st_ino)
@@ -211,6 +234,16 @@ def _read_complete_lines_fd(
     if st.st_size < start_offset:
         start_offset = 0
         rotated = True
+    if (
+        not rotated
+        and start_offset > 0
+        and expected_head_sha
+        and expected_head_len > 0
+    ):
+        cur_prefix_sha, cur_prefix_len = _fd_head_fingerprint(fh, expected_head_len)
+        if cur_prefix_len < expected_head_len or cur_prefix_sha != expected_head_sha:
+            start_offset = 0
+            rotated = True
 
     lines: list[str] = []
     fh.seek(start_offset)
@@ -803,23 +836,32 @@ def _update_head_a_from_substrate_log(
     prev_offset: int,
     prev_inode: int | None,
     *,
+    prev_head_sha: str | None = None,
+    prev_head_len: int = 0,
     lr: float = 0.015,
     max_events: int = 200,
-) -> tuple[int, int, int | None]:
+) -> tuple[int, int, int | None, str | None, int]:
     """Online OWM updates for Head A strictly from real multi-substrate `substrate_outcomes.jsonl`.
 
     Unlike dense-only `recall_shadow.jsonl`, `substrate_outcomes.jsonl` logs genuine multi-substrate
     execution outcomes from `semantic_recall` (`s1_hits`, `s2_hits`, `s3_hits`, `s4_hit`, `top_rrf`).
     Counterfactual safety: `S3_graph_expanded` is updated ONLY when it was actually selected/executed.
-    Returns `(updates_applied, new_offset, cur_inode)`.
+    Returns `(updates_applied, new_offset, cur_inode, cur_head_sha, cur_head_len)`.
     """
     sub_path = state_dir / "substrate_outcomes.jsonl"
     if not sub_path.is_file():
-        return 0, prev_offset, prev_inode
+        return 0, prev_offset, prev_inode, prev_head_sha, prev_head_len
     with sub_path.open("rb") as fh:
-        lines, new_offset, cur_inode, _ = _read_complete_lines_fd(fh, prev_offset, prev_inode)
+        lines, new_offset, cur_inode, _ = _read_complete_lines_fd(
+            fh,
+            prev_offset,
+            prev_inode,
+            expected_head_sha=prev_head_sha,
+            expected_head_len=prev_head_len,
+        )
+        cur_head_sha, cur_head_len = _fd_head_fingerprint(fh, new_offset)
     if not lines:
-        return 0, new_offset, cur_inode
+        return 0, new_offset, cur_inode, cur_head_sha, cur_head_len
     updates = 0
     for raw in lines[-max_events:]:
         try:
@@ -862,7 +904,7 @@ def _update_head_a_from_substrate_log(
                 projector_alpha=25.0,
             )
             updates += 1
-    return updates, new_offset, cur_inode
+    return updates, new_offset, cur_inode, cur_head_sha, cur_head_len
 
 
 def _apply_online_owm_batches(
@@ -950,8 +992,9 @@ def run_cycle(
         if existing_ctrl is None:
             if shadow_fh is not None:
                 lines, eof_offset, inode, _ = _read_complete_lines_fd(shadow_fh, 0, None)
+                head_sha, head_len = _fd_head_fingerprint(shadow_fh, eof_offset)
             else:
-                lines, eof_offset, inode = [], 0, 0
+                lines, eof_offset, inode, head_sha, head_len = [], 0, 0, None, 0
             x_parts, c_parts, y_parts = [], [], []
             seen_keys_list: list[str] = []
             seen_keys_set: set[str] = set()
@@ -1059,6 +1102,8 @@ def run_cycle(
                 "last_run_ts": _now_iso(),
                 "shadow_inode": inode,
                 "shadow_offset": eof_offset,
+                "shadow_head_sha256": head_sha,
+                "shadow_head_len": head_len,
                 "max_seen_shadow_ts_epoch": max_seen_ts,
                 "eval_log_committed_bytes": 0,
                 "last_utility_id": max_util_id,
@@ -1110,12 +1155,21 @@ def run_cycle(
 
         prev_offset = int(state.get("shadow_offset", 0))
         prev_inode = state.get("shadow_inode")
+        prev_head_sha = state.get("shadow_head_sha256")
+        prev_head_len = int(state.get("shadow_head_len", 0) or 0)
         if shadow_fh is not None:
             new_lines, new_offset, cur_inode, rotated = _read_complete_lines_fd(
-                shadow_fh, prev_offset, int(prev_inode) if prev_inode is not None else None
+                shadow_fh,
+                prev_offset,
+                int(prev_inode) if prev_inode is not None else None,
+                expected_head_sha=str(prev_head_sha) if isinstance(prev_head_sha, str) else None,
+                expected_head_len=prev_head_len,
             )
+            cur_head_sha, cur_head_len = _fd_head_fingerprint(shadow_fh, new_offset)
         else:
             new_lines, new_offset, cur_inode, rotated = [], prev_offset, int(prev_inode or 0), False
+            cur_head_sha = str(prev_head_sha) if isinstance(prev_head_sha, str) else None
+            cur_head_len = prev_head_len
 
         prev_max_ts = state.get("max_seen_shadow_ts_epoch")
         max_seen_ts = float(prev_max_ts) if isinstance(prev_max_ts, (int, float)) else None
@@ -1267,11 +1321,21 @@ def run_cycle(
         # (never from dense-only `recall_shadow.jsonl`, preserving counterfactual validity).
         prev_sub_offset = int(state.get("substrate_log_offset", 0))
         prev_sub_inode = state.get("substrate_log_inode")
-        head_a_steps, new_sub_offset, new_sub_inode = _update_head_a_from_substrate_log(
+        prev_sub_head_sha = state.get("substrate_log_head_sha256")
+        prev_sub_head_len = int(state.get("substrate_log_head_len", 0) or 0)
+        (
+            head_a_steps,
+            new_sub_offset,
+            new_sub_inode,
+            new_sub_head_sha,
+            new_sub_head_len,
+        ) = _update_head_a_from_substrate_log(
             ctrl,
             state_dir,
             prev_sub_offset,
             prev_sub_inode,
+            prev_head_sha=str(prev_sub_head_sha) if isinstance(prev_sub_head_sha, str) else None,
+            prev_head_len=prev_sub_head_len,
             lr=saved_cfg["head_a_online_lr"],
         )
 
@@ -1343,6 +1407,8 @@ def run_cycle(
             "last_run_ts": _now_iso(),
             "shadow_inode": cur_inode,
             "shadow_offset": new_offset,
+            "shadow_head_sha256": cur_head_sha,
+            "shadow_head_len": cur_head_len,
             "max_seen_shadow_ts_epoch": max_seen_ts,
             "eval_log_committed_bytes": new_eval_bytes,
             "last_utility_id": new_max_util_id,
@@ -1354,6 +1420,8 @@ def run_cycle(
             "online_head_a_updates": int(state.get("online_head_a_updates", 0)) + head_a_steps,
             "substrate_log_offset": new_sub_offset,
             "substrate_log_inode": new_sub_inode,
+            "substrate_log_head_sha256": new_sub_head_sha,
+            "substrate_log_head_len": new_sub_head_len,
             "online_citation_updates": int(state.get("online_citation_updates", 0)) + cit_steps,
             "online_head_c_updates": int(state.get("online_head_c_updates", 0)) + head_c_cit_steps,
             "last_head_c_entity_id": new_hc_id,
@@ -1367,12 +1435,16 @@ def run_cycle(
             or head_a_steps > 0
             or new_sub_offset != prev_sub_offset
             or new_sub_inode != prev_sub_inode
+            or new_sub_head_sha != prev_sub_head_sha
+            or new_sub_head_len != prev_sub_head_len
             or cit_steps > 0
             or head_c_cit_steps > 0
             or hc_indexed > 0
             or new_hc_id != prev_hc_id
             or new_offset != prev_offset
             or cur_inode != prev_inode
+            or cur_head_sha != prev_head_sha
+            or cur_head_len != prev_head_len
             or new_eval_bytes != committed_eval_bytes
             or state.get("format_version") != 2
         )
