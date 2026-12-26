@@ -411,24 +411,27 @@ class DesignPatternStorage:
         cursor = conn.cursor()
         
         try:
-            # Convert time period to SQL
-            time_filter = {
-                "7days": "datetime('now', '-7 days')",
-                "30days": "datetime('now', '-30 days')",
-                "90days": "datetime('now', '-90 days')",
-                "1year": "datetime('now', '-1 year')"
-            }.get(time_period, "datetime('now', '-30 days')")
-            
+            # Convert time period to parameterized SQLite datetime modifier
+            time_modifier = {
+                "7days": "-7 days",
+                "30days": "-30 days",
+                "90days": "-90 days",
+                "1year": "-1 year",
+            }.get(time_period, "-30 days")
+
             # Analyze pattern type trends
-            cursor.execute(f'''
+            cursor.execute(
+                """
                 SELECT p.pattern_type, COUNT(u.id) as usage_count, AVG(u.success_rating) as avg_rating
                 FROM design_patterns p
                 JOIN pattern_usage_analytics u ON p.id = u.pattern_id
-                WHERE u.timestamp > {time_filter}
+                WHERE u.timestamp > datetime('now', ?)
                 GROUP BY p.pattern_type
                 ORDER BY usage_count DESC
-            ''')
-            
+                """,
+                (time_modifier,),
+            )
+
             pattern_type_trends = []
             for row in cursor.fetchall():
                 pattern_type_trends.append({
@@ -437,17 +440,20 @@ class DesignPatternStorage:
                     "average_rating": row[2],
                     "trend_strength": row[1] * row[2]  # Combined metric
                 })
-            
+
             # Analyze style category trends
-            cursor.execute(f'''
+            cursor.execute(
+                """
                 SELECT p.style_category, COUNT(u.id) as usage_count, AVG(u.success_rating) as avg_rating
                 FROM design_patterns p
                 JOIN pattern_usage_analytics u ON p.id = u.pattern_id
-                WHERE u.timestamp > {time_filter}
+                WHERE u.timestamp > datetime('now', ?)
                 GROUP BY p.style_category
                 ORDER BY usage_count DESC
-            ''')
-            
+                """,
+                (time_modifier,),
+            )
+
             style_trends = []
             for row in cursor.fetchall():
                 style_trends.append({
@@ -456,14 +462,17 @@ class DesignPatternStorage:
                     "average_rating": row[2],
                     "trend_strength": row[1] * row[2]
                 })
-            
+
             # Identify emerging patterns (new patterns with high success)
-            cursor.execute(f'''
+            cursor.execute(
+                """
                 SELECT p.pattern_name, p.pattern_type, p.success_score, p.usage_frequency
                 FROM design_patterns p
-                WHERE p.created_at > {time_filter} AND p.success_score > 0.7
+                WHERE p.created_at > datetime('now', ?) AND p.success_score > 0.7
                 ORDER BY p.success_score DESC
-            ''')
+                """,
+                (time_modifier,),
+            )
             
             emerging_patterns = []
             for row in cursor.fetchall():

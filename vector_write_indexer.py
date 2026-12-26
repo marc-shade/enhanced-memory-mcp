@@ -30,6 +30,7 @@ the next sweep retries; nothing raises into the caller.
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import threading
@@ -82,19 +83,31 @@ def _not_archived(conn: sqlite3.Connection, prefix: str = "") -> str:
     core / reference / long_term tiers, and 194 such rows were still marked
     indexed. Empty on a store older than the column.
     """
+def _has_archived_col(conn: sqlite3.Connection) -> bool:
     if DB not in _archived_col:
         _archived_col[DB] = any(
             r[1] == "archived_at" for r in conn.execute("PRAGMA table_info(entities)").fetchall()
         )
-    return f" AND {prefix}archived_at IS NULL" if _archived_col[DB] else ""
+    return _archived_col[DB]
+
+
+def _not_archived(conn: sqlite3.Connection, prefix: str = "") -> str:
+    """Backward-compatible helper returning static archived filter snippet."""
+    return f" AND {prefix}archived_at IS NULL" if _has_archived_col(conn) else ""
 
 
 def _entity_text(conn: sqlite3.Connection, entity_id: int) -> Optional[tuple]:
-    row = conn.execute(
-        "SELECT id, name, entity_type, tier, superseded_by FROM entities WHERE id=?"
-        + _not_archived(conn),
-        (entity_id,),
-    ).fetchone()
+    if _has_archived_col(conn):
+        row = conn.execute(
+            "SELECT id, name, entity_type, tier, superseded_by FROM entities "
+            "WHERE id=? AND archived_at IS NULL",
+            (entity_id,),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT id, name, entity_type, tier, superseded_by FROM entities WHERE id=?",
+            (entity_id,),
+        ).fetchone()
     if (
         row is None
         or (row["tier"] or "") in EXCLUDED_TIERS
@@ -202,17 +215,32 @@ def pending_ids(limit: int = SWEEP_BATCH) -> list[int]:
     and rows retired with `archived_at`."""
     conn = _connect()
     try:
-        rows = conn.execute(
-            f"""SELECT e.id FROM entities e
-                WHERE COALESCE(e.tier,'') NOT IN {EXCLUDED_TIERS!r}
-                  AND e.superseded_by IS NULL{_not_archived(conn, "e.")}
-                  AND (e.vector_indexed_at IS NULL
-                       OR e.vector_indexed_at <
-                          (SELECT MAX(o.created_at) FROM observations o
-                           WHERE o.entity_id = e.id))
-                ORDER BY e.id LIMIT ?""",
-            (limit,),
-        ).fetchall()
+        excluded_json = json.dumps(list(EXCLUDED_TIERS))
+        if _has_archived_col(conn):
+            rows = conn.execute(
+                """SELECT e.id FROM entities e
+                   WHERE COALESCE(e.tier,'') NOT IN (SELECT value FROM json_each(?))
+                     AND e.superseded_by IS NULL
+                     AND e.archived_at IS NULL
+                     AND (e.vector_indexed_at IS NULL
+                          OR e.vector_indexed_at <
+                             (SELECT MAX(o.created_at) FROM observations o
+                              WHERE o.entity_id = e.id))
+                   ORDER BY e.id LIMIT ?""",
+                (excluded_json, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT e.id FROM entities e
+                   WHERE COALESCE(e.tier,'') NOT IN (SELECT value FROM json_each(?))
+                     AND e.superseded_by IS NULL
+                     AND (e.vector_indexed_at IS NULL
+                          OR e.vector_indexed_at <
+                             (SELECT MAX(o.created_at) FROM observations o
+                              WHERE o.entity_id = e.id))
+                   ORDER BY e.id LIMIT ?""",
+                (excluded_json, limit),
+            ).fetchall()
         return [r["id"] for r in rows]
     finally:
         conn.close()
@@ -236,16 +264,37 @@ def evict_excluded() -> int:
         # marked superseded. Recall filters them in SQL, so this is hygiene.
         # The column is absent on stores older than the bi-temporal schema.
         cols = {r[1] for r in conn.execute("PRAGMA table_info(entities)").fetchall()}
-        superseded = " OR superseded_by IS NOT NULL" if "superseded_by" in cols else ""
-        if "archived_at" in cols:
-            superseded += " OR archived_at IS NOT NULL"
-        ids = [
-            r["id"]
-            for r in conn.execute(
-                f"SELECT id FROM entities WHERE COALESCE(tier,'') IN {EXCLUDED_TIERS!r}"
-                + superseded
+        has_sup = "superseded_by" in cols
+        has_arch = "archived_at" in cols
+        excluded_json = json.dumps(list(EXCLUDED_TIERS))
+        if has_sup and has_arch:
+            q_rows = conn.execute(
+                "SELECT id FROM entities "
+                "WHERE COALESCE(tier,'') IN (SELECT value FROM json_each(?)) "
+                "OR superseded_by IS NOT NULL OR archived_at IS NOT NULL",
+                (excluded_json,),
             ).fetchall()
-        ]
+        elif has_sup:
+            q_rows = conn.execute(
+                "SELECT id FROM entities "
+                "WHERE COALESCE(tier,'') IN (SELECT value FROM json_each(?)) "
+                "OR superseded_by IS NOT NULL",
+                (excluded_json,),
+            ).fetchall()
+        elif has_arch:
+            q_rows = conn.execute(
+                "SELECT id FROM entities "
+                "WHERE COALESCE(tier,'') IN (SELECT value FROM json_each(?)) "
+                "OR archived_at IS NOT NULL",
+                (excluded_json,),
+            ).fetchall()
+        else:
+            q_rows = conn.execute(
+                "SELECT id FROM entities "
+                "WHERE COALESCE(tier,'') IN (SELECT value FROM json_each(?))",
+                (excluded_json,),
+            ).fetchall()
+        ids = [r["id"] for r in q_rows]
         if not ids:
             return 0
         client = QdrantClient(url=QDRANT)
@@ -328,13 +377,61 @@ def coverage() -> dict:
         # "Eligible" is what the indexer would index: a retired row (archived
         # or superseded) is not, and counting it made full coverage unreachable.
         cols = {r[1] for r in conn.execute("PRAGMA table_info(entities)").fetchall()}
-        live = f"COALESCE(tier,'') NOT IN {EXCLUDED_TIERS!r}" + _not_archived(conn)
-        if "superseded_by" in cols:
-            live += " AND superseded_by IS NULL"
-        eligible = conn.execute(f"SELECT COUNT(*) FROM entities WHERE {live}").fetchone()[0]
-        indexed = conn.execute(
-            f"SELECT COUNT(*) FROM entities WHERE {live} AND vector_indexed_at IS NOT NULL"
-        ).fetchone()[0]
+        has_arch = _has_archived_col(conn)
+        has_sup = "superseded_by" in cols
+        excluded_json = json.dumps(list(EXCLUDED_TIERS))
+        if has_arch and has_sup:
+            eligible = conn.execute(
+                "SELECT COUNT(*) FROM entities "
+                "WHERE COALESCE(tier,'') NOT IN (SELECT value FROM json_each(?)) "
+                "AND archived_at IS NULL AND superseded_by IS NULL",
+                (excluded_json,),
+            ).fetchone()[0]
+            indexed = conn.execute(
+                "SELECT COUNT(*) FROM entities "
+                "WHERE COALESCE(tier,'') NOT IN (SELECT value FROM json_each(?)) "
+                "AND archived_at IS NULL AND superseded_by IS NULL "
+                "AND vector_indexed_at IS NOT NULL",
+                (excluded_json,),
+            ).fetchone()[0]
+        elif has_arch:
+            eligible = conn.execute(
+                "SELECT COUNT(*) FROM entities "
+                "WHERE COALESCE(tier,'') NOT IN (SELECT value FROM json_each(?)) "
+                "AND archived_at IS NULL",
+                (excluded_json,),
+            ).fetchone()[0]
+            indexed = conn.execute(
+                "SELECT COUNT(*) FROM entities "
+                "WHERE COALESCE(tier,'') NOT IN (SELECT value FROM json_each(?)) "
+                "AND archived_at IS NULL AND vector_indexed_at IS NOT NULL",
+                (excluded_json,),
+            ).fetchone()[0]
+        elif has_sup:
+            eligible = conn.execute(
+                "SELECT COUNT(*) FROM entities "
+                "WHERE COALESCE(tier,'') NOT IN (SELECT value FROM json_each(?)) "
+                "AND superseded_by IS NULL",
+                (excluded_json,),
+            ).fetchone()[0]
+            indexed = conn.execute(
+                "SELECT COUNT(*) FROM entities "
+                "WHERE COALESCE(tier,'') NOT IN (SELECT value FROM json_each(?)) "
+                "AND superseded_by IS NULL AND vector_indexed_at IS NOT NULL",
+                (excluded_json,),
+            ).fetchone()[0]
+        else:
+            eligible = conn.execute(
+                "SELECT COUNT(*) FROM entities "
+                "WHERE COALESCE(tier,'') NOT IN (SELECT value FROM json_each(?))",
+                (excluded_json,),
+            ).fetchone()[0]
+            indexed = conn.execute(
+                "SELECT COUNT(*) FROM entities "
+                "WHERE COALESCE(tier,'') NOT IN (SELECT value FROM json_each(?)) "
+                "AND vector_indexed_at IS NOT NULL",
+                (excluded_json,),
+            ).fetchone()[0]
     finally:
         conn.close()
     points = None
@@ -367,14 +464,16 @@ def backfill_salience(batch: int = 500) -> dict:
     conn = _connect()
     scored = 0
     try:
+        excluded_json = json.dumps(list(EXCLUDED_TIERS))
         ids = [
             r["id"]
             for r in conn.execute(
-                f"""SELECT id FROM entities
-                    WHERE COALESCE(tier,'') NOT IN {EXCLUDED_TIERS!r}
-                      AND superseded_by IS NULL
-                      AND vector_indexed_at IS NOT NULL
-                      AND salience_score = 0.5"""
+                """SELECT id FROM entities
+                   WHERE COALESCE(tier,'') NOT IN (SELECT value FROM json_each(?))
+                     AND superseded_by IS NULL
+                     AND vector_indexed_at IS NOT NULL
+                     AND salience_score = 0.5""",
+                (excluded_json,),
             ).fetchall()
         ]
         for i in range(0, len(ids), batch):

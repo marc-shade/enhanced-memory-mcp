@@ -281,8 +281,8 @@ def _load_profiles_for_subject(
     conn: sqlite3.Connection, subject: str
 ) -> List[Dict[str, Any]]:
     rows = conn.execute(
-        f"""
-        SELECT {", ".join(_PROFILE_COLS)}
+        """
+        SELECT profile_id, subject, content, keywords, valid_from, evidence, history, updated_at
         FROM temporal_profiles WHERE subject = ? COLLATE NOCASE
         """,
         (subject,),
@@ -342,9 +342,9 @@ def _upsert_profile(
             "history": [],
         }
         conn.execute(
-            f"""
+            """
             INSERT INTO temporal_profiles
-                ({", ".join(_PROFILE_COLS)})
+                (profile_id, subject, content, keywords, valid_from, evidence, history, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
             """,
             (
@@ -374,9 +374,9 @@ def _upsert_profile(
     else:
         apply_confirm(target, candidate)
     conn.execute(
-        f"""
+        """
         INSERT INTO temporal_profiles
-            ({", ".join(_PROFILE_COLS)})
+            (profile_id, subject, content, keywords, valid_from, evidence, history, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
         ON CONFLICT(profile_id) DO UPDATE SET
             content=excluded.content, keywords=excluded.keywords,
@@ -405,9 +405,9 @@ def _renumber_history(profile: Dict[str, Any]) -> None:
 
 def _save_profile(conn: sqlite3.Connection, profile: Dict[str, Any]) -> None:
     conn.execute(
-        f"""
+        """
         INSERT INTO temporal_profiles
-            ({", ".join(_PROFILE_COLS)})
+            (profile_id, subject, content, keywords, valid_from, evidence, history, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
         ON CONFLICT(profile_id) DO UPDATE SET
             content=excluded.content, keywords=excluded.keywords,
@@ -492,23 +492,54 @@ def _backfill_profiles(conn: sqlite3.Connection) -> Dict[str, Any]:
     """
     _ensure_schema(conn)
     cols = _entity_columns(conn)
-    need = ["id", "name", "entity_type", "created_at", "compressed_data"]
-    present = [c for c in need if c in cols]
-    if "valid_until" in cols:
-        present.append("valid_until")
-    if "superseded_by" in cols:
-        present.append("superseded_by")
-    # Column index map for the SELECT; must be built AFTER the optional
-    # bi-temporal columns are appended (a stale idx silently read NULL for
-    # valid_until/superseded_by, so every fact looked "current").
-    idx = {c: present.index(c) for c in present}
+    has_created = "created_at" in cols
+    has_compressed = "compressed_data" in cols
+    has_valid_until = "valid_until" in cols
+    has_superseded = "superseded_by" in cols
 
-    # Cache the optional bi-temporal column positions for _is_candidate.
+    # Static canonical 7-column projection with NULL placeholders for optional legacy columns.
+    idx = {
+        "id": 0,
+        "name": 1,
+        "entity_type": 2,
+        "created_at": 3,
+        "compressed_data": 4,
+        "valid_until": 5,
+        "superseded_by": 6,
+    }
     global _COL_INDEX
     _COL_INDEX = dict(idx)
 
-    select = f"SELECT {', '.join(present)} FROM entities ORDER BY id"
-    rows = conn.execute(select).fetchall()
+    if has_created and has_compressed and has_valid_until and has_superseded:
+        rows = conn.execute(
+            "SELECT id, name, entity_type, created_at, compressed_data, valid_until, superseded_by "
+            "FROM entities ORDER BY id"
+        ).fetchall()
+    elif has_created and has_compressed and has_valid_until:
+        rows = conn.execute(
+            "SELECT id, name, entity_type, created_at, compressed_data, valid_until, NULL "
+            "FROM entities ORDER BY id"
+        ).fetchall()
+    elif has_created and has_compressed and has_superseded:
+        rows = conn.execute(
+            "SELECT id, name, entity_type, created_at, compressed_data, NULL, superseded_by "
+            "FROM entities ORDER BY id"
+        ).fetchall()
+    elif has_created and has_compressed:
+        rows = conn.execute(
+            "SELECT id, name, entity_type, created_at, compressed_data, NULL, NULL "
+            "FROM entities ORDER BY id"
+        ).fetchall()
+    elif has_created:
+        rows = conn.execute(
+            "SELECT id, name, entity_type, created_at, NULL, NULL, NULL "
+            "FROM entities ORDER BY id"
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT id, name, entity_type, NULL, NULL, NULL, NULL "
+            "FROM entities ORDER BY id"
+        ).fetchall()
 
     stats = {
         "candidates": 0,
@@ -675,13 +706,14 @@ def _collect_facts(
     valid-time interval and keywords derived from content."""
     if subject:
         rows = conn.execute(
-            f"SELECT {', '.join(_PROFILE_COLS)} FROM temporal_profiles "
-            "WHERE subject = ? COLLATE NOCASE",
+            "SELECT profile_id, subject, content, keywords, valid_from, evidence, history, updated_at "
+            "FROM temporal_profiles WHERE subject = ? COLLATE NOCASE",
             (subject,),
         ).fetchall()
     else:
         rows = conn.execute(
-            f"SELECT {', '.join(_PROFILE_COLS)} FROM temporal_profiles"
+            "SELECT profile_id, subject, content, keywords, valid_from, evidence, history, updated_at "
+            "FROM temporal_profiles"
         ).fetchall()
 
     facts: List[Dict[str, Any]] = []
@@ -877,14 +909,14 @@ def register_curate_profiles_tools(app, db_path: str):
         try:
             if subject:
                 rows = conn.execute(
-                    f"SELECT {', '.join(_PROFILE_COLS)} FROM temporal_profiles "
-                    "WHERE subject = ? COLLATE NOCASE",
+                    "SELECT profile_id, subject, content, keywords, valid_from, evidence, history, updated_at "
+                    "FROM temporal_profiles WHERE subject = ? COLLATE NOCASE",
                     (subject,),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    f"SELECT {', '.join(_PROFILE_COLS)} FROM temporal_profiles "
-                    "ORDER BY subject"
+                    "SELECT profile_id, subject, content, keywords, valid_from, evidence, history, updated_at "
+                    "FROM temporal_profiles ORDER BY subject"
                 ).fetchall()
             profiles = []
             for r in rows:

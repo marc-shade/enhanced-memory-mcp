@@ -19,6 +19,7 @@ The OmniMEM approach:
 Reference: "OmniMEM: Auto-Research Guided Discovery of Lifelong Multimodal Agent Memory"
 """
 
+import json
 import logging
 import sqlite3
 from collections import deque
@@ -132,35 +133,36 @@ def _find_seed_entities_text(
                 }
 
     # Match against observations (check if query terms appear)
-    if len(seeds) < limit:
-        like_clauses = " OR ".join(["content LIKE ?"] * len(query_terms))
-        if like_clauses:
-            params = [f"%{t}%" for t in query_terms]
-            cursor.execute(
-                f"""
-                SELECT DISTINCT o.entity_id, e.name, e.entity_type,
-                       COUNT(*) as hit_count
-                FROM observations o
-                JOIN entities e ON o.entity_id = e.id
-                WHERE e.archived_at IS NULL AND e.superseded_by IS NULL
-                  AND COALESCE(e.tier,'') != 'quarantine'
-                  AND {like_clauses}
-                GROUP BY o.entity_id
-                ORDER BY hit_count DESC
-                LIMIT ?
-                """,
-                params + [limit * 2],
-            )
-            for row in cursor.fetchall():
-                eid, name, etype, hits = row
-                if eid not in seeds:
-                    score = min(1.0, hits / max(len(query_terms), 1) * 0.6)
-                    seeds[eid] = {
-                        "entity_id": eid,
-                        "name": name,
-                        "type": etype,
-                        "match_score": score,
-                    }
+    if len(seeds) < limit and query_terms:
+        terms_json = json.dumps([str(t).lower() for t in query_terms])
+        cursor.execute(
+            """
+            SELECT DISTINCT o.entity_id, e.name, e.entity_type,
+                   COUNT(*) as hit_count
+            FROM observations o
+            JOIN entities e ON o.entity_id = e.id
+            WHERE e.archived_at IS NULL AND e.superseded_by IS NULL
+              AND COALESCE(e.tier,'') != 'quarantine'
+              AND EXISTS (
+                  SELECT 1 FROM json_each(?) jt
+                  WHERE LOWER(o.content) LIKE '%' || jt.value || '%'
+              )
+            GROUP BY o.entity_id
+            ORDER BY hit_count DESC
+            LIMIT ?
+            """,
+            (terms_json, limit * 2),
+        )
+        for row in cursor.fetchall():
+            eid, name, etype, hits = row
+            if eid not in seeds:
+                score = min(1.0, hits / max(len(query_terms), 1) * 0.6)
+                seeds[eid] = {
+                    "entity_id": eid,
+                    "name": name,
+                    "type": etype,
+                    "match_score": score,
+                }
 
     # Sort by match score, return top N
     sorted_seeds = sorted(seeds.values(), key=lambda x: x["match_score"], reverse=True)
@@ -614,20 +616,22 @@ def register_omnimem_nhop_tools(app, db_path: Optional[Path] = None):
                 t.strip() for t in query.lower().split() if len(t.strip()) > 2
             ]
             if query_terms:
-                like_clauses = " OR ".join(["content LIKE ?"] * len(query_terms))
-                params = [f"%{t}%" for t in query_terms]
+                terms_json = json.dumps([str(t).lower() for t in query_terms])
                 cursor.execute(
-                    f"""
+                    """
                     SELECT o.entity_id, e.name, e.entity_type, e.tier,
                            COUNT(*) as hits, GROUP_CONCAT(SUBSTR(o.content, 1, 100), ' | ') as snippets
                     FROM observations o
                     JOIN entities e ON o.entity_id = e.id
-                    WHERE {like_clauses}
+                    WHERE EXISTS (
+                        SELECT 1 FROM json_each(?) jt
+                        WHERE LOWER(o.content) LIKE '%' || jt.value || '%'
+                    )
                     GROUP BY o.entity_id
                     ORDER BY hits DESC
                     LIMIT ?
                     """,
-                    params + [limit * 2],
+                    (terms_json, limit * 2),
                 )
                 for row in cursor.fetchall():
                     eid = row[0]

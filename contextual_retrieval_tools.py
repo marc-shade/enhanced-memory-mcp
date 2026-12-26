@@ -912,21 +912,32 @@ class ReindexingEngine:
                     return []
 
                 has_obs = "observations" in tables
-                sql = (
-                    "SELECT e.id AS id, e.name AS name, e.entity_type AS etype, "
-                    + (
+                if has_obs and limit is not None:
+                    rows = conn.execute(
+                        "SELECT e.id AS id, e.name AS name, e.entity_type AS etype, "
                         "(SELECT GROUP_CONCAT(o.content, char(10)) "
-                        "FROM observations o WHERE o.entity_id = e.id) AS obs"
-                        if has_obs
-                        else "'' AS obs"
-                    )
-                    + " FROM entities e ORDER BY e.id ASC"
-                )
-                if limit is not None:
-                    sql += " LIMIT ?"
-                    rows = conn.execute(sql, (limit,)).fetchall()
+                        "FROM observations o WHERE o.entity_id = e.id) AS obs "
+                        "FROM entities e ORDER BY e.id ASC LIMIT ?",
+                        (limit,),
+                    ).fetchall()
+                elif has_obs:
+                    rows = conn.execute(
+                        "SELECT e.id AS id, e.name AS name, e.entity_type AS etype, "
+                        "(SELECT GROUP_CONCAT(o.content, char(10)) "
+                        "FROM observations o WHERE o.entity_id = e.id) AS obs "
+                        "FROM entities e ORDER BY e.id ASC"
+                    ).fetchall()
+                elif limit is not None:
+                    rows = conn.execute(
+                        "SELECT e.id AS id, e.name AS name, e.entity_type AS etype, "
+                        "'' AS obs FROM entities e ORDER BY e.id ASC LIMIT ?",
+                        (limit,),
+                    ).fetchall()
                 else:
-                    rows = conn.execute(sql).fetchall()
+                    rows = conn.execute(
+                        "SELECT e.id AS id, e.name AS name, e.entity_type AS etype, "
+                        "'' AS obs FROM entities e ORDER BY e.id ASC"
+                    ).fetchall()
             finally:
                 conn.close()
 

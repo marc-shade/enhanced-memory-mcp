@@ -1563,11 +1563,11 @@ Importance:"""
                 # Get all content from cluster
                 member_ids = [cluster["anchor"]] + cluster["members"]
                 cursor.execute(
-                    f"""
+                    """
                     SELECT content FROM nmf_entities
-                    WHERE id IN ({",".join("?" * len(member_ids))})
+                    WHERE id IN (SELECT value FROM json_each(?))
                 """,
-                    member_ids,
+                    (json.dumps(member_ids),),
                 )
 
                 contents = [row[0] for row in cursor.fetchall()]

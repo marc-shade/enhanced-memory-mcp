@@ -165,37 +165,14 @@ class EmotionalMemory:
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
 
-        # Build query
-        conditions = []
-        params = []
+        valence_min = emotion_filter.get("valence_min")
+        valence_max = emotion_filter.get("valence_max")
+        arousal_min = emotion_filter.get("arousal_min")
+        arousal_max = emotion_filter.get("arousal_max")
+        primary_emotion = emotion_filter.get("primary_emotion")
+        min_salience = emotion_filter.get("min_salience")
 
-        if "valence_min" in emotion_filter:
-            conditions.append("et.valence >= ?")
-            params.append(emotion_filter["valence_min"])
-
-        if "valence_max" in emotion_filter:
-            conditions.append("et.valence <= ?")
-            params.append(emotion_filter["valence_max"])
-
-        if "arousal_min" in emotion_filter:
-            conditions.append("et.arousal >= ?")
-            params.append(emotion_filter["arousal_min"])
-
-        if "arousal_max" in emotion_filter:
-            conditions.append("et.arousal <= ?")
-            params.append(emotion_filter["arousal_max"])
-
-        if "primary_emotion" in emotion_filter:
-            conditions.append("et.primary_emotion = ?")
-            params.append(emotion_filter["primary_emotion"])
-
-        if "min_salience" in emotion_filter:
-            conditions.append("et.salience_score >= ?")
-            params.append(emotion_filter["min_salience"])
-
-        where_clause = " AND ".join(conditions) if conditions else "1=1"
-
-        query = f'''
+        query = """
             SELECT
                 e.id, e.name, e.entity_type, e.tier, e.created_at, e.last_accessed,
                 e.access_count, e.current_version, e.current_branch,
@@ -207,13 +184,34 @@ class EmotionalMemory:
                 et.current_strength
             FROM entities e
             JOIN emotional_tags et ON e.id = et.entity_id
-            WHERE {where_clause}
+            WHERE (? IS NULL OR et.valence >= ?)
+              AND (? IS NULL OR et.valence <= ?)
+              AND (? IS NULL OR et.arousal >= ?)
+              AND (? IS NULL OR et.arousal <= ?)
+              AND (? IS NULL OR et.primary_emotion = ?)
+              AND (? IS NULL OR et.salience_score >= ?)
             ORDER BY et.salience_score DESC, et.current_strength DESC
             LIMIT ?
-        '''
+        """
 
-        params.append(limit)
-        cursor.execute(query, params)
+        cursor.execute(
+            query,
+            (
+                valence_min,
+                valence_min,
+                valence_max,
+                valence_max,
+                arousal_min,
+                arousal_min,
+                arousal_max,
+                arousal_max,
+                primary_emotion,
+                primary_emotion,
+                min_salience,
+                min_salience,
+                limit,
+            ),
+        )
 
         results = [dict(row) for row in cursor.fetchall()]
         conn.close()

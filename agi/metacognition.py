@@ -184,22 +184,15 @@ class MetaCognition:
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
 
-        conditions = ["agent_id = ?", "severity >= ?"]
-        params = [agent_id, min_severity]
-
-        if status:
-            conditions.append("status = ?")
-            params.append(status)
-
-        where_clause = " AND ".join(conditions)
-
         cursor.execute(
-            f'''
+            """
             SELECT * FROM knowledge_gaps
-            WHERE {where_clause}
+            WHERE agent_id = ?
+              AND severity >= ?
+              AND (? IS NULL OR status = ?)
             ORDER BY severity DESC, discovered_at DESC
-            ''',
-            params
+            """,
+            (agent_id, min_severity, status or None, status or None),
         )
 
         results = [dict(row) for row in cursor.fetchall()]
@@ -217,26 +210,20 @@ class MetaCognition:
         conn = sqlite3.connect(DB_PATH)
         cursor = conn.cursor()
 
-        update_fields = ["learning_progress = ?", "updated_at = CURRENT_TIMESTAMP"]
-        params = [learning_progress]
-
-        if learning_plan:
-            update_fields.append("learning_plan = ?")
-            params.append(json.dumps(learning_plan))
-
-        if learning_progress >= 1.0:
-            update_fields.append("status = 'resolved'")
-            update_fields.append("resolved_at = CURRENT_TIMESTAMP")
-
-        params.append(gap_id)
+        plan_json = json.dumps(learning_plan) if learning_plan else None
+        is_resolved = 1 if learning_progress >= 1.0 else 0
 
         cursor.execute(
-            f'''
+            """
             UPDATE knowledge_gaps
-            SET {", ".join(update_fields)}
+            SET learning_progress = ?,
+                updated_at = CURRENT_TIMESTAMP,
+                learning_plan = COALESCE(?, learning_plan),
+                status = CASE WHEN ? = 1 THEN 'resolved' ELSE status END,
+                resolved_at = CASE WHEN ? = 1 THEN CURRENT_TIMESTAMP ELSE resolved_at END
             WHERE gap_id = ?
-            ''',
-            params
+            """,
+            (learning_progress, plan_json, is_resolved, is_resolved, gap_id),
         )
 
         conn.commit()

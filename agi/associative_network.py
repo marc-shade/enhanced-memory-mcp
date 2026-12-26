@@ -135,17 +135,8 @@ class AssociativeNetwork:
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
 
-        # Build query (entity can be in either position)
-        conditions = ["(ma.entity_a_id = ? OR ma.entity_b_id = ?)", "ma.association_strength >= ?"]
-        params = [entity_id, entity_id, min_strength]
-
-        if association_type:
-            conditions.append("ma.association_type = ?")
-            params.append(association_type)
-
-        where_clause = " AND ".join(conditions)
-
-        query = f'''
+        # Build static parameterized query (entity can be in either position)
+        query = """
             SELECT
                 ma.*,
                 CASE
@@ -161,11 +152,24 @@ class AssociativeNetwork:
                     ELSE ma.entity_a_id
                 END = e.id
             )
-            WHERE {where_clause}
+            WHERE (ma.entity_a_id = ? OR ma.entity_b_id = ?)
+              AND ma.association_strength >= ?
+              AND (? IS NULL OR ma.association_type = ?)
             ORDER BY ma.association_strength DESC
-        '''
+        """
 
-        cursor.execute(query, [entity_id, entity_id] + params)
+        cursor.execute(
+            query,
+            (
+                entity_id,
+                entity_id,
+                entity_id,
+                entity_id,
+                min_strength,
+                association_type or None,
+                association_type or None,
+            ),
+        )
 
         results = []
         for row in cursor.fetchall():

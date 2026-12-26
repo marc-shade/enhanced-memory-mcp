@@ -336,7 +336,7 @@ def load_db(conn: sqlite3.Connection, root: Path) -> DbState:
     )
     pulled: set[int] = set()
     if has_pull_table:
-        pulled = {int(r[0]) for r in conn.execute(f"SELECT entity_id FROM {PULL_ORIGIN_TABLE}")}
+        pulled = {int(r[0]) for r in conn.execute("SELECT entity_id FROM replica_pull_origin_v2")}
     return DbState(ents, obs, linked, visibilities, has_vis_table, pulled)
 
 

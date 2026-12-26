@@ -526,12 +526,12 @@ class CoordinationManager:
         if results:
             message_ids = [r["message_id"] for r in results]
             cursor.execute(
-                f"""
+                """
                 UPDATE coordination_messages
                 SET status = 'delivered'
-                WHERE message_id IN ({",".join("?" * len(message_ids))})
+                WHERE message_id IN (SELECT value FROM json_each(?))
                 """,
-                message_ids,
+                (json.dumps(message_ids),),
             )
             conn.commit()
 

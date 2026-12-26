@@ -24,6 +24,7 @@ We never guess which one the caller meant.
 Env: CTAGS_BIN overrides the ctags binary path (default /opt/homebrew/bin/ctags).
 """
 
+import json
 import logging
 import os
 import sqlite3
@@ -122,24 +123,33 @@ def _neighbors(
     """direction='out' -> callees of the symbol; 'in' -> callers."""
     if not symbol_ids:
         return []
-    placeholders = ",".join("?" for _ in symbol_ids)
+    ids_json = json.dumps([int(sid) for sid in symbol_ids])
     if direction == "out":
-        join_col, sel_col = "e.to_symbol_id", "cs.id"
-        where = f"e.from_symbol_id IN ({placeholders})"
+        rows = conn.execute(
+            """
+            SELECT cs.id, cs.name, cs.file, cs.line, cs.kind, e.ambiguous
+            FROM code_edges e
+            JOIN code_symbols cs ON cs.id = e.to_symbol_id
+            WHERE e.from_symbol_id IN (SELECT value FROM json_each(?))
+              AND e.edge_kind IN ('call')
+            ORDER BY cs.file, cs.line
+            LIMIT ?
+            """,
+            (ids_json, limit),
+        ).fetchall()
     else:
-        join_col, sel_col = "e.from_symbol_id", "cs.id"
-        where = f"e.to_symbol_id IN ({placeholders})"
-    rows = conn.execute(
-        f"""
-        SELECT cs.id, cs.name, cs.file, cs.line, cs.kind, e.ambiguous
-        FROM code_edges e
-        JOIN code_symbols cs ON cs.id = {join_col}
-        WHERE {where} AND e.edge_kind IN ('call')
-        ORDER BY cs.file, cs.line
-        LIMIT ?
-        """,
-        tuple(symbol_ids) + (limit,),
-    ).fetchall()
+        rows = conn.execute(
+            """
+            SELECT cs.id, cs.name, cs.file, cs.line, cs.kind, e.ambiguous
+            FROM code_edges e
+            JOIN code_symbols cs ON cs.id = e.from_symbol_id
+            WHERE e.to_symbol_id IN (SELECT value FROM json_each(?))
+              AND e.edge_kind IN ('call')
+            ORDER BY cs.file, cs.line
+            LIMIT ?
+            """,
+            (ids_json, limit),
+        ).fetchall()
     return [
         {
             "id": r[0],

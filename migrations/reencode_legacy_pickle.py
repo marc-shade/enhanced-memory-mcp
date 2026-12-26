@@ -70,13 +70,28 @@ def run(db_path: str, apply: bool, batch: int = 500) -> dict:
         found = rewritten = 0
         skipped = []
         pending = []
-        ids = [r[0] for r in conn.execute(f"SELECT id FROM {table}")]
+        if table == "entities":
+            ids = [r[0] for r in conn.execute("SELECT id FROM entities")]
+        elif table == "memory_versions":
+            ids = [r[0] for r in conn.execute("SELECT id FROM memory_versions")]
+        else:
+            raise ValueError(f"unsupported table: {table!r}")
         for start in range(0, len(ids), 2000):
             chunk = ids[start : start + 2000]
-            marks = ",".join("?" * len(chunk))
-            for rid, blob in conn.execute(
-                f"SELECT id, compressed_data FROM {table} WHERE id IN ({marks})", chunk
-            ):
+            chunk_json = json.dumps(chunk)
+            if table == "entities":
+                chunk_rows = conn.execute(
+                    "SELECT id, compressed_data FROM entities "
+                    "WHERE id IN (SELECT value FROM json_each(?))",
+                    (chunk_json,),
+                )
+            else:
+                chunk_rows = conn.execute(
+                    "SELECT id, compressed_data FROM memory_versions "
+                    "WHERE id IN (SELECT value FROM json_each(?))",
+                    (chunk_json,),
+                )
+            for rid, blob in chunk_rows:
                 kind, obj, new_blob = _classify(blob)
                 if kind == "other":
                     continue
@@ -106,9 +121,14 @@ def run(db_path: str, apply: bool, batch: int = 500) -> dict:
             # verify: every rewritten row decodes to the object it held before
             bad = 0
             for rid, obj, _nb in pending:
-                (blob,) = conn.execute(
-                    f"SELECT compressed_data FROM {table} WHERE id = ?", (rid,)
-                ).fetchone()
+                if table == "entities":
+                    (blob,) = conn.execute(
+                        "SELECT compressed_data FROM entities WHERE id = ?", (rid,)
+                    ).fetchone()
+                else:
+                    (blob,) = conn.execute(
+                        "SELECT compressed_data FROM memory_versions WHERE id = ?", (rid,)
+                    ).fetchone()
                 if payload_codec.decode_payload(blob) != obj:
                     bad += 1
             report["tables"][table] = {

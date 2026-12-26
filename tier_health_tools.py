@@ -24,33 +24,46 @@ def _connect(db_path: str) -> sqlite3.Connection:
     return conn
 
 
+_PROMOTE_QUERIES = {
+    "semantic": """
+        SELECT id, name FROM entities
+        WHERE tier IN ('archive', 'reference')
+          AND (pinned IS NULL OR pinned = 0)
+          AND COALESCE(access_count, 0) > 0
+          AND entity_type NOT LIKE 'audit%'
+          AND entity_type NOT LIKE '%test%'
+          AND entity_type NOT IN ('test', 'diagnostic', 'verification')
+          AND COALESCE(l_score, 0.5) >= 0.5
+        ORDER BY COALESCE(l_score, 0.5) DESC, access_count DESC, last_accessed DESC
+        LIMIT ?
+    """,
+    "episodic": """
+        SELECT id, name FROM entities
+        WHERE tier IN ('archive', 'reference')
+          AND (pinned IS NULL OR pinned = 0)
+          AND COALESCE(access_count, 0) > 0
+          AND entity_type NOT LIKE 'audit%'
+          AND entity_type NOT LIKE '%test%'
+          AND entity_type NOT IN ('test', 'diagnostic', 'verification')
+          AND created_at > datetime('now', '-90 days')
+        ORDER BY last_accessed DESC, access_count DESC
+        LIMIT ?
+    """,
+}
+
+
 def _promote(
     db_path: str,
     target_tier: str,
     limit: int,
-    extra_where: str,
-    order_by: str,
 ) -> Dict[str, Any]:
+    sql = _PROMOTE_QUERIES.get(target_tier)
+    if sql is None:
+        raise ValueError(f"unsupported promotion target tier: {target_tier!r}")
     conn = _connect(db_path)
     try:
         cur = conn.cursor()
-        rows = cur.execute(
-            f"""
-            SELECT id, name FROM entities
-            WHERE tier IN ('archive', 'reference')
-              AND (pinned IS NULL OR pinned = 0)
-              AND COALESCE(access_count, 0) > 0
-              -- Exclude test/audit artifacts: high access_count from being
-              -- probed makes them look important, but they are not knowledge.
-              AND entity_type NOT LIKE 'audit%'
-              AND entity_type NOT LIKE '%test%'
-              AND entity_type NOT IN ('test', 'diagnostic', 'verification')
-              {extra_where}
-            ORDER BY {order_by}
-            LIMIT ?
-            """,
-            (limit,),
-        ).fetchall()
+        rows = cur.execute(sql, (limit,)).fetchall()
         promoted = []
         for eid, name in rows:
             cur.execute(
@@ -136,13 +149,7 @@ def register_tier_health_tools(app, db_path):
         Returns:
             Dict with count and the promoted entities
         """
-        return _promote(
-            db_path,
-            "semantic",
-            limit,
-            "AND COALESCE(l_score, 0.5) >= 0.5",
-            "COALESCE(l_score, 0.5) DESC, access_count DESC, last_accessed DESC",
-        )
+        return _promote(db_path, "semantic", limit)
 
     @app.tool()
     async def promote_to_episodic(limit: int = 50) -> Dict[str, Any]:
@@ -159,13 +166,7 @@ def register_tier_health_tools(app, db_path):
         Returns:
             Dict with count and the promoted entities
         """
-        return _promote(
-            db_path,
-            "episodic",
-            limit,
-            "AND created_at > datetime('now', '-90 days')",
-            "last_accessed DESC, access_count DESC",
-        )
+        return _promote(db_path, "episodic", limit)
 
     logger.info("Registered 3 tier-health MCP tools")
     return True

@@ -138,25 +138,29 @@ def _has_table(conn: sqlite3.Connection, name: str) -> bool:
 def pending(conn: sqlite3.Connection, cap: int, min_sim: float) -> list[tuple[int, str]]:
     """Live indexed lessons not yet checked at a cutoff this low. A lesson found
     unique at a HIGHER cutoff (or before the cutoff was recorded) is due again."""
-    join = (
-        "LEFT JOIN lesson_dedup_seen s ON s.entity_id = e.id "
-        if _has_table(conn, "lesson_dedup_seen")
-        else ""
-    )
-    cond = (
-        "AND (s.entity_id IS NULL OR (s.outcome = 'unique' AND COALESCE(s.sim, 1.0) > ?)) "
-        if join
-        else ""
-    )
-    args: tuple = (min_sim, cap) if join else (cap,)
-    return [
-        (int(r[0]), r[1])
-        for r in conn.execute(
-            f"SELECT e.id, e.entity_type FROM entities e {join}WHERE {LIVE_WHERE} "
-            f"AND e.vector_indexed_at IS NOT NULL {cond}ORDER BY e.id LIMIT ?",
-            args,
+    if _has_table(conn, "lesson_dedup_seen"):
+        rows = conn.execute(
+            """SELECT e.id, e.entity_type FROM entities e
+               LEFT JOIN lesson_dedup_seen s ON s.entity_id = e.id
+               WHERE e.entity_type LIKE 'reasoning\\_lesson%' ESCAPE '\\'
+                 AND e.archived_at IS NULL AND e.superseded_by IS NULL
+                 AND COALESCE(e.tier, '') NOT IN ('archive', 'quarantine')
+                 AND e.vector_indexed_at IS NOT NULL
+                 AND (s.entity_id IS NULL OR (s.outcome = 'unique' AND COALESCE(s.sim, 1.0) > ?))
+               ORDER BY e.id LIMIT ?""",
+            (min_sim, cap),
         )
-    ]
+    else:
+        rows = conn.execute(
+            """SELECT e.id, e.entity_type FROM entities e
+               WHERE e.entity_type LIKE 'reasoning\\_lesson%' ESCAPE '\\'
+                 AND e.archived_at IS NULL AND e.superseded_by IS NULL
+                 AND COALESCE(e.tier, '') NOT IN ('archive', 'quarantine')
+                 AND e.vector_indexed_at IS NOT NULL
+               ORDER BY e.id LIMIT ?""",
+            (cap,),
+        )
+    return [(int(r[0]), r[1]) for r in rows]
 
 
 def run(
@@ -202,7 +206,11 @@ def run(
                 if h["id"] >= eid or h["id"] in folded or h["score"] < min_sim:
                     continue
                 row = conn.execute(
-                    f"SELECT e.entity_type FROM entities e WHERE e.id = ? AND {LIVE_WHERE}",
+                    """SELECT e.entity_type FROM entities e
+                       WHERE e.id = ?
+                         AND e.entity_type LIKE 'reasoning\\_lesson%' ESCAPE '\\'
+                         AND e.archived_at IS NULL AND e.superseded_by IS NULL
+                         AND COALESCE(e.tier, '') NOT IN ('archive', 'quarantine')""",
                     (h["id"],),
                 ).fetchone()
                 if row is not None and row[0] == etype:

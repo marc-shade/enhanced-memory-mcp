@@ -94,7 +94,7 @@ KNOWN_TIERS = frozenset({"core", "working", "long_term", "reference", "semantic"
 RETIRE_WINDOW_S = 300
 ARCHIVE_FORMAT = "%Y-%m-%d %H:%M:%S"
 _ORIGIN_LIVE = (
-    f"EXISTS (SELECT 1 FROM {PULL_ORIGIN_TABLE} o WHERE o.entity_id = entities.id"
+    "EXISTS (SELECT 1 FROM replica_pull_origin_v2 o WHERE o.entity_id = entities.id"
     " AND o.withdrawn_at IS NULL AND o.revoked_at IS NULL AND o.origin_id > 0)"
 )
 _UNDO_SQL = (
@@ -175,7 +175,9 @@ def plan(conn: sqlite3.Connection, retires: dict[int, dict]) -> tuple[list[dict]
         return [], {}
     pulled = {
         r[0]: (r[1], r[2], r[3])
-        for r in conn.execute(f"SELECT entity_id, withdrawn_at, revoked_at, origin_id FROM {PULL_ORIGIN_TABLE}")
+        for r in conn.execute(
+            "SELECT entity_id, withdrawn_at, revoked_at, origin_id FROM replica_pull_origin_v2"
+        )
     }
     restore: list[dict] = []
     skipped: dict[str, list[int]] = {}
@@ -239,7 +241,7 @@ def check_digests(conn: sqlite3.Connection, ids: list[int], mod) -> dict[str, li
     out: dict[str, list[int]] = {"digest_match": [], "digest_mismatch": []}
     for eid in ids:
         rec = conn.execute(
-            f"SELECT hub_digest, rules_v FROM {PULL_ORIGIN_TABLE} WHERE entity_id = ?", (eid,)
+            "SELECT hub_digest, rules_v FROM replica_pull_origin_v2 WHERE entity_id = ?", (eid,)
         ).fetchone()
         if rec is None:
             out["digest_mismatch"].append(eid)
@@ -286,8 +288,11 @@ def backup(db: Path, dest: Path, restore: list[dict]) -> int:
             bad = [
                 r["id"] for r in restore
                 if chk.execute(
-                    "SELECT name, archived_at, tier, superseded_by IS NULL, " + _ORIGIN_LIVE
-                    + " FROM entities WHERE id = ?", (r["id"],)
+                    "SELECT name, archived_at, tier, superseded_by IS NULL, "
+                    "EXISTS (SELECT 1 FROM replica_pull_origin_v2 o WHERE o.entity_id = entities.id "
+                    "AND o.withdrawn_at IS NULL AND o.revoked_at IS NULL AND o.origin_id > 0) "
+                    "FROM entities WHERE id = ?",
+                    (r["id"],),
                 ).fetchone() != (r["name"], r["archived_at"], "archive", 1, 1)
             ]
         finally:
@@ -331,7 +336,9 @@ def apply(db: Path, restore: list[dict], mod, audit_fh, run: str) -> dict[str, i
                 cur = conn.execute(
                     "UPDATE entities SET archived_at = NULL, tier = ? "
                     "WHERE id = ? AND name = ? AND archived_at = ? AND tier = 'archive' "
-                    "AND superseded_by IS NULL AND " + _ORIGIN_LIVE,
+                    "AND superseded_by IS NULL "
+                    "AND EXISTS (SELECT 1 FROM replica_pull_origin_v2 o WHERE o.entity_id = entities.id "
+                    "AND o.withdrawn_at IS NULL AND o.revoked_at IS NULL AND o.origin_id > 0)",
                     (r["tier"], r["id"], r["name"], r["archived_at"]),
                 )
                 if cur.rowcount != 1:

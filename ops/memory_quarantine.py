@@ -126,40 +126,97 @@ def _daemon_holds_db(p: Path) -> bool:
         return True
 
 
+def _match_params(age_days: int, broad: bool) -> tuple[str, int, str]:
+    """Return `(age_modifier, broad_flag, allowlist_json)` for static parameterized SQL."""
+    return (_age_arg(age_days), 1 if broad else 0, json.dumps(list(ARCHIVE_ALLOWLIST)))
+
+
 def dry_run(age_days: int, broad: bool = False) -> dict:
     p = _db_path()
-    pred = _predicate(broad)
-    params = _params(age_days, broad)
+    mp = _match_params(age_days, broad)
     conn = _connect_ro(p)
     try:
         total_match = conn.execute(
-            f"SELECT COUNT(*) FROM entities WHERE {pred}", params
+            """SELECT COUNT(*) FROM entities
+               WHERE pinned = 0
+                 AND entity_type NOT LIKE 'auto_memory/%'
+                 AND access_count = 0
+                 AND last_accessed = created_at
+                 AND created_at < datetime('now', ?)
+                 AND (? = 1 OR entity_type IN (SELECT value FROM json_each(?)))""",
+            mp,
         ).fetchone()[0]
         bytes_match = (
             conn.execute(
-                f"SELECT COALESCE(SUM(compressed_size),0) FROM entities WHERE {pred}",
-                params,
+                """SELECT COALESCE(SUM(compressed_size), 0) FROM entities
+                   WHERE pinned = 0
+                     AND entity_type NOT LIKE 'auto_memory/%'
+                     AND access_count = 0
+                     AND last_accessed = created_at
+                     AND created_at < datetime('now', ?)
+                     AND (? = 1 OR entity_type IN (SELECT value FROM json_each(?)))""",
+                mp,
             ).fetchone()[0]
             or 0
         )
         by_type = [
             dict(r)
             for r in conn.execute(
-                f"SELECT entity_type, COUNT(*) AS n FROM entities WHERE {pred} "
-                "GROUP BY entity_type ORDER BY n DESC LIMIT 20",
-                params,
+                """SELECT entity_type, COUNT(*) AS n FROM entities
+                   WHERE pinned = 0
+                     AND entity_type NOT LIKE 'auto_memory/%'
+                     AND access_count = 0
+                     AND last_accessed = created_at
+                     AND created_at < datetime('now', ?)
+                     AND (? = 1 OR entity_type IN (SELECT value FROM json_each(?)))
+                   GROUP BY entity_type ORDER BY n DESC LIMIT 20""",
+                mp,
             )
         ]
         store_total = conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0]
         # blast radius: child rows referencing the matched entities (informational)
-        child = {}
-        for tbl in ("observations", "episodic_memory", "forgetting_curves"):
+        child: dict[str, int | None] = {}
+        child_queries = (
+            (
+                "observations",
+                """SELECT COUNT(*) FROM observations WHERE entity_id IN (
+                       SELECT id FROM entities
+                       WHERE pinned = 0
+                         AND entity_type NOT LIKE 'auto_memory/%'
+                         AND access_count = 0
+                         AND last_accessed = created_at
+                         AND created_at < datetime('now', ?)
+                         AND (? = 1 OR entity_type IN (SELECT value FROM json_each(?)))
+                   )""",
+            ),
+            (
+                "episodic_memory",
+                """SELECT COUNT(*) FROM episodic_memory WHERE entity_id IN (
+                       SELECT id FROM entities
+                       WHERE pinned = 0
+                         AND entity_type NOT LIKE 'auto_memory/%'
+                         AND access_count = 0
+                         AND last_accessed = created_at
+                         AND created_at < datetime('now', ?)
+                         AND (? = 1 OR entity_type IN (SELECT value FROM json_each(?)))
+                   )""",
+            ),
+            (
+                "forgetting_curves",
+                """SELECT COUNT(*) FROM forgetting_curves WHERE entity_id IN (
+                       SELECT id FROM entities
+                       WHERE pinned = 0
+                         AND entity_type NOT LIKE 'auto_memory/%'
+                         AND access_count = 0
+                         AND last_accessed = created_at
+                         AND created_at < datetime('now', ?)
+                         AND (? = 1 OR entity_type IN (SELECT value FROM json_each(?)))
+                   )""",
+            ),
+        )
+        for tbl, csql in child_queries:
             try:
-                child[tbl] = conn.execute(
-                    f"SELECT COUNT(*) FROM {tbl} WHERE entity_id IN "
-                    f"(SELECT id FROM entities WHERE {pred})",
-                    params,
-                ).fetchone()[0]
+                child[tbl] = conn.execute(csql, mp).fetchone()[0]
             except sqlite3.OperationalError:
                 child[tbl] = None
         # what's protected by the predicate (sanity: about-you layer untouched)
@@ -204,15 +261,20 @@ def apply(age_days: int, confirm: bool, broad: bool = False) -> dict:
             "(stop the enhanced-memory MCP daemon), then re-run with --apply --confirm. "
             "Mutating rows under a live 24/7 writer is not safe to do unilaterally."
         )
-    pred = _predicate(broad)
-    params = _params(age_days, broad)
+    mp = _match_params(age_days, broad)
     conn = _connect_rw(p)
     try:
         _ensure_archived_column(conn)
         cur = conn.execute(
-            f"UPDATE entities SET archived_at=datetime('now') "
-            f"WHERE archived_at IS NULL AND {pred}",
-            params,
+            """UPDATE entities SET archived_at = datetime('now')
+               WHERE archived_at IS NULL
+                 AND pinned = 0
+                 AND entity_type NOT LIKE 'auto_memory/%'
+                 AND access_count = 0
+                 AND last_accessed = created_at
+                 AND created_at < datetime('now', ?)
+                 AND (? = 1 OR entity_type IN (SELECT value FROM json_each(?)))""",
+            mp,
         )
         conn.commit()
         return {"archived": cur.rowcount}
