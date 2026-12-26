@@ -37,9 +37,7 @@ def _models(url: str) -> list:
 
 @pytest.mark.asyncio
 async def test_live_ollama_generates_a_context_prefix(monkeypatch):
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     gen = ContextualPrefixGenerator()
-    gen.client = None
     try:
         models = _models(gen.ollama_url)
     except (urllib.error.URLError, OSError) as exc:

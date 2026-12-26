@@ -1,10 +1,11 @@
 """The contextual prefix comes from local ollama, or honestly from the template.
 
 `create_entities` prepends one `[Context: ...]` observation per entity. The
-Anthropic branch is dead in every deployment that follows the no-SDK policy,
+original Anthropic-SDK branch never ran in any deployment (no-SDK policy),
 so before 2026-08-24 every prefix ever stored was the template while the
-stats claimed nothing about which branch ran. The ollama branch is the
-compliant LLM path; these tests pin its contract:
+stats claimed nothing about which branch ran; that branch was removed on
+2026-09-05. The ollama branch is the only LLM path; these tests pin its
+contract:
 
 - ollama answers -> prefix is the model's sentence wrapped as `[Context: ...]`,
   `backend == "ollama"`, token counts come from the response.
@@ -32,11 +33,8 @@ from contextual_llm import ContextualPrefixGenerator
 
 
 @pytest.fixture
-def gen(monkeypatch):
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    g = ContextualPrefixGenerator()
-    g.client = None  # the SDK branch must not run, key or no key
-    return g
+def gen():
+    return ContextualPrefixGenerator()
 
 
 class _Resp(io.BytesIO):
@@ -128,4 +126,4 @@ def test_module_defaults_come_from_the_environment(monkeypatch):
     g = ContextualPrefixGenerator()
     assert g.ollama_url == contextual_llm.OLLAMA_URL
     assert g.ollama_model == contextual_llm.OLLAMA_MODEL
-    assert g.get_stats()["backend"] in ("untried", "anthropic")
+    assert g.get_stats()["backend"] == "untried"
