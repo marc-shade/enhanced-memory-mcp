@@ -1,0 +1,16 @@
+# Synthetic fixture queries. Memory ids are the file stems in fixtures/corpus.
+{"id":"d-p1","category":"paraphrase","split":"dev","query":"Who checks the bee boxes and how often?","relevant":["hive-inspection-schedule"],"stale":["hive-inspection-schedule-old"]}
+{"id":"d-p2","category":"paraphrase","split":"dev","query":"which machine spins the nectar out of the combs","relevant":["honey-extractor-model"]}
+{"id":"d-p3","category":"paraphrase","split":"dev","query":"What registration does our lorry carry","relevant":["delivery-van-plate"]}
+{"id":"d-k1","category":"knowledge_update","split":"dev","query":"how frequently are hive inspections held","relevant":["hive-inspection-schedule"],"stale":["hive-inspection-schedule-old"]}
+{"id":"d-k2","category":"knowledge_update","split":"dev","query":"what is the annual membership fee","relevant":["member-fee-2026"],"stale":["member-fee-2025"]}
+{"id":"d-t1","category":"temporal","split":"dev","query":"what pest problem happened in June 2026","relevant":["wasp-incident-june"]}
+{"id":"d-t2","category":"temporal","split":"dev","query":"when was the van last serviced","relevant":["van-service-interval"]}
+{"id":"d-a1","category":"abstention","split":"dev","query":"what is the recipe for sourdough starter"}
+{"id":"d-a2","category":"abstention","split":"dev","query":"who is the cooperative accountant in Lisbon"}
+{"id":"t-p4","category":"paraphrase","split":"test","query":"what should be done to young plants when the night gets freezing","relevant":["frost-protocol"]}
+{"id":"t-p5","category":"paraphrase","split":"test","query":"where are the monthly directors gatherings held","relevant":["board-meeting-notes"]}
+{"id":"t-k3","category":"knowledge_update","split":"test","query":"how often are the compost bins turned","relevant":["compost-turning-rota"],"stale":["compost-turning-rota-old"]}
+{"id":"t-t3","category":"temporal","split":"test","query":"what was ordered in September 2025","relevant":["seed-order-autumn"]}
+{"id":"t-a3","category":"abstention","split":"test","query":"what is the pressure of the tyres on the tractor"}
+{"id":"t-a4","category":"abstention","split":"test","query":"describe the cooperative solar panel installation"}

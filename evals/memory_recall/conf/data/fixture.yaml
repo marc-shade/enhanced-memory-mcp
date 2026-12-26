@@ -1,0 +1,4 @@
+# Synthetic, offline; relative paths resolve against evals/memory_recall.
+queries: fixtures/queries.jsonl
+corpus_root: fixtures/corpus
+aliases: null

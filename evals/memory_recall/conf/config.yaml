@@ -1,0 +1,17 @@
+defaults:
+  - system: plain_files
+  - data: fixture
+  - _self_
+
+split: dev            # dev | test (test needs confirm_test=true)
+confirm_test: false
+tune_floor: false     # dev only: print a suggested abstention floor, never applied
+k: 5
+pool: 50
+n_boot: 1000
+ci: 0.95
+seed: 0
+
+hydra:
+  run:
+    dir: outputs/memory_recall/${now:%Y-%m-%d_%H-%M-%S}

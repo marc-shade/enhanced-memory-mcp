@@ -1,0 +1,2 @@
+kind: plain_files
+confidence_floor: 0.6   # idf-weighted share of query terms found; tune on dev only

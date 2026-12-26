@@ -1,0 +1,6 @@
+kind: server
+mode: lexical
+url: ${oc.env:EM_EVAL_MCP_URL,http://127.0.0.1:9106/mcp}
+confidence_floor: 0.5   # lexical: search_nodes confidence; dense: cosine score (server's own low-confidence line is 0.5)
+seed: false             # true WRITES the corpus as entities: scratch server only
+allow_degraded: false
