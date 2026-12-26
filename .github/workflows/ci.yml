@@ -151,7 +151,7 @@ jobs:
       - name: Install core + optional retrieval, neural, Hydra, and z3 dependencies
         run: |
           pip install -r requirements.txt
-          pip install -r dev-requirements.txt pytest-asyncio numpy qdrant-client hydra-core z3-solver text2date
+          pip install -r dev-requirements.txt pytest-asyncio numpy scikit-learn qdrant-client hydra-core z3-solver text2date
 
       - name: Run full pytest suite including Ring-0, Layers 1-3, Hydra, and z3 proofs (blocking)
         run: pytest tests/ -q
