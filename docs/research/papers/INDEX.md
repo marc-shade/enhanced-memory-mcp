@@ -8,7 +8,7 @@ Source transcripts:
 
 ## Verified Local Copies
 
-All 11 PDFs were verified locally with `pdfinfo` (exit 0, valid PDF headers and page counts) on 2026-12-19. On 2026-12-20/21 MIT published the official FWEM PyTorch repo (`https://github.com/sdkyuanpanda/FWEM`) and pretrained weights (`https://huggingface.co/sdkyuan/FWEM-Qwen3.5-4B-v1`, `1.216 GB`) under Apache 2.0.
+All 12 PDFs were verified locally with `pdfinfo` (exit 0, valid PDF headers and page counts; first 11 on 2026-12-19, `2601.03192` MemRL on 2026-12-27). On 2026-12-20/21 MIT published the official FWEM PyTorch repo (`https://github.com/sdkyuanpanda/FWEM`) and pretrained weights (`https://huggingface.co/sdkyuan/FWEM-Qwen3.5-4B-v1`, `1.216 GB`) under Apache 2.0.
 
 | File | Paper / Report | Authors | Date | Pages | Size | Source |
 |---|---|---|---:|---:|---:|---|
@@ -23,6 +23,7 @@ All 11 PDFs were verified locally with `pdfinfo` (exit 0, valid PDF headers and 
 | [2512.24601_recursive_language_models.pdf](./2512.24601_recursive_language_models.pdf) | **Recursive Language Models** (RLM) | Alex L. Zhang, Tim Kraska, Omar Khattab (MIT CSAIL) | 2025-12-31 | 43 | 9.94 MB | [arXiv:2512.24601](https://arxiv.org/abs/2512.24601) |
 | [1810.01256_orthogonal_weights_modification.pdf](./1810.01256_orthogonal_weights_modification.pdf) | **Continual Learning of Context-dependent Processing in Neural Networks** (OWM) | Guanxiong Zeng, Yang Chen, Bo Cui, Shan Yu | 2018-09-29 | 18 | 1.10 MB | [arXiv:1810.01256](https://arxiv.org/abs/1810.01256) |
 | [2608.15008_harness_the_memory.pdf](./2608.15008_harness_the_memory.pdf) | **Harness the Memory: A Holistic Evaluation of Memory Substrates in Memory Agents** | Wei-Chieh Huang, Weizhi Zhang, Yuchen Wu, Yankai Chen et al. | 2026-08-15 | 54 | 3.13 MB | [arXiv:2608.15008](https://arxiv.org/abs/2608.15008) |
+| [2601.03192_memrl.pdf](./2601.03192_memrl.pdf) | **MemRL: Self-Evolving Agents via Runtime Reinforcement Learning on Episodic Memory** (MemRL) | Shengtao Zhang, Jiaqian Wang, Ruiwen Zhou, Junwei Liao, Yuchen Feng, Zhuo Li, Yujie Zheng, Weinan Zhang, Ying Wen, Zhiyu Li, Feiyu Xiong, Yutao Qi, Bo Tang, Muning Wen | 2026-02-12 | 41 | 4.86 MB | [arXiv:2601.03192](https://arxiv.org/abs/2601.03192) / [Code](https://github.com/MemTensor/MemRL) |
 | [sparks_of_weight_space_programming.html](./sparks_of_weight_space_programming.html) | **Sparks of Weight-Space Programming: LLMs can natively read & write neural network weights** | Rikiya Takehi, Jayden Teoh, Alex Zhang, Omar Khattab (MIT CSAIL) | 2026 | HTML | 93 KB | [Project Post](https://rikiyat.github.io/blog/weight-space-programming/) |
 
 ## How They Map to `enhanced-memory-mcp`
@@ -31,6 +32,7 @@ All 11 PDFs were verified locally with `pdfinfo` (exit 0, valid PDF headers and 
 2. **Continual learning without forgetting:** `2601.19897` (SDFT) and `1810.01256` (OWM) address parametric continual learning alternatives when updating model weights directly rather than storing external records.
 3. **Long-horizon retrieval and context scaling:** `2512.24601` (RLM) treats large contexts as an external programmatic environment with recursive sub-calls (related to the local `/rlm` skill).
 4. **Weight-space editing and normalization geometry:** `sparks_of_weight_space_programming.html` and `2612.27227` (Weight-Space Sampling) provide the weight-space manipulation mechanics, while `1607.06450` (LayerNorm), `1910.07467` (RMSNorm), `2002.04745` (Pre-LN vs Post-LN), and `2512.08374` (Unseen Bias) cover the activation-norm geometry required when coupling external neural modules into a Transformer residual stream.
+5. **Non-parametric runtime RL on episodic memory (frozen backbones):** `2601.03192` (*MemRL*) decouples frozen LLM reasoning from plastic episodic utility `(z_i, e_i, Q_i)` via Two-Phase Retrieval (Phase-A semantic trust-region gate `delta` + Phase-B z-score blend `(1 - lambda) * sim + lambda * Q`) and Monte Carlo Q-updates (`Q <- Q + alpha * (r - Q)`). Mapped cleanly into `memrl_utility.py`, `goal_outcomes.py` (`entity_q_utility`), and opt-in `hybrid_recall_tools.py` so Claude Code, Codex, Antigravity, and local Ollama share one utility-evolving memory bank without weight updates.
 
 ## Checksums (SHA-256)
 
@@ -42,6 +44,7 @@ a38ab771022fc10525d2b6b23de40307b2ca7b2bf463f5219da6a0ba1c41225f  1910.07467_rms
 e1fa0519ed8e09a676d56c983e99ead5effd7ef840ae86a186729287469bf883  2002.04745_on_layer_norm_in_transformer.pdf
 318c774331bb31b0b49e941dbe230cb4bec7b9403115f17caf892a9041369932  2512.08374_unseen_bias_prenorm_mllms.pdf
 8567362c22768d9b50d4a4a8d63bb28dda2c2b2051be30d67f70f645170429ca  2512.24601_recursive_language_models.pdf
+4567d8e740a56d72d242e0038f54c20db76dee5716876b8c4afd5cc91d469571  2601.03192_memrl.pdf
 8e79ea6fc872f599b7076ab6d05a0037ed9e7f2e504c8610aea129546e497e14  2601.19897_self_distillation_continual_learning.pdf
 45ad40d11259ee3955c5a4b2cfee268bc4fa9305ee1b1b233c06a166295f231a  2608.15008_harness_the_memory.pdf
 1e96b5488f9936cc69546bd46009d1af73e2e7eb96ab5370c826d454cdfd7494  2612.27029_fast_weight_external_memory.pdf

@@ -22,6 +22,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+import memrl_utility
+
 GOAL_OUTCOMES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS goal_outcomes (
     outcome_id                INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -218,6 +220,16 @@ def record_goal_outcome(
         strategies_adjusted = _apply_strategy_feedback(
             conn, score=sc, strategy_keys=skeys, domain=domain
         )
+        q_targets = list(ents)
+        if not q_targets and session_id:
+            q_targets = memrl_utility.cited_entities_for_session(conn, session_id)
+        q_update = memrl_utility.apply_outcome_q_updates(
+            conn,
+            entity_names=q_targets,
+            score=sc,
+            domain=domain,
+            outcome_id=outcome_id,
+        )
         conn.commit()
     finally:
         conn.close()
@@ -231,6 +243,7 @@ def record_goal_outcome(
         "score": round(sc, 4),
         "action_rows_backfilled": action_backfilled,
         "strategies_adjusted": strategies_adjusted,
+        "q_entities_updated": int(q_update.get("entities_updated") or 0),
     }
 
 
@@ -454,6 +467,7 @@ def reconcile_goal_outcomes(
         conn.close()
 
     new_candidates = [c for c in candidates if c["external_key"] not in existing_keys]
+    session_sync = memrl_utility.sync_q_from_session_outcomes(db_path, dry_run=dry_run)
     if dry_run:
         return {
             "success": True,
@@ -463,6 +477,8 @@ def reconcile_goal_outcomes(
             "skipped_existing": len(candidates) - len(new_candidates),
             "action_rows_backfilled": 0,
             "strategies_adjusted": 0,
+            "q_entities_updated": 0,
+            "session_q_candidates": int(session_sync.get("candidates") or 0),
             "sources_scanned": sources_scanned,
         }
 
@@ -470,12 +486,14 @@ def reconcile_goal_outcomes(
     skipped = len(candidates) - len(new_candidates)
     action_backfilled = 0
     strategies_adjusted = 0
+    q_entities_updated = 0
     for c in new_candidates:
         res = record_goal_outcome(db_path, **c)
         if res.get("success") and res.get("inserted"):
             inserted += 1
             action_backfilled += int(res.get("action_rows_backfilled") or 0)
             strategies_adjusted += int(res.get("strategies_adjusted") or 0)
+            q_entities_updated += int(res.get("q_entities_updated") or 0)
         else:
             skipped += 1
 
@@ -487,5 +505,7 @@ def reconcile_goal_outcomes(
         "skipped_existing": skipped,
         "action_rows_backfilled": action_backfilled,
         "strategies_adjusted": strategies_adjusted,
+        "q_entities_updated": q_entities_updated,
+        "session_q_events_applied": int(session_sync.get("events_applied") or 0),
         "sources_scanned": sources_scanned,
     }

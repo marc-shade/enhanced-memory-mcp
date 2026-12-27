@@ -55,11 +55,14 @@
       ],
       "backing_files": [
         "semantic_vector_tools.py",
-        "hybrid_recall_tools.py"
+        "hybrid_recall_tools.py",
+        "memrl_utility.py",
+        "goal_outcomes.py"
       ],
       "invariants": [
         "Explicit degraded status when either dense or lexical leg is unavailable",
-        "Superseded and expired entities excluded unless include_superseded=True"
+        "Superseded and expired entities excluded unless include_superseded=True",
+        "Opt-in MemRL Phase-A semantic gate and Phase-B Q-utility reranking defaults OFF (ENHANCED_MEMORY_MEMRL_PHASE_B=0) and runs post-ACL"
       ],
       "one_way_doors": [
         "Mutating live Qdrant collections during automated tests"

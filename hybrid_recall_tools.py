@@ -28,7 +28,10 @@ set, not a guarantee.
 
 import json
 import logging
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
+
+import memrl_utility
 
 logger = logging.getLogger("enhanced-memory")
 
@@ -71,8 +74,21 @@ async def hybrid_search(
     pool: int = POOL,
     k: int = RRF_K,
     include_detail: bool = False,
+    *,
+    use_memrl: Optional[bool] = None,
+    db_path: Optional[str | Path] = None,
+    domain: Optional[str] = None,
+    memrl_lambda: Optional[float] = None,
+    sim_threshold: Optional[float] = None,
 ) -> dict[str, Any]:
-    """Run both paths, fuse, and report which paths actually contributed."""
+    """Run both paths, fuse, and report which paths actually contributed.
+
+    When `use_memrl` is True (or `use_memrl is None` and
+    `ENHANCED_MEMORY_MEMRL_PHASE_B=1`) and `db_path` is provided, applies
+    MemRL Phase-A semantic trust-region gating and Phase-B value-aware
+    selection (`(1 - lambda) * zscore(sim) + lambda * zscore(Q)`) over the
+    fused candidate pool before truncating to `limit`.
+    """
     lex_names, lex_err, lex_detail = await lexical(query, pool)
     den_names, den_err, den_detail = await dense(query, pool)
 
@@ -103,30 +119,63 @@ async def hybrid_search(
     lex_rank = {n: i + 1 for i, n in enumerate(lex_names)} if not lex_err else {}
     den_rank = {n: i + 1 for i, n in enumerate(den_names)} if not den_err else {}
 
-    fused = rrf_fuse(rankings, k=k)[: max(0, limit)]
+    eff_limit = max(0, limit)
+    eff_memrl = (
+        bool(use_memrl) if use_memrl is not None else memrl_utility.phase_b_enabled()
+    ) and db_path is not None
+
+    fused_all = rrf_fuse(rankings, k=k)
+    pool_cut = max(eff_limit * 3, 10) if eff_memrl else eff_limit
+    fused = fused_all[:pool_cut]
     results = []
     for name, sc in fused:
         detail = {
             **lex_detail.get(name, {}),
-            **{k: v for k, v in den_detail.get(name, {}).items() if v is not None},
+            **{dk: dv for dk, dv in den_detail.get(name, {}).items() if dv is not None},
         }
-        item = {
+        item: dict[str, Any] = {
             "name": name,
             "entity_type": detail.get("entity_type"),
             "rrf_score": round(sc, 6),
             "lexical_rank": lex_rank.get(name),
             "dense_rank": den_rank.get(name),
         }
+        if eff_memrl and "score" in detail and detail["score"] is not None:
+            item["dense_score"] = detail["score"]
         if include_detail:
             item["detail"] = detail
         results.append(item)
+
+    fusion_label = f"rrf(k={k})"
+    memrl_meta: Optional[dict[str, Any]] = None
+    if eff_memrl:
+        eff_lam = memrl_utility.configured_lambda(memrl_lambda)
+        eff_gate = (
+            memrl_utility.configured_sim_gate()
+            if sim_threshold is None
+            else sim_threshold
+        )
+        q_map = memrl_utility.load_q_map(
+            db_path, [r["name"] for r in results], domain=domain
+        )
+        results, memrl_meta = memrl_utility.phase_b_rerank(
+            results,
+            q_map,
+            limit=eff_limit,
+            lam=eff_lam,
+            sim_threshold=eff_gate,
+        )
+        fusion_label = f"rrf(k={k})+memrl(lambda={eff_lam:g})"
+
     out: dict[str, Any] = {
         "query": query,
         "mode": mode,
-        "fusion": f"rrf(k={k})",
+        "fusion": fusion_label,
         "count": len(results),
         "results": results,
     }
+    if memrl_meta is not None:
+        out["memrl"] = memrl_meta
     if degraded:
         out["degraded"] = degraded
     return out
@@ -198,6 +247,8 @@ def register_hybrid_recall_tools(app, db_path, search_nodes_fn):
         limit: int = 5,
         viewer_agent: str | None = None,
         scope: str | None = None,
+        use_memrl: bool | None = None,
+        domain: str | None = None,
     ) -> dict[str, Any]:
         """Lexical + semantic search fused by Reciprocal Rank Fusion (k=60).
 
@@ -206,7 +257,10 @@ def register_hybrid_recall_tools(app, db_path, search_nodes_fn):
         know whether the memory shares your words (lexical wins) or only your
         meaning (dense wins). The response `mode` is "hybrid" only when both
         paths answered; otherwise "lexical-only" / "dense-only" plus a
-        `degraded` reason, and an error if both failed.
+        `degraded` reason, and an error if both failed. When `use_memrl=True`
+        (or `ENHANCED_MEMORY_MEMRL_PHASE_B=1`), applies MemRL Phase-A semantic
+        gating and Phase-B Q-utility reranking over settled `entity_q_utility`
+        scores.
 
         Args:
             query: Natural-language or exact-term query.
@@ -214,10 +268,15 @@ def register_hybrid_recall_tools(app, db_path, search_nodes_fn):
             viewer_agent: Optional scoped viewer (same fail-closed ACL as the
                 two underlying tools).
             scope: Optional project filter, same values as search_nodes.
+            use_memrl: Optional override to enable/disable MemRL Phase-B
+                Q-utility reranking (default follows
+                ENHANCED_MEMORY_MEMRL_PHASE_B, which defaults off).
+            domain: Optional domain hint for domain-scoped Q-utility lookup.
 
         Returns:
             {query, mode, fusion, count, results: [{name, entity_type,
-            rrf_score, lexical_rank, dense_rank}], degraded?}
+            rrf_score, lexical_rank, dense_rank, q_value?, q_updates?,
+            memrl_score?}], memrl?, degraded?}
         """
         from semantic_vector_tools import semantic_recall_json
 
@@ -229,4 +288,7 @@ def register_hybrid_recall_tools(app, db_path, search_nodes_fn):
             limit,
             make_lexical_path(search_nodes_fn, viewer_agent, scope),
             make_dense_path(_dense, viewer_agent, scope),
+            use_memrl=use_memrl,
+            db_path=db_path,
+            domain=domain,
         )
