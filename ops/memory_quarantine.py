@@ -77,23 +77,6 @@ _COLD = (
 )
 
 
-def _predicate(broad: bool) -> str:
-    """Return the WHERE body. Default (safe) restricts to the allowlist; --broad
-    trusts the cold proxy across all non-protected types and must only be used
-    once retrieval_log corroborates disuse."""
-    if broad:
-        return _COLD
-    placeholders = ",".join("?" for _ in ARCHIVE_ALLOWLIST)
-    return f"{_COLD} AND entity_type IN ({placeholders})"
-
-
-def _params(age_days: int, broad: bool) -> tuple:
-    age = _age_arg(age_days)
-    if broad:
-        return (age,)
-    return (age, *ARCHIVE_ALLOWLIST)
-
-
 def _db_path() -> Path:
     return get_db_path()
 

@@ -590,7 +590,6 @@ def _http_guard_middleware(env, host: str, port: int) -> list[Any]:
     from mcp_hygiene import build_loopback_http_middleware
 
     return build_loopback_http_middleware(
-        expected_host=host,
         expected_port=port,
         allow_browser_origins=allow_browser,
     )
@@ -899,7 +898,7 @@ async def store_fact_versioned(
                 cur = conn.cursor()
                 try:
                     write_gate.ensure_tables(cur)
-                    write_gate.assert_can_override(cur, old_id, incoming_trust)
+                    write_gate.enforce_write_rank_update(cur, old_id, incoming_trust)
                 except write_gate.SourceTrustError as trust_err:
                     write_gate.bump(cur, "trust_lock_blocks")
                     conn.commit()

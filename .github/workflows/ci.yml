@@ -84,6 +84,9 @@ jobs:
       - name: Run standalone RAG integration suite (blocking)
         run: python test_rag_integration_comprehensive.py
 
+      - name: Verify FEATURE_MAP.json and run user-perspective proofs (blocking)
+        run: python ops/verify_feature_map.py --run
+
       - name: Run schema, daemon, and live MCP stdio probes (blocking)
         run: |
           python - <<'PY'
@@ -153,7 +156,7 @@ jobs:
           pip install -r requirements.txt
           pip install -r dev-requirements.txt pytest-asyncio numpy scikit-learn qdrant-client hydra-core z3-solver text2date
 
-      - name: Run full pytest suite including Ring-0, Layers 1-3, Hydra, and z3 proofs (blocking)
+      - name: Run full pytest suite including Layers 1-3, Hydra, and hardening checks (blocking)
         run: pytest tests/ -q
 
       - name: Verify frozen Layer 3 eval gates v2c integrity (blocking)

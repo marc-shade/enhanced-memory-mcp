@@ -73,27 +73,12 @@ def _connect() -> sqlite3.Connection:
 _archived_col: dict[str, bool] = {}
 
 
-def _not_archived(conn: sqlite3.Connection, prefix: str = "") -> str:
-    """SQL fragment that drops rows retired with `archived_at`.
-
-    The forgetting step, the quarantine tool and the file reconcile retire a
-    row by setting `archived_at` and may leave its tier alone. Every recall
-    path already hides such a row in SQL, but the indexer keyed on tier only:
-    on 2026-11-12 the live collection held 113 points for archived rows in the
-    core / reference / long_term tiers, and 194 such rows were still marked
-    indexed. Empty on a store older than the column.
-    """
 def _has_archived_col(conn: sqlite3.Connection) -> bool:
     if DB not in _archived_col:
         _archived_col[DB] = any(
             r[1] == "archived_at" for r in conn.execute("PRAGMA table_info(entities)").fetchall()
         )
     return _archived_col[DB]
-
-
-def _not_archived(conn: sqlite3.Connection, prefix: str = "") -> str:
-    """Backward-compatible helper returning static archived filter snippet."""
-    return f" AND {prefix}archived_at IS NULL" if _has_archived_col(conn) else ""
 
 
 def _entity_text(conn: sqlite3.Connection, entity_id: int) -> Optional[tuple]:

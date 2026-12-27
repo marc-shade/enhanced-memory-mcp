@@ -8,11 +8,10 @@ Enhanced Memory MCP Server provides persistent, compressed, searchable, and
 neural-augmented memory for AI agents. SQLite storage sits behind a
 single-owner Unix-socket daemon (`0600` socket, WAL mode, JSON+zlib via
 `payload_codec.py`), topped by a 4-tier architecture, Git-like versioning,
-Wave 1-2 hygiene (`secret_scrubber`, `write_gate` with `U > T > A` write trust
-lock, `living_pages`, `temporal_query`, `mcp_hygiene` with loopback HTTP
+Wave 1-2 hygiene (`secret_scrubber`, `write_gate` with opt-in
+`user > tool > assistant` write trust lock, `living_pages`, `temporal_query`, `mcp_hygiene` with loopback HTTP
 DNS-rebinding/CSRF guard, `memory_sanitization` with bidirectional `.git`
-worktree verification), Ring-0 retrieval math (`ring0_selector.py`), literal
-provenance guards (`literal_provenance.py`), and 4-layer neural memory (Layer 0
+worktree verification), and 4-layer neural memory (Layer 0
 deterministic spine, Layer 1 OWM+CDP controller, Layer 2 RLM distiller and
 `memory_deep_scan`, experimental fail-closed Layer 3 SDFT + Norm-Layer WSS
 consolidation).

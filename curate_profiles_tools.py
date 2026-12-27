@@ -76,17 +76,6 @@ _SAME_ATTRIBUTE_JACCARD = 0.3
 # (a value change), below it they are paraphrases.
 _VALUE_SUBSTITUTION_COVERAGE = 0.5
 
-_PROFILE_COLS = (
-    "profile_id",
-    "subject",
-    "content",
-    "keywords",
-    "valid_from",
-    "evidence",
-    "history",
-    "updated_at",
-)
-
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:
     """Create the temporal_profiles table if absent (idempotent; mirrors

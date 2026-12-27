@@ -35,11 +35,6 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Optional
 
-from literal_provenance import (
-    check_chronological_freshness,
-    check_hard_literal_provenance,
-    check_lossless_merge,
-)
 from memory_sanitization import strip_injected_memory
 from secret_scrubber import scrub_text
 
@@ -499,34 +494,6 @@ def apply_delta_ops(
             incoming_md = _sanitize_markdown(str(op_obj.get("markdown") or ""))
             if not incoming_md:
                 raise ValueError(f"ops[{idx}] replace_block requires non-empty markdown")
-            if op_obj.get("source_texts") is not None:
-                prov_ok, missing_lits = check_hard_literal_provenance(
-                    incoming_md, [str(s) for s in op_obj["source_texts"]]
-                )
-                if not prov_ok:
-                    raise ValueError(
-                        f"ops[{idx}] replace_block failed literal provenance guard: "
-                        f"ungrounded literals {missing_lits}"
-                    )
-            if op_obj.get("chronological_targets") is not None:
-                fresh_ok, fresh_info = check_chronological_freshness(
-                    incoming_md,
-                    [(str(t), float(ts)) for t, ts in op_obj["chronological_targets"]],
-                )
-                if not fresh_ok:
-                    raise ValueError(
-                        f"ops[{idx}] replace_block failed chronological freshness guard: "
-                        f"{fresh_info.get('reason')}"
-                    )
-            if op_obj.get("merge_sources") is not None:
-                merge_ok, merge_info = check_lossless_merge(
-                    incoming_md, [str(s) for s in op_obj["merge_sources"]]
-                )
-                if not merge_ok:
-                    raise ValueError(
-                        f"ops[{idx}] replace_block failed lossless merge guard: "
-                        f"{merge_info.get('reason')}"
-                    )
             incoming_ts = op_obj.get("incoming_ts")
             merged_md = merge_temporal_claim(
                 existing["markdown"],
@@ -1332,7 +1299,6 @@ def _ollama_synthesize_delta_bullet(
     ollama_url: Optional[str] = None,
     model: Optional[str] = None,
     timeout: float = 20.0,
-    provenance_rejected: Optional[list[dict[str, Any]]] = None,
 ) -> Optional[str]:
     base = _validated_ollama_base(ollama_url)
     if not base:
@@ -1370,15 +1336,6 @@ def _ollama_synthesize_delta_bullet(
         return None
     clean = _sanitize_markdown(content.splitlines()[0].lstrip("-*• ").strip())
     if not clean or _REFRESH_CFGI_RE.search(clean):
-        return None
-    prov_ok, missing_lits = check_hard_literal_provenance(
-        clean, [page_title, page_question, ent_name, ent_summary, today]
-    )
-    if not prov_ok:
-        if provenance_rejected is not None:
-            provenance_rejected.append(
-                {"entity": ent_name, "missing_literals": missing_lits}
-            )
         return None
     clean = clean.replace("\u2014", " - ")[:220]
     return f"- **{ent_name}** ({today}): {clean}"
@@ -1638,7 +1595,6 @@ def refresh_living_pages(
     total_retracted_planned = 0
     total_new_planned = 0
     llm_bullets_used = 0
-    llm_bullets_provenance_rejected: list[dict[str, Any]] = []
 
     for rep in audit.get("reports") or []:
         p_slug = rep["slug"]
@@ -1786,7 +1742,6 @@ def refresh_living_pages(
                         today,
                         ollama_url=ollama_url,
                         model=llm_model,
-                        provenance_rejected=llm_bullets_provenance_rejected,
                     )
                     if bullet:
                         llm_bullets_used += 1
@@ -1900,7 +1855,5 @@ def refresh_living_pages(
         "semantic_used": semantic_used,
         "semantic_unavailable": semantic_failed,
         "llm_bullets_used": llm_bullets_used,
-        "llm_bullets_provenance_rejected": len(llm_bullets_provenance_rejected),
-        "provenance_rejected": llm_bullets_provenance_rejected,
         "pages": page_results,
     }

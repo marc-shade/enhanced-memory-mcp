@@ -306,8 +306,12 @@ class MemoryDatabase:
         have = {row[1] for row in cursor.fetchall()}
         for column, ddl in self._ENTITY_EXTRA_COLUMNS:
             if column not in have:
-                cursor.execute(f"ALTER TABLE entities ADD COLUMN {column} {ddl}")
-                logger.info("Added missing entities.%s column", column)
+                try:
+                    cursor.execute(f"ALTER TABLE entities ADD COLUMN {column} {ddl}")
+                    logger.info("Added missing entities.%s column", column)
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column name" not in str(exc).lower():
+                        raise
 
     _AGI_MIGRATIONS = (
         "001_agi_phase1_foundation.sql",
@@ -518,8 +522,6 @@ class MemoryDatabase:
         self,
         entities: List[Dict[str, Any]],
         origin: Any = None,
-        *,
-        authenticated_channel: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Create or update entities in the database.
 
@@ -529,11 +531,11 @@ class MemoryDatabase:
         type (write_gate) that is a near-duplicate of a live same-family entity
         is absorbed into it, not stored; see results["absorbed"].
 
-        Channel-authenticated source trust lock (`U=3 > T=2 > A=1`):
-        `trust_rank` is derived deterministically from `authenticated_channel`,
-        `origin`, and `entityType` (never from LLM-supplied `trust_rank`/`src`
-        JSON fields). Updates to an existing entity are refused fail-closed if
-        `incoming_rank < existing_rank`.
+        Opt-in source trust lock (user 3 > tool 2 > assistant 1, default OFF via
+        `ENHANCED_MEMORY_TRUST_LOCK=0`): `trust_rank` is derived from
+        caller-supplied `origin` and `entityType` (never from caller JSON
+        `trust_rank` fields). When enabled, updates to an existing entity
+        are refused if `incoming_rank < existing_rank`.
         """
         conn = connect_db(self.db_path)
         cursor = conn.cursor()
@@ -616,7 +618,6 @@ class MemoryDatabase:
                     incoming_trust = write_gate.resolve_trust_rank(
                         ent_origin,
                         entity_type,
-                        authenticated_channel=authenticated_channel,
                     )
 
                     # MAU fields (OmniMEM: modality + raw data pointer)
@@ -679,7 +680,7 @@ class MemoryDatabase:
 
                     if existing:
                         existing_trust = int(existing[2])
-                        if trust_lock_on and not write_gate.can_override(
+                        if trust_lock_on and not write_gate.write_rank_permits_update(
                             incoming_trust, existing_trust
                         ):
                             write_gate.bump(cursor, "trust_lock_blocks")
@@ -1798,6 +1799,7 @@ class MemoryDatabase:
                 "trust_lock": {
                     "enabled": write_gate.trust_lock_enabled(),
                     "blocks": c.get("trust_lock_blocks", 0),
+                    "protects_existing_unbackfilled": False,
                 },
             }
         except sqlite3.Error as exc:

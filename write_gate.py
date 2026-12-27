@@ -21,11 +21,14 @@ they are generated per entity and would push identical lessons apart.
 ORIGIN. Every create/update/absorb appends a row to entity_origin (agent,
 session, channel, action, time). Callers that send no origin are accepted and
 recorded with agent='unknown'; the unknown share is reported by
-get_memory_status. Origin is provenance only. It is a caller-supplied string
-and must never be used for authorization.
+get_memory_status. Origin is a caller-supplied provenance string (not
+cryptographic authentication); it is ignored for write enforcement unless the
+opt-in ENHANCED_MEMORY_TRUST_LOCK=1 guard is explicitly enabled.
 
-Schema changes are additive CREATE TABLE/INDEX IF NOT EXISTS: no existing table
-is rewritten and no existing row is touched.
+Schema changes add the auxiliary tables (`entity_origin`, `entity_fingerprint`,
+`entity_reinforcement`, `write_counters`) via `CREATE TABLE IF NOT EXISTS` and
+add the additive `entities.trust_rank` column (`DEFAULT 2`); existing rows are
+not rewritten.
 
 Gaps / not covered: the fingerprint is a bag-of-words simhash, so a lesson
 that flips meaning with the same words (negation) can look identical; the
@@ -52,9 +55,11 @@ GATE_BACKFILL_BATCH = 400
 UNKNOWN_AGENT = "unknown"
 _FIELD_MAX = 200
 
-# Channel-authenticated source trust hierarchy: USER (3) > TOOL (2) > ASSISTANT (1).
-# Derived strictly from authenticated write channel / entity provenance — NEVER from
-# LLM-supplied JSON keys (`trust_rank`, `src`, etc.).
+# Opt-in source trust rank hierarchy: user (3) > tool (2) > assistant (1).
+# Disabled by default (ENHANCED_MEMORY_TRUST_LOCK=0). Derived from caller-supplied
+# origin and entity_type metadata (never from caller JSON `trust_rank` fields).
+# Before enabling ENHANCED_MEMORY_TRUST_LOCK=1 on an existing database, backfill
+# existing rows' trust_rank from entity_type and origin.
 TRUST_ASSISTANT = 1
 TRUST_TOOL = 2
 TRUST_USER = 3
@@ -337,8 +342,11 @@ def counters(conn: sqlite3.Connection) -> Dict[str, int]:
 
 
 def trust_lock_enabled() -> bool:
-    return os.environ.get(TRUST_LOCK_ENV, "0").strip().lower() not in (
-        "0", "false", "no", "off",
+    return os.environ.get(TRUST_LOCK_ENV, "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
     )
 
 
@@ -351,30 +359,32 @@ def ensure_trust_column(cursor) -> bool:
         return False
     cols = {row[1] for row in cursor.execute("PRAGMA table_info(entities)").fetchall()}
     if "trust_rank" not in cols:
-        cursor.execute(
-            "ALTER TABLE entities ADD COLUMN trust_rank INTEGER NOT NULL DEFAULT 2"
-        )
-        return True
+        try:
+            cursor.execute(
+                "ALTER TABLE entities ADD COLUMN trust_rank INTEGER NOT NULL DEFAULT 2"
+            )
+            return True
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" in str(exc).lower():
+                return False
+            raise
     return False
 
 
 def resolve_trust_rank(
     origin: Optional[Dict[str, str]],
     entity_type: str = "",
-    *,
-    authenticated_channel: Optional[str] = None,
 ) -> int:
-    """Deterministically derive `trust_rank` in `{1, 2, 3}` (`U=3 > T=2 > A=1`).
+    """Deterministically derive `trust_rank` in `{1, 2, 3}` (user 3 > tool 2 > assistant 1).
 
-    Security invariants:
-      - NEVER reads or honors caller-supplied `trust_rank`/`src` JSON fields.
+    Notes:
+      - Never reads or honors caller-supplied `trust_rank` JSON fields.
       - Automated/derived entity types (`reasoning_lesson*`, `pattern_*`,
-        `causal_pattern`, `distilled_strategy`, `dream_*`) are always `TRUST_ASSISTANT` (1).
-      - Consolidation/sleep/distiller channels and agents are always `TRUST_ASSISTANT` (1).
-      - Tool/hook/subagent/CI channels and agents are strictly capped at `TRUST_TOOL` (2),
-        even if the caller claims `origin={"agent": "user"}` or `entityType="auto_memory/*"`.
-      - Curated `auto_memory/*` or `user_*` written through interactive MCP/socket or
-        authenticated user/operator/memory_promotion channels receive `TRUST_USER` (3).
+        `causal_pattern`, `distilled_strategy`, `dream_*`) resolve to `TRUST_ASSISTANT` (1).
+      - Consolidation/sleep/distiller channels and agents resolve to `TRUST_ASSISTANT` (1).
+      - Tool/hook/subagent/CI channels and agents resolve to `TRUST_TOOL` (2).
+      - Derived from caller-supplied `origin` and `entity_type` metadata (advisory
+        provenance, not cryptographic authentication).
     """
     et = (entity_type or "").strip().lower()
     if et.startswith(_ASSISTANT_ENTITY_PREFIXES):
@@ -383,33 +393,22 @@ def resolve_trust_rank(
     orig = origin if isinstance(origin, dict) else {}
     agent = str(orig.get("agent") or UNKNOWN_AGENT).strip().lower()
     orig_channel = str(orig.get("channel") or "").strip().lower()
-    auth_channel = (
-        str(authenticated_channel).strip().lower()
-        if authenticated_channel is not None and str(authenticated_channel).strip()
-        else ""
-    )
 
-    # 1. Authenticated channel takes strict precedence over caller-supplied origin metadata.
-    if auth_channel in _ASSISTANT_CHANNELS:
-        return TRUST_ASSISTANT
-    if auth_channel in _TOOL_ONLY_CHANNELS:
-        return TRUST_TOOL
-
-    # 2. Check origin channel / agent for assistant or tool-only provenance.
+    # 1. Check origin channel / agent for assistant or tool-only provenance.
     if orig_channel in _ASSISTANT_CHANNELS or agent.startswith(_ASSISTANT_AGENT_PREFIXES):
         return TRUST_ASSISTANT
     if orig_channel in _TOOL_ONLY_CHANNELS or agent.startswith(_TOOL_AGENT_PREFIXES):
         return TRUST_TOOL
 
-    # 3. Authenticated user/operator channels or curated user memory types on interactive MCP.
-    if auth_channel in _USER_CHANNELS or orig_channel in _USER_CHANNELS:
+    # 2. User/operator channels or curated user memory types.
+    if orig_channel in _USER_CHANNELS:
         return TRUST_USER
     if et.startswith(_USER_ENTITY_PREFIXES):
         return TRUST_USER
     return TRUST_TOOL
 
 
-def can_override(incoming_rank: int, existing_rank: int) -> bool:
+def write_rank_permits_update(incoming_rank: int, existing_rank: int) -> bool:
     """Return True iff `incoming_rank` is allowed to overwrite/supersede `existing_rank`.
 
     Fails closed on any rank outside `{TRUST_ASSISTANT, TRUST_TOOL, TRUST_USER}`.
@@ -419,26 +418,7 @@ def can_override(incoming_rank: int, existing_rank: int) -> bool:
     return int(incoming_rank) >= int(existing_rank)
 
 
-def merge_trust_rank(source_ranks: Sequence[int]) -> int:
-    """Non-escalating trust rank for merged/consolidated facts: strictly `min(source_ranks)`.
-
-    Prevents privilege escalation (merging a `[T]` or `[A]` claim with a `[U]` fact
-    can NEVER elevate the result to `[U]`). Empty or invalid inputs fail closed to
-    `TRUST_ASSISTANT` (1).
-    """
-    valid = [int(r) for r in (source_ranks or ()) if int(r) in TRUST_LABELS]
-    if not valid:
-        return TRUST_ASSISTANT
-    return min(valid)
-
-
-def can_consolidation_modify(existing_rank: int) -> bool:
-    """Consolidation/sleep jobs run at `TRUST_ASSISTANT` and may NEVER drop, supersede,
-    or overwrite a `TRUST_TOOL` (2) or `TRUST_USER` (3) memory."""
-    return can_override(TRUST_ASSISTANT, existing_rank)
-
-
-def assert_can_override(
+def enforce_write_rank_update(
     cursor,
     entity_id: int,
     incoming_rank: int,
@@ -458,7 +438,7 @@ def assert_can_override(
         return TRUST_ASSISTANT
     name = entity_name or str(row[0] or "")
     existing_rank = int(row[1])
-    if trust_lock_enabled() and not can_override(incoming_rank, existing_rank):
+    if trust_lock_enabled() and not write_rank_permits_update(incoming_rank, existing_rank):
         inc_label = TRUST_LABELS.get(incoming_rank, str(incoming_rank))
         ext_label = TRUST_LABELS.get(existing_rank, str(existing_rank))
         raise SourceTrustError(

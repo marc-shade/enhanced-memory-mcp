@@ -93,10 +93,6 @@ RUNS_NAME = "restore_runs.jsonl"
 KNOWN_TIERS = frozenset({"core", "working", "long_term", "reference", "semantic", "episodic", "procedural"})
 RETIRE_WINDOW_S = 300
 ARCHIVE_FORMAT = "%Y-%m-%d %H:%M:%S"
-_ORIGIN_LIVE = (
-    "EXISTS (SELECT 1 FROM replica_pull_origin_v2 o WHERE o.entity_id = entities.id"
-    " AND o.withdrawn_at IS NULL AND o.revoked_at IS NULL AND o.origin_id > 0)"
-)
 _UNDO_SQL = (
     "UPDATE entities SET archived_at = ?, tier = 'archive', vector_indexed_at = NULL "
     "WHERE id = ? AND archived_at IS NULL AND tier = ? AND superseded_by IS NULL"

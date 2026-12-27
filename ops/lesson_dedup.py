@@ -72,12 +72,6 @@ DDL = (
         last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""",
 )
 
-LIVE_WHERE = (
-    "e.entity_type LIKE 'reasoning\\_lesson%' ESCAPE '\\' "
-    "AND e.archived_at IS NULL AND e.superseded_by IS NULL "
-    "AND COALESCE(e.tier, '') NOT IN ('archive', 'quarantine')"
-)
-
 QueryFn = Callable[[int, float, int], "list[dict[str, Any]] | None"]
 
 

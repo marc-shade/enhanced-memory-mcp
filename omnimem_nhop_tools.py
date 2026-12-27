@@ -145,7 +145,7 @@ def _find_seed_entities_text(
               AND COALESCE(e.tier,'') != 'quarantine'
               AND EXISTS (
                   SELECT 1 FROM json_each(?) jt
-                  WHERE LOWER(o.content) LIKE '%' || jt.value || '%'
+                  WHERE o.content LIKE '%' || jt.value || '%'
               )
             GROUP BY o.entity_id
             ORDER BY hit_count DESC
@@ -625,7 +625,7 @@ def register_omnimem_nhop_tools(app, db_path: Optional[Path] = None):
                     JOIN entities e ON o.entity_id = e.id
                     WHERE EXISTS (
                         SELECT 1 FROM json_each(?) jt
-                        WHERE LOWER(o.content) LIKE '%' || jt.value || '%'
+                        WHERE o.content LIKE '%' || jt.value || '%'
                     )
                     GROUP BY o.entity_id
                     ORDER BY hits DESC

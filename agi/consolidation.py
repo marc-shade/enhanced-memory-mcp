@@ -17,7 +17,6 @@ from datetime import datetime, timedelta
 from typing import Dict, Any, Optional
 from collections import Counter, defaultdict
 import write_gate
-from literal_provenance import check_hard_literal_provenance
 from memory_paths import get_memory_paths
 
 logger = logging.getLogger("consolidation")
@@ -217,7 +216,6 @@ class ConsolidationEngine:
             patterns_found = []
             patterns_promoted = 0
             semantic_concepts_created = 0
-            provenance_rejected = 0
 
             ent_cols = {
                 r[1] for r in cursor.execute("PRAGMA table_info(entities)").fetchall()
@@ -235,12 +233,6 @@ class ConsolidationEngine:
                     pattern_def = (
                         f"Pattern extracted from {count} episodes of type '{entity_type}'"
                     )
-                    prov_ok, _missing = check_hard_literal_provenance(
-                        pattern_def, [str(entity_type), str(count)]
-                    )
-                    if not prov_ok:
-                        provenance_rejected += 1
-                        continue
 
                     # 1. Add to entities table (legacy) as TRUST_ASSISTANT (1),
                     # never overwriting a higher-trust entity.
@@ -543,18 +535,11 @@ class ConsolidationEngine:
             # counting each re-fire reported 846 "links created" over 240
             # jobs for 16 distinct rows (measured 2026-09-26).
             refreshed = 0
-            causal_provenance_rejected = 0
             for (pattern, succeeded), count in pattern_counter.items():
                 if succeeded and count >= 2:  # Pattern seen at least twice with success
                     causal_def = (
                         f"Causal pattern: {pattern} (observed {count} times with success)"
                     )
-                    prov_ok, _missing = check_hard_literal_provenance(
-                        causal_def, [str(pattern), str(count)]
-                    )
-                    if not prov_ok:
-                        causal_provenance_rejected += 1
-                        continue
                     is_new = (
                         cursor.execute(
                             "SELECT 1 FROM semantic_memory WHERE concept_name = ?",

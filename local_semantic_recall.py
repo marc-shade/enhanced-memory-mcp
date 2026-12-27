@@ -204,12 +204,6 @@ def backfill(model: str, auto_only: bool) -> int:
     return 0
 
 
-LIVE_PREDICATE = (
-    "COALESCE(tier,'') NOT IN ('archive','quarantine')"
-    " AND archived_at IS NULL AND superseded_by IS NULL"
-)
-
-
 def _drop_dead(hits):
     """Keep only hits whose entity is still live in sqlite.
 
@@ -253,6 +247,9 @@ def search(model: str, query: str, k: int) -> int:
 
 
 def count(model: str) -> int:
+    if QdrantClient is None:
+        print("qdrant_client is not installed")
+        return 1
     coll = collection_for(model)
     try:
         print(f"{coll} points_count:", QdrantClient(url=QDRANT).count(coll).count)

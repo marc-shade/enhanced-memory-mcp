@@ -85,10 +85,15 @@ def _verify_worktree_link(
     Blocks scope-hijacking attacks where a downloaded archive or untrusted
     directory plants a `.git` file (`gitdir: /path/to/victim/.git/worktrees/x`
     or `gitdir: /path/to/victim/.git`) to read another repository's memories.
-    A legitimate git worktree has BOTH:
+    A legitimate git worktree has:
       1. `<top>/.git` pointing to `<worktree_dir>`
       2. `<worktree_dir>/gitdir` pointing back to `<top>/.git`
       3. `<worktree_dir>/commondir` resolving to `<common_dir>` (named `.git` or `*.git`)
+      4. `<worktree_dir>` living directly under `<common_dir>/worktrees/`
+
+    Submodules and repositories with a separate git directory do not satisfy
+    (4), so `resolve_repo_scope` returns `in_git_repo=False` and no scope label
+    for them.
     """
     dot_git = top_path / ".git"
     try:
@@ -145,6 +150,9 @@ def _verify_worktree_link(
     if not (verified_common.name == ".git" or verified_common.name.endswith(".git")):
         return False, None, "invalid_commondir_name"
 
+    if worktree_dir.parent != verified_common / "worktrees":
+        return False, None, "worktree_dir_outside_common_dir"
+
     return True, verified_common, None
 
 
@@ -158,6 +166,8 @@ def resolve_repo_scope(path: Optional[str | Path] = None) -> dict[str, Any]:
       with `is_worktree=True` and `worktree_verified=True`.
     - Planted `.git` files pointing to another repository fail closed
       (`in_git_repo=False`, `scope_key=None`, `worktree_verified=False`).
+    - Submodules and repositories with a separate git directory receive no
+      scope label (`in_git_repo=False`, `scope_key=None`).
     """
     target = Path(path or os.getcwd()).expanduser()
     if target.is_file():

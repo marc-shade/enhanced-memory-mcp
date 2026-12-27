@@ -310,7 +310,6 @@ def _is_loopback_origin(raw_origin: str) -> bool:
 def validate_loopback_http_headers(
     headers: Mapping[str, str],
     *,
-    expected_host: str = "127.0.0.1",
     expected_port: Optional[int] = None,
     allow_browser_origins: bool = False,
 ) -> tuple[bool, str]:
@@ -322,8 +321,10 @@ def validate_loopback_http_headers(
       by default so malicious web pages cannot drive local MCP endpoints over
       loopback, while permitting non-browser HTTP clients such as Node.js
       `fetch` (which emits `Sec-Fetch-Mode` automatically without `Origin` or
-      `Sec-Fetch-Site`). Setting `allow_browser_origins=True` permits
-      explicitly loopback `Origin` headers while still blocking cross-site requests.
+      `Sec-Fetch-Site`). Setting `allow_browser_origins=True` lets non-browser
+      clients send a loopback `Origin` or `Referer` header; cross-site browser
+      requests (`Sec-Fetch-Site` other than `same-origin`/`none`, plus CORS
+      preflights) remain blocked.
     """
     norm: dict[str, str] = {}
     for k, v in (headers or {}).items():
@@ -370,12 +371,10 @@ class LoopbackHttpGuardMiddleware:
         self,
         app: Any,
         *,
-        expected_host: str = "127.0.0.1",
         expected_port: Optional[int] = None,
         allow_browser_origins: bool = False,
     ) -> None:
         self.app = app
-        self.expected_host = expected_host
         self.expected_port = expected_port
         self.allow_browser_origins = bool(allow_browser_origins)
 
@@ -396,7 +395,6 @@ class LoopbackHttpGuardMiddleware:
                 "origin",
                 "referer",
                 "sec-fetch-site",
-                "sec-fetch-mode",
             ):
                 duplicate_key = k
                 break
@@ -407,7 +405,6 @@ class LoopbackHttpGuardMiddleware:
         else:
             ok, reason = validate_loopback_http_headers(
                 headers_map,
-                expected_host=self.expected_host,
                 expected_port=self.expected_port,
                 allow_browser_origins=self.allow_browser_origins,
             )
@@ -436,7 +433,6 @@ class LoopbackHttpGuardMiddleware:
 
 
 def build_loopback_http_middleware(
-    expected_host: str = "127.0.0.1",
     expected_port: Optional[int] = None,
     *,
     allow_browser_origins: bool = False,
@@ -447,7 +443,6 @@ def build_loopback_http_middleware(
     return [
         StarletteMiddleware(
             LoopbackHttpGuardMiddleware,
-            expected_host=expected_host,
             expected_port=expected_port,
             allow_browser_origins=allow_browser_origins,
         )

@@ -583,7 +583,6 @@ class RAGIntegrationTestSuite:
                 "Tier 1": [
                     repo_root / "hybrid_search_tools.py",
                     repo_root / "reranking_tools.py",
-                    repo_root / "ring0_selector.py",
                 ],
                 "Tier 2": [
                     repo_root / "query_expansion_tools.py",

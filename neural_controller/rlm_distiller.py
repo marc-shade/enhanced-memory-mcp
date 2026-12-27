@@ -1078,8 +1078,6 @@ def run_distillation(
     timeout: float = 45.0,
     apply: bool = False,
     subcall_fn: Callable[[str, str, str], str] | None = None,
-    provenance_guard: bool = True,
-    fallback_on_provenance_reject: bool = True,
 ) -> dict[str, Any]:
     """Run bounded depth=1 RLM strategy distillation over `action_outcomes`."""
     db = Path(db_path) if db_path is not None else get_db_path()
@@ -1116,7 +1114,6 @@ def run_distillation(
     selected = eligible_clusters[: max(0, int(max_subcalls))]
     strategies: list[DistilledStrategy] = []
     subcall_errors: list[dict[str, str]] = []
-    provenance_rejected: list[dict[str, Any]] = []
     subcalls_executed = 0
 
     resolved_model = model
@@ -1153,48 +1150,6 @@ def run_distillation(
         if err or parsed is None:
             subcall_errors.append({"signature_key": cl.signature_key, "error": err or "invalid strategy"})
             continue
-
-        if provenance_guard:
-            from literal_provenance import check_hard_literal_provenance
-
-            source_texts: list[str] = [cl.signature_key, cl.domain, prompt]
-            for ep in cl.episodes:
-                source_texts.extend([ep.fail_desc, ep.fail_error, ep.recovery_desc])
-            candidate_text = " ".join(
-                [
-                    str(parsed.get("title") or ""),
-                    str(parsed.get("trigger_pattern") or ""),
-                    str(parsed.get("strategy_text") or ""),
-                    str(parsed.get("anti_pattern") or ""),
-                ]
-            )
-            prov_ok, missing_lits = check_hard_literal_provenance(candidate_text, source_texts)
-            if not prov_ok:
-                provenance_rejected.append(
-                    {
-                        "signature_key": cl.signature_key,
-                        "missing_literals": missing_lits,
-                        "action": (
-                            "programmatic_fallback"
-                            if fallback_on_provenance_reject
-                            else "rejected"
-                        ),
-                    }
-                )
-                if fallback_on_provenance_reject:
-                    st_fb = _programmatic_distill_cluster(cl)
-                    st_fb.distiller_mode = "programmatic_provenance_fallback"
-                    st_fb.source_action_ids = source_ids
-                    st_fb.visibility = "cluster" if cl.distinct_sessions >= 2 else "private"
-                    strategies.append(st_fb)
-                else:
-                    subcall_errors.append(
-                        {
-                            "signature_key": cl.signature_key,
-                            "error": f"provenance_rejected: ungrounded literals {missing_lits}",
-                        }
-                    )
-                continue
 
         cal_conf = calibrate_strategy_confidence(
             parsed["confidence"],
@@ -1240,8 +1195,6 @@ def run_distillation(
         "subcalls_executed": subcalls_executed,
         "strategies_distilled": len(strategies),
         "strategies_persisted": persisted,
-        "provenance_rejected_count": len(provenance_rejected),
-        "provenance_rejected": provenance_rejected,
         "subcall_errors": subcall_errors,
         "strategies": [
             {

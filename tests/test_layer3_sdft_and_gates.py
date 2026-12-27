@@ -534,25 +534,34 @@ def test_masked_analytic_kl_math_and_layer3_security_ast_invariants():
     # Backward-compatibility check (review findings #6 & #7):
     # Legacy configs (phase31..phase314) that omit anchor_rollout_source / anchor_prompt_set MUST
     # default to "student" and "v1_12" (12 prompts); phase315 keeps v1_12 + base_cached; phase316 uses v2_24 + base_cached.
-    from omegaconf import OmegaConf
+    try:
+        from omegaconf import OmegaConf
+
+        def _load_yaml_cfg(path: Path) -> dict:
+            return OmegaConf.load(path)
+    except ModuleNotFoundError:
+        import yaml
+
+        def _load_yaml_cfg(path: Path) -> dict:
+            return yaml.safe_load(path.read_text(encoding="utf-8"))
 
     conf_dir = ROOT / "neural_controller" / "layer3" / "conf" / "method"
-    cfg_314 = OmegaConf.load(conf_dir / "phase314_qwen3_8b_anchor1.yaml")
+    cfg_314 = _load_yaml_cfg(conf_dir / "phase314_qwen3_8b_anchor1.yaml")
     assert str(cfg_314.get("anchor_rollout_source", "student")) == "student"
     assert str(cfg_314.get("anchor_prompt_set", "v1_12")) == "v1_12"
     assert len(resolve_anchor_kl_prompts(str(cfg_314.get("anchor_prompt_set", "v1_12")))) == 12
 
-    cfg_315 = OmegaConf.load(conf_dir / "phase315_qwen3_8b_base_anchor.yaml")
+    cfg_315 = _load_yaml_cfg(conf_dir / "phase315_qwen3_8b_base_anchor.yaml")
     assert str(cfg_315.get("anchor_rollout_source", "student")) == "base_cached"
     assert str(cfg_315.get("anchor_prompt_set", "v1_12")) == "v1_12"
     assert len(resolve_anchor_kl_prompts(str(cfg_315.get("anchor_prompt_set", "v1_12")))) == 12
 
-    cfg_316 = OmegaConf.load(conf_dir / "phase316_qwen3_8b_weighted_anchor.yaml")
+    cfg_316 = _load_yaml_cfg(conf_dir / "phase316_qwen3_8b_weighted_anchor.yaml")
     assert str(cfg_316.get("anchor_rollout_source", "student")) == "base_cached"
     assert str(cfg_316.get("anchor_prompt_set", "v1_12")) == "v2_24"
     assert len(resolve_anchor_kl_prompts(str(cfg_316.get("anchor_prompt_set", "v1_12")))) == 24
-    assert float(cfg_316.arm1_anchor_kl_weight) == 2.5
-    assert float(cfg_316.arm2_anchor_kl_weight) == 4.0
+    assert float(cfg_316["arm1_anchor_kl_weight"]) == 2.5
+    assert float(cfg_316["arm2_anchor_kl_weight"]) == 4.0
 
     # Verify run_single_arm defaults match backward-compatible student / v1_12
     import inspect
@@ -596,7 +605,9 @@ def test_masked_analytic_kl_math_and_layer3_security_ast_invariants():
 
 
 def test_run_from_config_preserves_legacy_student_anchor_and_prompt_set(tmp_path, monkeypatch):
-    from hydra import compose, initialize_config_dir
+    hydra = pytest.importorskip("hydra")
+    compose = hydra.compose
+    initialize_config_dir = hydra.initialize_config_dir
     import neural_controller.layer3.train_mlx_hydra as mod
 
     ds_dir = tmp_path / "ds"

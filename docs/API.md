@@ -56,7 +56,7 @@ Search for entities via FTS5 observation content and name/type matching with aut
 | scope | string | No | null | Optional project scope filter (`memory_scope`) |
 
 #### `semantic_recall`
-Fused retrieval combining Qdrant dense embeddings (local-first `embed_with_fallback`) and FTS5 lexical search via Reciprocal Rank Fusion (`k=60`), with curated/auto-type weights, optional temporal overlap boosting (`text2date`), post-gate Layer 1 OWM reranking, opt-in SystemOne `deep_rerank`, Ring-0 Woodbury Log-Det diversification + Epistemic Facility Location token-budget selection (`ring0_selector.py`), Layer 2 top-1 distilled strategy lookup, and Living Pages hits.
+Fused retrieval combining Qdrant dense embeddings (local-first `embed_with_fallback`) and FTS5 lexical search via Reciprocal Rank Fusion (`k=60`), with curated/auto-type weights, optional temporal overlap boosting (`text2date`), post-gate Layer 1 OWM reranking, opt-in SystemOne `deep_rerank`, Layer 2 top-1 distilled strategy lookup, and Living Pages hits.
 
 **Parameters:**
 | Name | Type | Required | Default | Description |
@@ -67,9 +67,6 @@ Fused retrieval combining Qdrant dense embeddings (local-first `embed_with_fallb
 | scope | string | No | null | Optional project scope filter |
 | include_superseded | boolean | No | false | Include superseded/expired entities (marked in output) |
 | deep_rerank | boolean | No | false | Opt-in single-pass SystemOne neural reranking (fail-soft) |
-| token_budget | integer | No | null | Optional Ring-0 Facility Location token budget (e.g. 640) |
-| zero_inject_threshold | number | No | null | Optional Stage-1 epistemic abstention floor on calibrated `[0, 1]` similarity (falls back to `MEMORY_ZERO_INJECT_TAU_GATE`, default `0.0`) |
-| diversify | boolean | No | true | Enable Ring-0 Woodbury Log-Det diversification when candidate pool exceeds `limit` |
 
 #### `hybrid_recall`
 Explicit Reciprocal Rank Fusion (`k=60`) over `search_nodes` (lexical) and dense `semantic_recall_json`. Reports `mode: "hybrid"` only when both legs answer, and explicitly marks `degraded` when falling back to one leg.
