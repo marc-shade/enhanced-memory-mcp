@@ -337,7 +337,7 @@ def counters(conn: sqlite3.Connection) -> Dict[str, int]:
 
 
 def trust_lock_enabled() -> bool:
-    return os.environ.get(TRUST_LOCK_ENV, "1").strip().lower() not in (
+    return os.environ.get(TRUST_LOCK_ENV, "0").strip().lower() not in (
         "0", "false", "no", "off",
     )
 

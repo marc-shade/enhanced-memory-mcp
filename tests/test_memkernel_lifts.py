@@ -274,10 +274,20 @@ def test_fused_recall_wires_ring0_diversification_budget_and_zero_inject(
     monkeypatch.setattr(svt, "semantic_recall_json", fake_dense)
     monkeypatch.setenv("ENHANCED_MEMORY_NEURAL_MCP_RERANK", "0")
 
-    # 1. Diversify pool of 5 down to limit=2: must include beta-1 instead of 2 alpha clones!
-    out_div = json.loads(
+    # 0. Default diversify=False preserves exact RRF ordering without dropping top hits.
+    out_def = json.loads(
         asyncio.run(
             svt.fused_recall_json(db, "bridge qdrant vacuum", limit=2, search_nodes_fn=fake_lex)
+        )
+    )
+    assert [r["name"] for r in out_def["results"]] == ["alpha-1", "alpha-2"]
+
+    # 1. Opt-in diversify=True: pool of 5 down to limit=2 includes beta-1 instead of 2 alpha clones.
+    out_div = json.loads(
+        asyncio.run(
+            svt.fused_recall_json(
+                db, "bridge qdrant vacuum", limit=2, search_nodes_fn=fake_lex, diversify=True
+            )
         )
     )
     assert out_div["ring0_selection"]["logdet_applied"] is True
@@ -522,7 +532,8 @@ def test_rlm_distiller_and_living_pages_enforce_provenance_guards(
 # --------------------------------------------------------------------------- #
 
 
-def test_write_trust_lock_blocks_all_four_bypass_classes(tmp_path: Path) -> None:
+def test_write_trust_lock_blocks_all_four_bypass_classes(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("ENHANCED_MEMORY_TRUST_LOCK", "1")
     db_path = tmp_path / "trust.db"
     db = MemoryDatabase(db_path)
 
@@ -719,6 +730,14 @@ def test_loopback_http_guard_middleware_blocks_dns_rebinding_and_csrf(monkeypatc
         r_ok = client.post("/mcp", json=body, headers=base_headers)
         assert r_ok.status_code == 200, r_ok.text
 
+        # 1b. Node.js fetch (official Node MCP SDK) emits Sec-Fetch-Mode: cors without Origin/Sec-Fetch-Site -> 200 OK.
+        r_node = client.post(
+            "/mcp",
+            json=body,
+            headers={**base_headers, "Sec-Fetch-Mode": "cors", "User-Agent": "node"},
+        )
+        assert r_node.status_code == 200, r_node.text
+
         # 2. DNS rebinding (foreign Host header) -> 403 Forbidden.
         r_host = client.post(
             "/mcp",
@@ -773,6 +792,7 @@ def test_loopback_http_guard_middleware_blocks_dns_rebinding_and_csrf(monkeypatc
 
 
 def test_server_supersede_refuses_lower_trust_override(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("ENHANCED_MEMORY_TRUST_LOCK", "1")
     import atommem.tools as atom_tools
     import server
 

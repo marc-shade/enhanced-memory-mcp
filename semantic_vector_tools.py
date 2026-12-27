@@ -491,7 +491,7 @@ async def fused_recall_json(
     deep_rerank: bool = False,
     token_budget: int | None = None,
     zero_inject_threshold: float | None = None,
-    diversify: bool = True,
+    diversify: bool = False,
 ) -> str:
     """Dense + lexical retrieval fused by RRF, with a curated-type prior and
     validity filtering. Degrades to whichever path works and says so.
@@ -776,12 +776,11 @@ def register_semantic_vector_tools(app, db_path, search_nodes_fn=None):
         deep_rerank: bool = False,
         token_budget: int | None = None,
         zero_inject_threshold: float | None = None,
-        diversify: bool = True,
+        diversify: bool = False,
     ) -> str:
         """Memory recall by meaning AND wording: dense vector search fused with
-        lexical (FTS5) search by Reciprocal Rank Fusion (k=60), followed by
-        Ring-0 Woodbury Log-Det diversification and optional Epistemic Facility
-        Location token-budget selection.
+        lexical (FTS5) search by Reciprocal Rank Fusion (k=60), with optional
+        opt-in diversification (`diversify=True`) and token-budget selection.
 
         Dense half: the query is embedded with the cluster embedding model
         (embeddinggemma, 768d; local ollama first, then the LAN host) and matched

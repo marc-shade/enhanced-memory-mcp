@@ -66,6 +66,8 @@ os.environ["ENHANCED_MEMORY_DIR"] = str(_SESSION_MEMORY_DIR)
 os.environ["ENHANCED_MEMORY_DB_PATH"] = str(_SESSION_MEMORY_DIR / "memory.db")
 os.environ["MEMORY_DIR"] = str(_SESSION_MEMORY_DIR)
 os.environ["MEMORY_DB_PATH"] = str(_SESSION_MEMORY_DIR / "memory.db")
+# Keep tests away from any live local Qdrant vector store (localhost:6333).
+os.environ["MEMORY_QDRANT_URL"] = "http://127.0.0.1:1"
 
 
 def pytest_configure(config):

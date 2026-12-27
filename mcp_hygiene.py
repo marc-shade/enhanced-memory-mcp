@@ -318,9 +318,11 @@ def validate_loopback_http_headers(
 
     - Requires a valid loopback `Host` header (`127.0.0.1`, `localhost`, `[::1]`)
       whose port (if present) matches `expected_port`.
-    - Rejects browser-originated headers (`Origin`, `Referer`, `Sec-Fetch-Site`,
-      `Sec-Fetch-Mode`) by default so malicious web pages cannot drive local MCP
-      endpoints over loopback. Setting `allow_browser_origins=True` permits
+    - Rejects browser-originated headers (`Origin`, `Referer`, `Sec-Fetch-Site`)
+      by default so malicious web pages cannot drive local MCP endpoints over
+      loopback, while permitting non-browser HTTP clients such as Node.js
+      `fetch` (which emits `Sec-Fetch-Mode` automatically without `Origin` or
+      `Sec-Fetch-Site`). Setting `allow_browser_origins=True` permits
       explicitly loopback `Origin` headers while still blocking cross-site requests.
     """
     norm: dict[str, str] = {}
@@ -328,7 +330,7 @@ def validate_loopback_http_headers(
         lk = str(k).strip().lower()
         if lk in norm:
             # Duplicate security-sensitive headers fail closed.
-            if lk in ("host", "origin", "referer", "sec-fetch-site", "sec-fetch-mode"):
+            if lk in ("host", "origin", "referer", "sec-fetch-site"):
                 return False, f"duplicate_{lk}_header"
         norm[lk] = str(v).strip()
 
@@ -340,7 +342,6 @@ def validate_loopback_http_headers(
         return False, f"forbidden_port:{port}"
 
     sec_fetch_site = norm.get("sec-fetch-site", "").lower()
-    sec_fetch_mode = norm.get("sec-fetch-mode", "").lower()
     origin = norm.get("origin", "")
     referer = norm.get("referer", "")
 
@@ -351,8 +352,6 @@ def validate_loopback_http_headers(
             return False, "browser_referer_forbidden"
         if sec_fetch_site:
             return False, f"browser_sec_fetch_site_forbidden:{sec_fetch_site[:32]}"
-        if sec_fetch_mode:
-            return False, f"browser_sec_fetch_mode_forbidden:{sec_fetch_mode[:32]}"
     else:
         if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
             return False, f"cross_site_forbidden:{sec_fetch_site[:32]}"
