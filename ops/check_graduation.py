@@ -22,8 +22,12 @@ Safety invariants:
   cross-session repeats surface while repeated bullets from one session do not.
 - Never executes code or interpolates text/paths stored in SQLite.
 - Marking a check `status='verified'` fails closed unless:
-    1. `signature_key` maps to a supported rule in `GRADUATION_RULES` whose
-       trusted deterministic check exists inside `repo_root`,
+    1. `signature_key` is listed verbatim in `exact_signature_keys` for a
+       supported rule in `GRADUATION_RULES` whose trusted deterministic check
+       exists inside `repo_root` (no substring or regex matching across keys).
+       Built-in rules cover static checks over the shipping source code of the
+       `enhanced-memory-mcp` package only, NOT shell commands run by agents or
+       unrelated runtime SQL/bash/LLM errors.
     2. `check_graduation.py` ITSELF measures BOTH the failing run on that rule's
        fixed fault fixture (`red_exit_code != 0`, expected fault detected) AND
        the passing run on the real repository (`green_exit_code == 0`),
@@ -57,9 +61,11 @@ STRENGTH_LEVELS: dict[int, str] = {
 
 VALID_STATUSES: frozenset[str] = frozenset({"proposed", "verified", "retired"})
 
-# Trusted rule registry binding each supported recurring failure class to:
+# Trusted rule registry binding each supported shipping-package failure class to:
 # - its checked-in deterministic check (`check_path` + `pytest_node`),
-# - signature patterns that the check actually covers,
+# - exact `signature_key` values that the check genuinely covers (NO pattern or
+#   substring search across arbitrary keys; every built-in rule inspects shipping
+#   source files of the `enhanced-memory-mcp` package, never agent shell commands),
 # - a fixed fault fixture (`fault_filename` + `fault_content`) used to measure
 #   the real RED exit code before running GREEN against `repo_root`.
 # Zero lesson text or database paths ever enter argv or the fault fixture.
@@ -69,9 +75,8 @@ GRADUATION_RULES: dict[str, dict[str, Any]] = {
         "pytest_node": "test_shipping_modules_pass_graduated_static_hygiene_checks",
         "fault_key": "bare_python3_subproc",
         "strength_level": 3,
-        "signature_patterns": (
-            re.compile(r"(?i)(?:^|:)python_env:.*python3"),
-            re.compile(r"(?i)bare[_:/-]+python3"),
+        "exact_signature_keys": frozenset(
+            {"enhanced_memory_shipping:bare_python3_subproc"}
         ),
         "fault_filename": "injected_bare_python3.py",
         "fault_content": (
@@ -80,16 +85,15 @@ GRADUATION_RULES: dict[str, dict[str, Any]] = {
             "    cmd = ['python3', 'ops/dream_distill.py']\n"
             "    return subprocess.run(cmd, shell=False)\n"
         ),
-        "description": "Rejects bare python3 subprocess calls in shipping modules",
+        "description": "Rejects bare python3 subprocess calls in shipping modules of the memory package",
     },
     "shell_true_subproc": {
         "check_path": "tests/test_static_hygiene_checks.py",
         "pytest_node": "test_shipping_modules_pass_graduated_static_hygiene_checks",
         "fault_key": "shell_true",
         "strength_level": 2,
-        "signature_patterns": (
-            re.compile(r"(?i)shell[_:= -]*true"),
-            re.compile(r"(?i)subprocess.*shell"),
+        "exact_signature_keys": frozenset(
+            {"enhanced_memory_shipping:shell_true_subproc"}
         ),
         "fault_filename": "injected_shell_true.py",
         "fault_content": (
@@ -97,44 +101,43 @@ GRADUATION_RULES: dict[str, dict[str, Any]] = {
             "def run_bad():\n"
             "    return subprocess.run('echo unsafe', shell=True)\n"
         ),
-        "description": "Rejects shell=True subprocess calls in shipping modules",
+        "description": "Rejects shell=True subprocess calls in shipping modules of the memory package",
     },
     "retired_ssdraid0_path": {
         "check_path": "tests/test_static_hygiene_checks.py",
         "pytest_node": "test_shipping_modules_pass_graduated_static_hygiene_checks",
         "fault_key": "retired_ssdraid0_path",
         "strength_level": 2,
-        "signature_patterns": (
-            re.compile(r"(?i)ssdraid0"),
+        "exact_signature_keys": frozenset(
+            {"enhanced_memory_shipping:retired_ssdraid0_path"}
         ),
         "fault_filename": "injected_ssdraid0.py",
         "fault_content": "LEGACY_PATH = '/Volumes/" + "SSDRAID0/agentic-system/memory.db'\n",
-        "description": "Rejects retired /Volumes/" + "SSDRAID0 path references in shipping modules",
+        "description": "Rejects retired /Volumes/" + "SSDRAID0 path references in shipping modules of the memory package",
     },
     "python_syntax_error": {
         "check_path": "tests/test_static_hygiene_checks.py",
         "pytest_node": "test_shipping_modules_pass_graduated_static_hygiene_checks",
         "fault_key": "syntax_error",
         "strength_level": 2,
-        "signature_patterns": (
-            re.compile(r"(?i)syntax[_:/ -]*error"),
+        "exact_signature_keys": frozenset(
+            {"enhanced_memory_shipping:python_syntax_error"}
         ),
         "fault_filename": "injected_syntax_error.py",
         "fault_content": "def broken(:\n    pass\n",
-        "description": "Rejects unparseable Python syntax in shipping modules",
+        "description": "Rejects unparseable Python syntax in shipping modules of the memory package",
     },
     "invalid_json_config": {
         "check_path": "tests/test_static_hygiene_checks.py",
         "pytest_node": "test_shipping_modules_pass_graduated_static_hygiene_checks",
         "fault_key": "invalid_json",
         "strength_level": 2,
-        "signature_patterns": (
-            re.compile(r"(?i)invalid[_:/ -]*json"),
-            re.compile(r"(?i)json[_:/ -]*parse"),
+        "exact_signature_keys": frozenset(
+            {"enhanced_memory_shipping:invalid_json_config"}
         ),
         "fault_filename": "injected_broken.json",
         "fault_content": "{not valid json\n",
-        "description": "Rejects malformed JSON configuration files in shipping modules",
+        "description": "Rejects malformed JSON configuration files in shipping modules of the memory package",
     },
 }
 
@@ -605,15 +608,18 @@ def match_graduation_rule(
     signature_key: str,
     rules: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> str | None:
-    """Return the trusted rule_id covering `signature_key`, or None if unsupported."""
+    """Return the trusted rule_id whose `exact_signature_keys` contains `signature_key`, or None.
+
+    Built-in rules cover static checks over the shipping code of the memory
+    package only, not commands run by agents. Matching is exact-key equality.
+    """
     sig = (signature_key or "").strip()
     if not sig:
         return None
     reg = rules if rules is not None else GRADUATION_RULES
     for rule_id, spec in reg.items():
-        for pat in spec.get("signature_patterns") or ():
-            if pat.search(sig):
-                return rule_id
+        if sig in (spec.get("exact_signature_keys") or ()):
+            return rule_id
     return None
 
 

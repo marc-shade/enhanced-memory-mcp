@@ -29,6 +29,7 @@ set, not a guarantee.
 import asyncio
 import json
 import logging
+import sqlite3
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
@@ -85,6 +86,99 @@ async def _invoke_path_safely(path_fn: PathFn, query: str, pool: int) -> PathRes
     return names, None, detail
 
 
+def _load_visible_names(
+    db_path: str | Path,
+    names: list[str],
+    *,
+    include_superseded: bool = False,
+) -> set[str]:
+    """Return candidate entity names currently visible in SQLite (fail closed).
+
+    Excludes entities that are missing (deleted), archived (`archived_at IS NOT NULL`),
+    in hidden tiers (`archive`, `quarantine`), or superseded (unless
+    `include_superseded=True`). Uses static SQL only. If the database is a
+    MemRL-only utility fixture lacking an `entities` table altogether (while
+    having `entity_q_utility`), leaves candidate names unfiltered.
+    """
+    if not names:
+        return set()
+    unique_names = list(dict.fromkeys(names))
+    ro_uri = f"{Path(db_path).expanduser().resolve().as_uri()}?mode=ro"
+    con = sqlite3.connect(ro_uri, uri=True, timeout=1.0)
+    try:
+        have = {col[1].lower() for col in con.execute("PRAGMA table_xinfo(entities)")}
+        if not have:
+            tables = {
+                str(r[0])
+                for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            if not tables or "entity_q_utility" in tables:
+                return set(unique_names)
+            raise sqlite3.OperationalError("entities table missing")
+        if "name" not in have:
+            raise sqlite3.OperationalError("entities table missing name column")
+        has_archived = "archived_at" in have
+        has_tier = "tier" in have
+        has_sup = "superseded_by" in have
+
+        if has_archived and has_tier and (include_superseded or has_sup):
+            sql = (
+                "SELECT name FROM entities "
+                "WHERE name IN (SELECT value FROM json_each(?)) "
+                "AND archived_at IS NULL "
+                "AND COALESCE(tier, '') NOT IN ('archive', 'quarantine')"
+                if include_superseded
+                else "SELECT name FROM entities "
+                "WHERE name IN (SELECT value FROM json_each(?)) "
+                "AND archived_at IS NULL "
+                "AND superseded_by IS NULL "
+                "AND COALESCE(tier, '') NOT IN ('archive', 'quarantine')"
+            )
+            visible: set[str] = set()
+            for i in range(0, len(unique_names), 500):
+                chunk_json = json.dumps(unique_names[i : i + 500])
+                for (name,) in con.execute(sql, (chunk_json,)):
+                    visible.add(str(name))
+            return visible
+
+        existing: set[str] = set()
+        hidden: set[str] = set()
+        for i in range(0, len(unique_names), 500):
+            chunk_json = json.dumps(unique_names[i : i + 500])
+            for (name,) in con.execute(
+                "SELECT name FROM entities WHERE name IN (SELECT value FROM json_each(?))",
+                (chunk_json,),
+            ):
+                existing.add(str(name))
+            if has_archived:
+                for (name,) in con.execute(
+                    "SELECT name FROM entities "
+                    "WHERE name IN (SELECT value FROM json_each(?)) "
+                    "AND archived_at IS NOT NULL",
+                    (chunk_json,),
+                ):
+                    hidden.add(str(name))
+            if has_tier:
+                for (name,) in con.execute(
+                    "SELECT name FROM entities "
+                    "WHERE name IN (SELECT value FROM json_each(?)) "
+                    "AND COALESCE(tier, '') IN ('archive', 'quarantine')",
+                    (chunk_json,),
+                ):
+                    hidden.add(str(name))
+            if not include_superseded and has_sup:
+                for (name,) in con.execute(
+                    "SELECT name FROM entities "
+                    "WHERE name IN (SELECT value FROM json_each(?)) "
+                    "AND superseded_by IS NOT NULL",
+                    (chunk_json,),
+                ):
+                    hidden.add(str(name))
+        return existing - hidden
+    finally:
+        con.close()
+
+
 async def hybrid_search(
     query: str,
     limit: int,
@@ -99,8 +193,9 @@ async def hybrid_search(
     domain: Optional[str] = None,
     memrl_lambda: Optional[float] = None,
     sim_threshold: Optional[float] = None,
+    include_superseded: bool = False,
 ) -> dict[str, Any]:
-    """Run both paths concurrently, fuse, and report which paths actually contributed.
+    """Run both paths concurrently, fuse, recheck SQLite visibility when db_path is given, and report which paths actually contributed.
 
     When `use_memrl` is True (or `use_memrl is None` and
     `ENHANCED_MEMORY_MEMRL_PHASE_B=1`) and `db_path` is provided, applies
@@ -148,6 +243,23 @@ async def hybrid_search(
     ) and db_path is not None
 
     fused_all = rrf_fuse(rankings, k=k)
+    if db_path is not None and fused_all:
+        try:
+            visible = await asyncio.to_thread(
+                _load_visible_names,
+                db_path,
+                [name for name, _ in fused_all],
+                include_superseded=include_superseded,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            return {
+                "query": query,
+                "error": f"visibility check failed: {type(exc).__name__}: {exc}",
+                "results": [],
+            }
+        fused_all = [(name, sc) for name, sc in fused_all if name in visible]
 
     def _build_items(pairs: list[tuple[str, float]], *, include_dense_score: bool) -> list[dict[str, Any]]:
         built: list[dict[str, Any]] = []
@@ -254,6 +366,8 @@ def make_lexical_path(
             for r in rows:
                 if not isinstance(r, dict):
                     return [], f"invalid lexical result item: {type(r).__name__}", {}
+                if (r.get("tier") or "") in ("archive", "quarantine"):
+                    continue
                 n = r.get("name")
                 if n:
                     names.append(n)

@@ -63,6 +63,9 @@ def _seed_db(db_path: Path) -> None:
         ) VALUES
             ('python_env:python3', 'python_env', 'Bare python3 crashes', 'python3 on 3.9',
              'Use explicit project venv', 'Calling bare python3', 24, 0.30, 0.75, 1),
+            ('enhanced_memory_shipping:bare_python3_subproc', 'python_env',
+             'Shipping module calls bare python3', 'subprocess bare python3 in package',
+             'Use sys.executable in shipping code', 'subprocess.run(["python3", ...])', 14, 0.40, 0.80, 1),
             ('sql:b608_fstring', 'security', 'SQL f-string B608 violation', 'f-string in execute()',
              'Use static parameterized SQL', 'String interpolation in SQL', 8, 0.50, 0.85, 1),
             ('low_support:oneoff', 'ops', 'Single transient glitch', 'timeout',
@@ -211,13 +214,13 @@ def test_register_and_graduate_measure_real_red_green_and_reject_unsupported_or_
             repo_root=ROOT,
         )
 
-    # 3. Supported lesson paired with a mismatched check path MUST be refused.
+    # 3. Supported exact key paired with a mismatched check path MUST be refused.
     with pytest.raises(ValueError, match="mismatched check_path"):
         cg.register_graduated_check(
             db_path,
-            signature_key="python_env:python3",
+            signature_key="enhanced_memory_shipping:bare_python3_subproc",
             source_kind="distilled_strategy",
-            source_refs=["distilled_strategies:1"],
+            source_refs=["distilled_strategies:2"],
             strength_level=3,
             check_path="ops/verify_feature_map.py",
             status="verified",
@@ -236,7 +239,9 @@ def test_register_and_graduate_measure_real_red_green_and_reject_unsupported_or_
             "pytest_node": "test_always_green",
             "fault_key": "bare_python3_subproc",
             "strength_level": 3,
-            "signature_patterns": (cg.re.compile(r"python_env:python3"),),
+            "exact_signature_keys": frozenset(
+                {"enhanced_memory_shipping:bare_python3_subproc"}
+            ),
             "fault_filename": "bad.py",
             "fault_content": "import subprocess\nsubprocess.run(['python3', 'x.py'])\n",
             "description": "Always passes",
@@ -245,9 +250,9 @@ def test_register_and_graduate_measure_real_red_green_and_reject_unsupported_or_
     with pytest.raises(RuntimeError, match="did NOT fail red"):
         cg.register_graduated_check(
             db_path,
-            signature_key="python_env:python3",
+            signature_key="enhanced_memory_shipping:bare_python3_subproc",
             source_kind="distilled_strategy",
-            source_refs=["distilled_strategies:1"],
+            source_refs=["distilled_strategies:2"],
             strength_level=3,
             check_path="tests/test_always_pass.py",
             status="verified",
@@ -259,9 +264,9 @@ def test_register_and_graduate_measure_real_red_green_and_reject_unsupported_or_
     with pytest.raises(ValueError, match="prose_retired"):
         cg.register_graduated_check(
             db_path,
-            signature_key="python_env:python3",
+            signature_key="enhanced_memory_shipping:bare_python3_subproc",
             source_kind="distilled_strategy",
-            source_refs=["distilled_strategies:1"],
+            source_refs=["distilled_strategies:2"],
             strength_level=3,
             check_path="tests/test_static_hygiene_checks.py",
             status="proposed",
@@ -276,13 +281,21 @@ def test_register_and_graduate_measure_real_red_green_and_reject_unsupported_or_
     assert listed_after_prop["sql:b608_fstring"]["status"] == "proposed"
     assert listed_after_prop["sql:b608_fstring"]["prose_retired"] is False
 
-    # 7. Explicit production graduation CLI graduates supported python_env:python3 via real measured red + green.
+    # 7. Explicit production graduation CLI graduates supported exact key via real measured red + green.
     rc_grad = cg.main(
-        ["--db", str(db_path), "--graduate", "python_env:python3", "--retire-prose", "--repo-root", str(ROOT)]
+        [
+            "--db",
+            str(db_path),
+            "--graduate",
+            "enhanced_memory_shipping:bare_python3_subproc",
+            "--retire-prose",
+            "--repo-root",
+            str(ROOT),
+        ]
     )
     assert rc_grad == 0
     listed = {r["signature_key"]: r for r in cg.list_graduated_checks(db_path)}
-    rec = listed["python_env:python3"]
+    rec = listed["enhanced_memory_shipping:bare_python3_subproc"]
     assert rec["status"] == "verified"
     assert rec["prose_retired"] is True
     proof_obj = cg.json.loads(rec["falsification_proof"])
@@ -293,6 +306,71 @@ def test_register_and_graduate_measure_real_red_green_and_reject_unsupported_or_
 
     after_scan = cg.scan_graduation_candidates(db_path, min_support=5)
     remaining = {c["signature_key"] for c in after_scan["candidates"]}
-    assert "python_env:python3" not in remaining
+    assert "enhanced_memory_shipping:bare_python3_subproc" not in remaining
+    assert "python_env:python3" in remaining
     assert "sql:b608_fstring" in remaining
     assert after_scan["distilled_strategies_already_verified"] == 1
+
+
+def test_exact_signature_key_matching_rejects_agent_commands_and_lookalike_keys(
+    tmp_path: Path,
+) -> None:
+    """Blocker #1: rules match only exact shipping-package keys; agent-shell and lookalike keys stay proposed."""
+    db_path = tmp_path / "grad_exact.db"
+    _seed_db(db_path)
+
+    live_agent_keys = (
+        "python_env:python3",
+        "python_env:python3 -b",
+        "python_env:python3 -i",
+        "python_env:python3.13",
+        "python_env:python3.13 -i",
+        "python_env:python3.15",
+    )
+    lookalike_keys = (
+        "sql:syntax_error_near",
+        "bash:syntax error near unexpected token",
+        "llm:invalid_json_reply",
+        "api:json_parse_model_output",
+        "subprocess:shell_quoting",
+    )
+    all_rejected = live_agent_keys + lookalike_keys
+
+    con = sqlite3.connect(str(db_path))
+    for key in all_rejected:
+        if key == "python_env:python3":
+            continue
+        con.execute(
+            """
+            INSERT INTO distilled_strategies (
+                signature_key, domain, title, trigger_pattern, strategy_text,
+                anti_pattern, support_count, recovery_rate, confidence, active
+            ) VALUES (?, 'ops', 'Unrelated agent/runtime failure', 'shell', 'fix', 'anti', 10, 0.5, 0.8, 1)
+            """,
+            (key,),
+        )
+    con.commit()
+    con.close()
+
+    for key in all_rejected:
+        assert cg.match_graduation_rule(key) is None, f"key {key!r} must not match any shipping-code rule"
+        assert (
+            cg.main(
+                ["--db", str(db_path), "--graduate", key, "--retire-prose", "--repo-root", str(ROOT)]
+            )
+            == 1
+        )
+        assert (
+            cg.main(["--db", str(db_path), "--graduate", key, "--repo-root", str(ROOT)]) == 0
+        )
+
+    listed = {r["signature_key"]: r for r in cg.list_graduated_checks(db_path)}
+    for key in all_rejected:
+        assert listed[key]["status"] == "proposed"
+        assert listed[key]["prose_retired"] is False
+
+    # Confirm an exact shipping-package key still matches and graduates cleanly.
+    assert (
+        cg.match_graduation_rule("enhanced_memory_shipping:bare_python3_subproc")
+        == "bare_python3_subproc"
+    )

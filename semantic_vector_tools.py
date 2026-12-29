@@ -27,13 +27,32 @@ import re
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 logger = logging.getLogger("enhanced-memory")
 
+
+class _SearchCancelled(BaseException):
+    """Internal signal raised in worker threads when the awaiting search is cancelled."""
+
+
+def _check_cancelled(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise _SearchCancelled()
+
+
+@dataclass
+class _ClientEntry:
+    client: object
+    active_uses: int = 0
+    retired: bool = False
+
+
 _QDRANT_CACHE_LOCK = threading.Lock()
-_QDRANT_CLIENTS: dict[tuple[type, str], object] = {}
+_QDRANT_CLIENTS: dict[tuple[type, str], _ClientEntry] = {}
 # Cache entry: (monotonic_ts, generation, frozenset[int] | None).
 # None means the collection exceeded MEMORY_QDRANT_INDEXED_IDS_MAX_CACHE.
 _INDEXED_IDS_CACHE: dict[
@@ -48,7 +67,7 @@ class _InflightScan:
     event: threading.Event = field(default_factory=threading.Event)
     result: frozenset[int] | None = None
     error: Exception | None = None
-    done: bool = False
+    owner_cancelled: bool = False
 
 
 _INDEXED_IDS_INFLIGHT: dict[tuple[type, str, str], _InflightScan] = {}
@@ -102,14 +121,18 @@ def _close_client_safely(client: object) -> None:
 
 def _clear_qdrant_caches() -> None:
     """Reset cached Qdrant clients and indexed point ID sets (for tests or reloads)."""
+    to_close: list[object] = []
     with _QDRANT_CACHE_LOCK:
-        retired = list(_QDRANT_CLIENTS.values())
+        for entry in _QDRANT_CLIENTS.values():
+            entry.retired = True
+            if entry.active_uses == 0:
+                to_close.append(entry.client)
         _QDRANT_CLIENTS.clear()
         _INDEXED_IDS_CACHE.clear()
         for key in set(_INDEXED_IDS_GENERATION) | set(_INDEXED_IDS_INFLIGHT):
             _INDEXED_IDS_GENERATION[key] = _INDEXED_IDS_GENERATION.get(key, 0) + 1
         _INDEXED_IDS_INFLIGHT.clear()
-    for client in retired:
+    for client in to_close:
         _close_client_safely(client)
 
 
@@ -117,15 +140,26 @@ def _evict_qdrant_client(
     qdrant_cls,
     url: str,
     *,
-    expected_client: object | None = None,
-) -> None:
-    """Invalidate a cached Qdrant client and every indexed-ID snapshot for that endpoint."""
+    expected_entry: _ClientEntry | None = None,
+    preserve_scan: tuple[tuple[type, str, str], _InflightScan] | None = None,
+) -> bool:
+    """Invalidate a cached Qdrant client and endpoint snapshots if `expected_entry` still owns it.
+
+    Returns True if eviction occurred, or False if a replacement client already owns
+    the endpoint (preventing late failures from retired clients from wiping fresh state).
+    Closing the retired client is deferred until its final active borrower releases it.
+    """
     key = (qdrant_cls, url)
-    retired = None
+    client_to_close = None
     with _QDRANT_CACHE_LOCK:
         current = _QDRANT_CLIENTS.get(key)
-        if current is not None and (expected_client is None or current is expected_client):
-            retired = _QDRANT_CLIENTS.pop(key, None)
+        if expected_entry is not None and current is not expected_entry:
+            return False
+        if current is not None:
+            _QDRANT_CLIENTS.pop(key, None)
+            current.retired = True
+            if current.active_uses == 0:
+                client_to_close = current.client
         cache_keys = [
             ck
             for ck in (
@@ -137,20 +171,41 @@ def _evict_qdrant_client(
         ]
         for ck in cache_keys:
             _INDEXED_IDS_CACHE.pop(ck, None)
-            _INDEXED_IDS_INFLIGHT.pop(ck, None)
-            _INDEXED_IDS_GENERATION[ck] = _INDEXED_IDS_GENERATION.get(ck, 0) + 1
-    if retired is not None:
-        _close_client_safely(retired)
+            new_gen = _INDEXED_IDS_GENERATION.get(ck, 0) + 1
+            _INDEXED_IDS_GENERATION[ck] = new_gen
+            if (
+                preserve_scan is not None
+                and ck == preserve_scan[0]
+                and _INDEXED_IDS_INFLIGHT.get(ck) is preserve_scan[1]
+            ):
+                preserve_scan[1].generation = new_gen
+            else:
+                _INDEXED_IDS_INFLIGHT.pop(ck, None)
+    if client_to_close is not None:
+        _close_client_safely(client_to_close)
+    return True
 
 
-def _get_qdrant_client(qdrant_cls, url: str):
+@contextmanager
+def _borrow_qdrant_client(qdrant_cls, url: str):
+    """Lease the cached Qdrant client entry, deferring close on retirement until last borrower exits."""
     key = (qdrant_cls, url)
     with _QDRANT_CACHE_LOCK:
-        client = _QDRANT_CLIENTS.get(key)
-        if client is None:
-            client = qdrant_cls(url=url)
-            _QDRANT_CLIENTS[key] = client
-        return client
+        entry = _QDRANT_CLIENTS.get(key)
+        if entry is None:
+            entry = _ClientEntry(client=qdrant_cls(url=url))
+            _QDRANT_CLIENTS[key] = entry
+        entry.active_uses += 1
+    try:
+        yield entry
+    finally:
+        client_to_close = None
+        with _QDRANT_CACHE_LOCK:
+            entry.active_uses -= 1
+            if entry.retired and entry.active_uses == 0:
+                client_to_close = entry.client
+        if client_to_close is not None:
+            _close_client_safely(client_to_close)
 
 
 def _scroll_indexed_ids_bounded(
@@ -158,45 +213,76 @@ def _scroll_indexed_ids_bounded(
     url: str,
     collection: str,
     max_cache: int,
+    *,
+    active_scan: tuple[tuple[type, str, str], _InflightScan] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> frozenset[int] | None:
     """Scroll up to `max_cache` point IDs from Qdrant with one client-recovery retry."""
     if max_cache <= 0:
         return None
 
     for attempt in range(2):
-        client = _get_qdrant_client(qdrant_cls, url)
-        ids: set[int] = set()
-        offset = None
-        page_size = min(10000, max_cache + 1)
-        try:
-            while True:
-                kwargs = {
-                    "collection_name": collection,
-                    "limit": page_size,
-                    "with_payload": False,
-                    "with_vectors": False,
-                }
-                if offset is not None:
-                    kwargs["offset"] = offset
-                pts, next_offset = client.scroll(**kwargs)
-                for p in pts:
-                    ids.add(int(p.id))
-                    if len(ids) > max_cache:
-                        logger.warning(
-                            "semantic_recall: collection %s exceeds %d indexed-ID cache cap; "
-                            "falling back to progressive post-filtering",
-                            collection,
-                            max_cache,
-                        )
-                        return None
-                if next_offset is None or not pts:
-                    break
-                offset = next_offset
-            return frozenset(ids)
-        except Exception:
-            _evict_qdrant_client(qdrant_cls, url, expected_client=client)
-            if attempt == 1:
-                raise
+        _check_cancelled(cancel_event)
+        with _borrow_qdrant_client(qdrant_cls, url) as entry:
+            ids: set[int] = set()
+            offset = None
+            page_size = min(10000, max_cache + 1)
+            try:
+                while True:
+                    _check_cancelled(cancel_event)
+                    kwargs = {
+                        "collection_name": collection,
+                        "limit": page_size,
+                        "with_payload": False,
+                        "with_vectors": False,
+                    }
+                    if offset is not None:
+                        kwargs["offset"] = offset
+                    pts, next_offset = entry.client.scroll(**kwargs)
+                    _check_cancelled(cancel_event)
+                    for p in pts:
+                        ids.add(int(p.id))
+                        if len(ids) > max_cache:
+                            logger.warning(
+                                "semantic_recall: collection %s exceeds %d indexed-ID cache cap; "
+                                "falling back to progressive post-filtering",
+                                collection,
+                                max_cache,
+                            )
+                            return None
+                    if next_offset is None or not pts:
+                        break
+                    offset = next_offset
+                return frozenset(ids)
+            except Exception:
+                preserve = active_scan if attempt == 0 else None
+                evicted = _evict_qdrant_client(
+                    qdrant_cls,
+                    url,
+                    expected_entry=entry,
+                    preserve_scan=preserve,
+                )
+                if attempt == 1:
+                    raise
+                _check_cancelled(cancel_event)
+                # If another thread already evicted `entry` while our attempt 0 was
+                # failing, reuse a freshly cached snapshot or re-bind our active scan
+                # to a fresh generation before attempt 1 so coalescing and caching work.
+                if active_scan is not None and not evicted:
+                    ck, scan = active_scan
+                    with _QDRANT_CACHE_LOCK:
+                        cached = _INDEXED_IDS_CACHE.get(ck)
+                        if (
+                            cached is not None
+                            and cached[1] > scan.generation
+                            and (time.monotonic() - cached[0]) < _indexed_ids_ttl_s()
+                        ):
+                            return cached[2]
+                        if _INDEXED_IDS_INFLIGHT.get(ck) is None:
+                            new_gen = _INDEXED_IDS_GENERATION.get(ck, 0) + 1
+                            _INDEXED_IDS_GENERATION[ck] = new_gen
+                            scan.generation = new_gen
+                            _INDEXED_IDS_INFLIGHT[ck] = scan
     return None
 
 
@@ -206,12 +292,14 @@ def _get_indexed_ids(
     collection: str,
     *,
     force_refresh: bool = False,
+    cancel_event: threading.Event | None = None,
 ) -> frozenset[int] | None:
     """Return cached Qdrant point IDs for `collection`, coalescing concurrent misses.
 
     Returns `None` if the collection exceeds `MEMORY_QDRANT_INDEXED_IDS_MAX_CACHE`,
     signaling the caller to use progressive post-filtering rather than unbounded RAM.
     """
+    _check_cancelled(cancel_event)
     ttl = _indexed_ids_ttl_s()
     max_cache = _indexed_ids_max_cache()
     if max_cache <= 0:
@@ -219,9 +307,12 @@ def _get_indexed_ids(
 
     key = (qdrant_cls, url, collection)
     if ttl <= 0.0:
-        return _scroll_indexed_ids_bounded(qdrant_cls, url, collection, max_cache)
+        return _scroll_indexed_ids_bounded(
+            qdrant_cls, url, collection, max_cache, cancel_event=cancel_event
+        )
 
     while True:
+        _check_cancelled(cancel_event)
         now = time.monotonic()
         scan: _InflightScan | None = None
         is_owner = False
@@ -247,8 +338,16 @@ def _get_indexed_ids(
                 is_owner = True
 
         if not is_owner:
-            assert scan is not None
-            scan.event.wait()
+            if scan is None:
+                raise RuntimeError("inflight scan unexpectedly missing")
+            if cancel_event is None:
+                scan.event.wait()
+            else:
+                while not scan.event.wait(timeout=0.05):
+                    _check_cancelled(cancel_event)
+                _check_cancelled(cancel_event)
+            if scan.owner_cancelled:
+                continue
             if scan.error is not None:
                 raise scan.error
             with _QDRANT_CACHE_LOCK:
@@ -257,15 +356,29 @@ def _get_indexed_ids(
                     return cached[2]
             return scan.result
 
-        assert scan is not None
+        if scan is None:
+            raise RuntimeError("inflight scan unexpectedly missing")
         try:
-            result = _scroll_indexed_ids_bounded(qdrant_cls, url, collection, max_cache)
+            result = _scroll_indexed_ids_bounded(
+                qdrant_cls,
+                url,
+                collection,
+                max_cache,
+                active_scan=(key, scan),
+                cancel_event=cancel_event,
+            )
+        except _SearchCancelled:
+            with _QDRANT_CACHE_LOCK:
+                if _INDEXED_IDS_INFLIGHT.get(key) is scan:
+                    _INDEXED_IDS_INFLIGHT.pop(key, None)
+                scan.owner_cancelled = True
+                scan.event.set()
+            raise
         except Exception as exc:
             with _QDRANT_CACHE_LOCK:
                 if _INDEXED_IDS_INFLIGHT.get(key) is scan:
                     _INDEXED_IDS_INFLIGHT.pop(key, None)
                 scan.error = exc
-                scan.done = True
                 scan.event.set()
             raise
 
@@ -282,7 +395,6 @@ def _get_indexed_ids(
                     scan.result = cached[2]
                 else:
                     scan.result = result
-            scan.done = True
             scan.event.set()
         return scan.result
 
@@ -359,8 +471,11 @@ def _load_live_among_ids(
     db_path,
     candidate_ids: list[int],
     include_superseded: bool,
+    *,
+    cancel_event: threading.Event | None = None,
 ) -> set[int]:
     """Re-verify candidate point IDs against live SQLite visibility; raises on DB failure."""
+    _check_cancelled(cancel_event)
     if not candidate_ids:
         return set()
     unique_ids = list(dict.fromkeys(int(i) for i in candidate_ids))
@@ -383,6 +498,7 @@ def _load_live_among_ids(
     con = _ro_sqlite_connect(db_path)
     try:
         for i in range(0, len(unique_ids), 500):
+            _check_cancelled(cancel_event)
             chunk = unique_ids[i : i + 500]
             for row in con.execute(sql, (json.dumps(chunk),)):
                 live.add(int(row[0]))
@@ -428,6 +544,7 @@ async def semantic_recall_json(
     `include_superseded=True` stops excluding superseded entities (archived and
     quarantined ones stay excluded); only entities still present in the index can
     be returned, since the indexer evicts superseded points."""
+    cancel_event = threading.Event()
     try:
         from embedding_providers import embed_with_fallback
         from local_semantic_recall import (
@@ -460,6 +577,7 @@ async def semantic_recall_json(
         )
 
         def _build_qfilter(sup_set: set[int], *, force_refresh: bool = False):
+            _check_cancelled(cancel_event)
             local_conds = []
             local_must_not = []
             server_excluded = True
@@ -478,6 +596,7 @@ async def semantic_recall_json(
                         QDRANT,
                         collection,
                         force_refresh=force_refresh,
+                        cancel_event=cancel_event,
                     )
                     if indexed is not None:
                         sup_list = [i for i in sup_set if i in indexed]
@@ -521,25 +640,31 @@ async def semantic_recall_json(
             cur_qf = qf
             cur_se = current_server_excluded
             for attempt in range(2):
-                client = _get_qdrant_client(QdrantClient, QDRANT)
-                try:
-                    pts = client.query_points(
-                        collection,
-                        query=qv_vec,
-                        limit=fetch_limit,
-                        query_filter=cur_qf,
-                    ).points
-                    return pts, cur_qf, cur_se
-                except Exception:
-                    _evict_qdrant_client(QdrantClient, QDRANT, expected_client=client)
-                    if attempt == 1:
-                        raise
-                    cur_qf, cur_se = _build_qfilter(cur_sup, force_refresh=False)
+                _check_cancelled(cancel_event)
+                with _borrow_qdrant_client(QdrantClient, QDRANT) as entry:
+                    try:
+                        pts = entry.client.query_points(
+                            collection,
+                            query=qv_vec,
+                            limit=fetch_limit,
+                            query_filter=cur_qf,
+                        ).points
+                        _check_cancelled(cancel_event)
+                        return pts, cur_qf, cur_se
+                    except Exception:
+                        _evict_qdrant_client(
+                            QdrantClient, QDRANT, expected_entry=entry
+                        )
+                        if attempt == 1:
+                            raise
+                        _check_cancelled(cancel_event)
+                        cur_qf, cur_se = _build_qfilter(cur_sup, force_refresh=False)
             return [], cur_qf, cur_se
 
         def _query_qdrant(qv_vec):
+            _check_cancelled(cancel_event)
             if limit <= 0:
-                return []
+                return [], False
 
             effective_sup = set(suppressed_set)
             qf, server_excluded = _build_qfilter(effective_sup, force_refresh=False)
@@ -552,27 +677,33 @@ async def semantic_recall_json(
             live_hits = []
 
             for _ in range(_MAX_REFILL_ROUNDS):
+                _check_cancelled(cancel_event)
                 raw_hits, qf, server_excluded = _query_points_with_recovery(
                     qv_vec, fetch_limit, qf, server_excluded, effective_sup
                 )
+                _check_cancelled(cancel_event)
                 if not raw_hits:
-                    return []
+                    return [], False
 
                 # Always re-verify returned IDs against CURRENT SQLite visibility
                 # (catches mid-flight archive/quarantine/supersede/delete).
                 live_ids = _load_live_among_ids(
-                    db_path, [int(h.id) for h in raw_hits], include_superseded
+                    db_path,
+                    [int(h.id) for h in raw_hits],
+                    include_superseded,
+                    cancel_event=cancel_event,
                 )
+                _check_cancelled(cancel_event)
                 live_hits = [h for h in raw_hits if int(h.id) in live_ids]
 
                 if len(live_hits) >= limit:
-                    return live_hits[:limit]
+                    return live_hits[:limit], False
 
                 exhausted = len(raw_hits) < fetch_limit
                 dropped_any = len(live_hits) < len(raw_hits)
 
                 if not dropped_any or exhausted:
-                    return live_hits
+                    return live_hits, False
 
                 # At least one hit was hidden/stale; record newly discovered hidden IDs.
                 for h in raw_hits:
@@ -592,13 +723,13 @@ async def semantic_recall_json(
                     continue
 
                 if fetch_limit >= max_window:
-                    return live_hits
+                    return live_hits, True
                 fetch_limit = min(max_window, max(fetch_limit * 2, limit * 4))
 
-            return live_hits
+            return live_hits, True
 
         qv = outcome.vectors[0]
-        hits = await asyncio.to_thread(_query_qdrant, qv)
+        hits, truncated = await asyncio.to_thread(_query_qdrant, qv)
         # Fail-closed ACL scoping for scoped viewers (Phase D, 2026-08-05).
         can_view = _make_can_view(db_path) if viewer_agent else None
         results = [
@@ -627,16 +758,23 @@ async def semantic_recall_json(
             )
         except Exception:
             pass
-        return json.dumps(
-            {
-                "query": query,
-                "count": len(results),
-                "confidence": round(top_score, 4),
-                "low_confidence": low_confidence,
-                "embedder": outcome.backend,
-                "results": results,
-            }
-        )
+        payload = {
+            "query": query,
+            "count": len(results),
+            "confidence": round(top_score, 4),
+            "low_confidence": low_confidence,
+            "embedder": outcome.backend,
+            "results": results,
+        }
+        if truncated:
+            payload["truncated"] = True
+            payload["truncation_reason"] = "refill_limit_reached"
+        return json.dumps(payload)
+    except asyncio.CancelledError:
+        cancel_event.set()
+        raise
+    except _SearchCancelled:
+        raise asyncio.CancelledError()
     except Exception as e:
         logger.warning(f"semantic_recall failed: {type(e).__name__}: {e}")
         return json.dumps(
@@ -769,6 +907,62 @@ def _validity_by_name(db_path, names: list[str]) -> dict[str, dict]:
     return out
 
 
+def _load_hidden_names_by_visibility(db_path, names: list[str]) -> set[str]:
+    """Return candidate names that are currently archived, quarantined, archive-tier, or deleted.
+
+    Preserves schema-compat with minimal databases that lack `archived_at` and `tier`:
+    checks whichever columns exist, and when both exist (every production schema), also
+    excludes names deleted mid-flight. Raises on SQLite I/O or lock errors (fail closed).
+    """
+    if not names:
+        return set()
+    unique_names = list(dict.fromkeys(names))
+    con = _ro_sqlite_connect(db_path)
+    try:
+        have = {col[1].lower() for col in con.execute("PRAGMA table_xinfo(entities)")}
+        if not have:
+            return set()
+        has_archived = "archived_at" in have
+        has_tier = "tier" in have
+        if not has_archived and not has_tier:
+            return set()
+        if has_archived and has_tier:
+            live: set[str] = set()
+            sql = (
+                "SELECT name FROM entities "
+                "WHERE name IN (SELECT value FROM json_each(?)) "
+                "AND archived_at IS NULL "
+                "AND COALESCE(tier, '') NOT IN ('archive', 'quarantine')"
+            )
+            for i in range(0, len(unique_names), 500):
+                chunk_json = json.dumps(unique_names[i : i + 500])
+                for (name,) in con.execute(sql, (chunk_json,)):
+                    live.add(str(name))
+            return {n for n in unique_names if n not in live}
+        hidden: set[str] = set()
+        for i in range(0, len(unique_names), 500):
+            chunk_json = json.dumps(unique_names[i : i + 500])
+            if has_archived:
+                for (name,) in con.execute(
+                    "SELECT name FROM entities "
+                    "WHERE name IN (SELECT value FROM json_each(?)) "
+                    "AND archived_at IS NOT NULL",
+                    (chunk_json,),
+                ):
+                    hidden.add(str(name))
+            if has_tier:
+                for (name,) in con.execute(
+                    "SELECT name FROM entities "
+                    "WHERE name IN (SELECT value FROM json_each(?)) "
+                    "AND COALESCE(tier, '') IN ('archive', 'quarantine')",
+                    (chunk_json,),
+                ):
+                    hidden.add(str(name))
+        return hidden
+    finally:
+        con.close()
+
+
 async def fused_recall_json(
     db_path,
     query: str,
@@ -797,14 +991,20 @@ async def fused_recall_json(
         make_lexical_path,
     )
 
-    seen: dict[str, str] = {}
+    seen: dict[str, Any] = {}
 
     async def _dense(q, n, v, s):
         raw = await semantic_recall_json(
             db_path, q, n, v, s, include_superseded=include_superseded
         )
         try:
-            seen["embedder"] = json.loads(raw).get("embedder", "")
+            parsed = json.loads(raw)
+            seen["embedder"] = parsed.get("embedder", "")
+            if parsed.get("truncated"):
+                seen["truncated"] = True
+                seen["truncation_reason"] = parsed.get(
+                    "truncation_reason", "refill_limit_reached"
+                )
         except Exception:
             pass
         return raw
@@ -833,6 +1033,29 @@ async def fused_recall_json(
         )
 
     rows = fused["results"]
+    hidden_dropped = 0
+    if rows:
+        try:
+            hidden_names = await asyncio.to_thread(
+                _load_hidden_names_by_visibility, db_path, [r["name"] for r in rows]
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("semantic_recall: post-fusion visibility check failed (%s)", exc)
+            return json.dumps(
+                {
+                    "query": query,
+                    "error": f"visibility check failed: {type(exc).__name__}: {exc}",
+                    "mode": "failed",
+                    "results": [],
+                }
+            )
+        if hidden_names:
+            visible_rows = [r for r in rows if r["name"] not in hidden_names]
+            hidden_dropped = len(rows) - len(visible_rows)
+            rows = visible_rows
+
     try:
         validity = _validity_by_name(db_path, [r["name"] for r in rows])
     except Exception as exc:
@@ -863,7 +1086,7 @@ async def fused_recall_json(
         temporal_ranges = []
         temporal_boost = 0.0
 
-    kept, excluded = [], 0
+    kept, excluded = [], hidden_dropped
     for rank, r in enumerate(rows):
         v = validity.get(r["name"], {})
         invalid = v.get("superseded_by") is not None or v.get("expired")
@@ -1010,6 +1233,11 @@ async def fused_recall_json(
         out["temporal_ranges"] = temporal_ranges
     if seen.get("embedder"):
         out["embedder"] = seen["embedder"]
+    if seen.get("truncated"):
+        out["truncated"] = True
+        out["truncation_reason"] = seen.get(
+            "truncation_reason", "refill_limit_reached"
+        )
     if fused.get("degraded"):
         out["degraded"] = fused["degraded"]
     return json.dumps(out)

@@ -1030,13 +1030,12 @@ class MemoryDatabase:
             # Parenthesize the OR so the AND filter binds to the whole match,
             # not just the entity_type branch (SQL AND > OR precedence).
             #
-            # QUARANTINE (added 2026-07-26): the benchmark-fixture-pollution
+            # QUARANTINE & ARCHIVE TIERS: the benchmark-fixture-pollution
             # incident (2026-07-24) moved 1,351 fabricated "user facts" to
-            # tier='quarantine', but never set archived_at on them, so they
-            # still passed every visibility filter here and were returned by
-            # search. That went unnoticed only because search itself was broken
-            # by the pickle decode bug; repairing search would have re-exposed
-            # them. Quarantine now means quarantined.
+            # tier='quarantine' without setting archived_at; rows can also sit
+            # in tier='archive' with archived_at IS NULL. Exclude both tiers in
+            # every SQL branch before LIMIT so lexical recall agrees with dense
+            # recall and never admits hidden tiers.
             #
             # Built with an explicit table prefix rather than a string replace:
             # the FTS branch aliases entities as `e`, and the previous
@@ -1117,7 +1116,7 @@ class MemoryDatabase:
                             JOIN entities e ON e.id = sub.eid
                             WHERE e.archived_at IS NULL
                               AND e.superseded_by IS NULL
-                              AND (e.tier IS NULL OR e.tier != 'quarantine')
+                              AND COALESCE(e.tier, '') NOT IN ('archive', 'quarantine')
                               AND EXISTS (
                                   SELECT 1 FROM memory_scope ms
                                   WHERE ms.entity_name = e.name AND ms.scope = :scope
@@ -1162,7 +1161,7 @@ class MemoryDatabase:
                             JOIN entities e ON e.id = sub.eid
                             WHERE e.archived_at IS NULL
                               AND e.superseded_by IS NULL
-                              AND (e.tier IS NULL OR e.tier != 'quarantine')
+                              AND COALESCE(e.tier, '') NOT IN ('archive', 'quarantine')
                               AND EXISTS (
                                   SELECT 1 FROM memory_scope ms
                                   WHERE ms.entity_name = e.name AND ms.scope = :scope
@@ -1189,7 +1188,7 @@ class MemoryDatabase:
                             JOIN entities e ON e.id = sub.eid
                             WHERE e.archived_at IS NULL
                               AND e.superseded_by IS NULL
-                              AND (e.tier IS NULL OR e.tier != 'quarantine')
+                              AND COALESCE(e.tier, '') NOT IN ('archive', 'quarantine')
                               AND (
                                   EXISTS (
                                       SELECT 1 FROM entity_visibility ev
@@ -1229,7 +1228,7 @@ class MemoryDatabase:
                         JOIN entities e ON e.id = sub.eid
                         WHERE e.archived_at IS NULL
                           AND e.superseded_by IS NULL
-                          AND (e.tier IS NULL OR e.tier != 'quarantine')
+                          AND COALESCE(e.tier, '') NOT IN ('archive', 'quarantine')
                         ORDER BY sub.rank
                         LIMIT :limit
                         """,
@@ -1251,7 +1250,7 @@ class MemoryDatabase:
                         ) sub
                         JOIN entities e ON e.id = sub.eid
                         WHERE e.archived_at IS NULL
-                          AND (e.tier IS NULL OR e.tier != 'quarantine')
+                          AND COALESCE(e.tier, '') NOT IN ('archive', 'quarantine')
                         ORDER BY sub.rank
                         """,
                         (fts_q,),
@@ -1271,7 +1270,7 @@ class MemoryDatabase:
                         ) sub
                         JOIN entities e ON e.id = sub.eid
                         WHERE e.superseded_by IS NULL
-                          AND (e.tier IS NULL OR e.tier != 'quarantine')
+                          AND COALESCE(e.tier, '') NOT IN ('archive', 'quarantine')
                         ORDER BY sub.rank
                         """,
                         (fts_q,),
@@ -1290,7 +1289,7 @@ class MemoryDatabase:
                             GROUP BY o.entity_id
                         ) sub
                         JOIN entities e ON e.id = sub.eid
-                        WHERE (e.tier IS NULL OR e.tier != 'quarantine')
+                        WHERE COALESCE(e.tier, '') NOT IN ('archive', 'quarantine')
                         ORDER BY sub.rank
                         """,
                         (fts_q,),
@@ -1309,7 +1308,7 @@ class MemoryDatabase:
                             WHERE name = :q
                               AND archived_at IS NULL
                               AND superseded_by IS NULL
-                              AND (tier IS NULL OR tier != 'quarantine')
+                              AND COALESCE(tier, '') NOT IN ('archive', 'quarantine')
                               AND EXISTS (
                                   SELECT 1 FROM memory_scope ms
                                   WHERE ms.entity_name = entities.name AND ms.scope = :scope
@@ -1344,7 +1343,7 @@ class MemoryDatabase:
                             WHERE name = :q
                               AND archived_at IS NULL
                               AND superseded_by IS NULL
-                              AND (tier IS NULL OR tier != 'quarantine')
+                              AND COALESCE(tier, '') NOT IN ('archive', 'quarantine')
                               AND EXISTS (
                                   SELECT 1 FROM memory_scope ms
                                   WHERE ms.entity_name = entities.name AND ms.scope = :scope
@@ -1361,7 +1360,7 @@ class MemoryDatabase:
                             WHERE name = :q
                               AND archived_at IS NULL
                               AND superseded_by IS NULL
-                              AND (tier IS NULL OR tier != 'quarantine')
+                              AND COALESCE(tier, '') NOT IN ('archive', 'quarantine')
                               AND (
                                   EXISTS (
                                       SELECT 1 FROM entity_visibility ev
@@ -1391,7 +1390,7 @@ class MemoryDatabase:
                         WHERE name = :q
                           AND archived_at IS NULL
                           AND superseded_by IS NULL
-                          AND (tier IS NULL OR tier != 'quarantine')
+                          AND COALESCE(tier, '') NOT IN ('archive', 'quarantine')
                         """,
                         params,
                     ).fetchone()
@@ -1402,7 +1401,7 @@ class MemoryDatabase:
                                access_count, created_at, last_accessed, tier, 0 AS rank
                         FROM entities
                         WHERE name = ? AND archived_at IS NULL
-                          AND (tier IS NULL OR tier != 'quarantine')
+                          AND COALESCE(tier, '') NOT IN ('archive', 'quarantine')
                         """,
                         (query,),
                     ).fetchall()
@@ -1413,7 +1412,7 @@ class MemoryDatabase:
                                access_count, created_at, last_accessed, tier, 0 AS rank
                         FROM entities
                         WHERE name = ? AND superseded_by IS NULL
-                          AND (tier IS NULL OR tier != 'quarantine')
+                          AND COALESCE(tier, '') NOT IN ('archive', 'quarantine')
                         """,
                         (query,),
                     ).fetchall()
@@ -1423,7 +1422,7 @@ class MemoryDatabase:
                         SELECT id, name, entity_type, compressed_data, compression_ratio,
                                access_count, created_at, last_accessed, tier, 0 AS rank
                         FROM entities
-                        WHERE name = ? AND (tier IS NULL OR tier != 'quarantine')
+                        WHERE name = ? AND COALESCE(tier, '') NOT IN ('archive', 'quarantine')
                         """,
                         (query,),
                     ).fetchall()
@@ -1448,7 +1447,7 @@ class MemoryDatabase:
                             WHERE (name LIKE :like_q OR entity_type LIKE :like_q)
                               AND archived_at IS NULL
                               AND superseded_by IS NULL
-                              AND (tier IS NULL OR tier != 'quarantine')
+                              AND COALESCE(tier, '') NOT IN ('archive', 'quarantine')
                               AND EXISTS (
                                   SELECT 1 FROM memory_scope ms
                                   WHERE ms.entity_name = entities.name AND ms.scope = :scope
@@ -1485,7 +1484,7 @@ class MemoryDatabase:
                             WHERE (name LIKE :like_q OR entity_type LIKE :like_q)
                               AND archived_at IS NULL
                               AND superseded_by IS NULL
-                              AND (tier IS NULL OR tier != 'quarantine')
+                              AND COALESCE(tier, '') NOT IN ('archive', 'quarantine')
                               AND EXISTS (
                                   SELECT 1 FROM memory_scope ms
                                   WHERE ms.entity_name = entities.name AND ms.scope = :scope
@@ -1504,7 +1503,7 @@ class MemoryDatabase:
                             WHERE (name LIKE :like_q OR entity_type LIKE :like_q)
                               AND archived_at IS NULL
                               AND superseded_by IS NULL
-                              AND (tier IS NULL OR tier != 'quarantine')
+                              AND COALESCE(tier, '') NOT IN ('archive', 'quarantine')
                               AND (
                                   EXISTS (
                                       SELECT 1 FROM entity_visibility ev
@@ -1536,7 +1535,7 @@ class MemoryDatabase:
                         WHERE (name LIKE :like_q OR entity_type LIKE :like_q)
                           AND archived_at IS NULL
                           AND superseded_by IS NULL
-                          AND (tier IS NULL OR tier != 'quarantine')
+                          AND COALESCE(tier, '') NOT IN ('archive', 'quarantine')
                         ORDER BY access_count DESC, last_accessed DESC
                         LIMIT :limit
                         """,
@@ -1550,7 +1549,7 @@ class MemoryDatabase:
                         FROM entities
                         WHERE (name LIKE ? OR entity_type LIKE ?)
                           AND archived_at IS NULL
-                          AND (tier IS NULL OR tier != 'quarantine')
+                          AND COALESCE(tier, '') NOT IN ('archive', 'quarantine')
                         ORDER BY access_count DESC, last_accessed DESC
                         """,
                         (like_q, like_q),
@@ -1563,7 +1562,7 @@ class MemoryDatabase:
                         FROM entities
                         WHERE (name LIKE ? OR entity_type LIKE ?)
                           AND superseded_by IS NULL
-                          AND (tier IS NULL OR tier != 'quarantine')
+                          AND COALESCE(tier, '') NOT IN ('archive', 'quarantine')
                         ORDER BY access_count DESC, last_accessed DESC
                         """,
                         (like_q, like_q),
@@ -1575,7 +1574,7 @@ class MemoryDatabase:
                                access_count, created_at, last_accessed, tier, 0 AS rank
                         FROM entities
                         WHERE (name LIKE ? OR entity_type LIKE ?)
-                          AND (tier IS NULL OR tier != 'quarantine')
+                          AND COALESCE(tier, '') NOT IN ('archive', 'quarantine')
                         ORDER BY access_count DESC, last_accessed DESC
                         """,
                         (like_q, like_q),

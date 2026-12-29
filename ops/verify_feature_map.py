@@ -749,12 +749,12 @@ def _proof_check_graduation_falsification_gate(ctx: dict[str, Any]) -> dict[str,
             """,
             [
                 (
-                    "python_env:bare_python3",
+                    "enhanced_memory_shipping:bare_python3_subproc",
                     "python_env",
-                    "Bare python3 failure",
-                    "python3 fails on 3.9",
-                    "Use explicit project venv interpreter",
-                    "Calling bare python3",
+                    "Bare python3 in shipping module",
+                    "subprocess bare python3 in package",
+                    "Use sys.executable in shipping code",
+                    "Calling bare python3 in subprocess",
                     12,
                     0.25,
                     0.8,
@@ -795,12 +795,12 @@ def _proof_check_graduation_falsification_gate(ctx: dict[str, Any]) -> dict[str,
     except ValueError:
         refused_unsupported = True
 
-    # 2. Mismatched check file for a supported lesson MUST be refused.
+    # 2. Mismatched check file for a supported exact key MUST be refused.
     refused_mismatched = False
     try:
         cg.register_graduated_check(
             db_path,
-            signature_key="python_env:bare_python3",
+            signature_key="enhanced_memory_shipping:bare_python3_subproc",
             source_kind="distilled_strategy",
             source_refs=["distilled_strategies:1"],
             strength_level=3,
@@ -815,13 +815,18 @@ def _proof_check_graduation_falsification_gate(ctx: dict[str, Any]) -> dict[str,
     prop = cg.graduate_candidate(db_path, "sql:b608_fstring", retire_prose=False, repo_root=root)
 
     # 4. Production graduation path measures real red + green runs itself (zero caller-claimed exit codes).
-    grad = cg.graduate_candidate(db_path, "python_env:bare_python3", retire_prose=True, repo_root=root)
+    grad = cg.graduate_candidate(
+        db_path,
+        "enhanced_memory_shipping:bare_python3_subproc",
+        retire_prose=True,
+        repo_root=root,
+    )
     measured = grad.get("measured_red_green") or {}
     scan2 = cg.scan_graduation_candidates(db_path, min_support=5)
     sigs2 = {c["signature_key"] for c in scan2["candidates"]}
 
     passed = bool(
-        "python_env:bare_python3" in sigs1
+        "enhanced_memory_shipping:bare_python3_subproc" in sigs1
         and refused_unsupported
         and refused_mismatched
         and prop.get("status") == "proposed"
@@ -833,7 +838,7 @@ def _proof_check_graduation_falsification_gate(ctx: dict[str, Any]) -> dict[str,
         and measured.get("red_exit_code", 0) != 0
         and measured.get("fault_detected_on_red") is True
         and measured.get("green_exit_code") == 0
-        and "python_env:bare_python3" not in sigs2
+        and "enhanced_memory_shipping:bare_python3_subproc" not in sigs2
         and "sql:b608_fstring" in sigs2
     )
     return {
