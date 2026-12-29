@@ -22,10 +22,13 @@ Safety invariants:
   cross-session repeats surface while repeated bullets from one session do not.
 - Never executes code or interpolates text/paths stored in SQLite.
 - Marking a check `status='verified'` fails closed unless:
-    1. `check_path` resolves inside `repo_root` to an approved deterministic check,
-    2. structured `measured_proof` supplies non-zero `red_exit_code`, zero
-       `green_exit_code`, and a concrete `fault_injected` description (>= 12 chars),
-    3. when `verify_green=True` (default), executing the approved check exits 0.
+    1. `signature_key` maps to a supported rule in `GRADUATION_RULES` whose
+       trusted deterministic check exists inside `repo_root`,
+    2. `check_graduation.py` ITSELF measures BOTH the failing run on that rule's
+       fixed fault fixture (`red_exit_code != 0`, expected fault detected) AND
+       the passing run on the real repository (`green_exit_code == 0`),
+    3. caller-claimed exit codes are never accepted; unsupported lessons remain
+       `status='proposed'` and cannot retire prose.
 """
 
 from __future__ import annotations
@@ -38,6 +41,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -53,26 +57,94 @@ STRENGTH_LEVELS: dict[int, str] = {
 
 VALID_STATUSES: frozenset[str] = frozenset({"proposed", "verified", "retired"})
 
-# Allowlisted deterministic checks checked into enhanced-memory-mcp.
-# Paths are relative to repo_root; runner is strictly "pytest" or "script"
-# with zero lesson text or database paths interpolated into argv.
+# Trusted rule registry binding each supported recurring failure class to:
+# - its checked-in deterministic check (`check_path` + `pytest_node`),
+# - signature patterns that the check actually covers,
+# - a fixed fault fixture (`fault_filename` + `fault_content`) used to measure
+#   the real RED exit code before running GREEN against `repo_root`.
+# Zero lesson text or database paths ever enter argv or the fault fixture.
+GRADUATION_RULES: dict[str, dict[str, Any]] = {
+    "bare_python3_subproc": {
+        "check_path": "tests/test_static_hygiene_checks.py",
+        "pytest_node": "test_shipping_modules_pass_graduated_static_hygiene_checks",
+        "fault_key": "bare_python3_subproc",
+        "strength_level": 3,
+        "signature_patterns": (
+            re.compile(r"(?i)(?:^|:)python_env:.*python3"),
+            re.compile(r"(?i)bare[_:/-]+python3"),
+        ),
+        "fault_filename": "injected_bare_python3.py",
+        "fault_content": (
+            "import subprocess\n"
+            "def run_bad():\n"
+            "    cmd = ['python3', 'ops/dream_distill.py']\n"
+            "    return subprocess.run(cmd, shell=False)\n"
+        ),
+        "description": "Rejects bare python3 subprocess calls in shipping modules",
+    },
+    "shell_true_subproc": {
+        "check_path": "tests/test_static_hygiene_checks.py",
+        "pytest_node": "test_shipping_modules_pass_graduated_static_hygiene_checks",
+        "fault_key": "shell_true",
+        "strength_level": 2,
+        "signature_patterns": (
+            re.compile(r"(?i)shell[_:= -]*true"),
+            re.compile(r"(?i)subprocess.*shell"),
+        ),
+        "fault_filename": "injected_shell_true.py",
+        "fault_content": (
+            "import subprocess\n"
+            "def run_bad():\n"
+            "    return subprocess.run('echo unsafe', shell=True)\n"
+        ),
+        "description": "Rejects shell=True subprocess calls in shipping modules",
+    },
+    "retired_ssdraid0_path": {
+        "check_path": "tests/test_static_hygiene_checks.py",
+        "pytest_node": "test_shipping_modules_pass_graduated_static_hygiene_checks",
+        "fault_key": "retired_ssdraid0_path",
+        "strength_level": 2,
+        "signature_patterns": (
+            re.compile(r"(?i)ssdraid0"),
+        ),
+        "fault_filename": "injected_ssdraid0.py",
+        "fault_content": "LEGACY_PATH = '/Volumes/" + "SSDRAID0/agentic-system/memory.db'\n",
+        "description": "Rejects retired /Volumes/" + "SSDRAID0 path references in shipping modules",
+    },
+    "python_syntax_error": {
+        "check_path": "tests/test_static_hygiene_checks.py",
+        "pytest_node": "test_shipping_modules_pass_graduated_static_hygiene_checks",
+        "fault_key": "syntax_error",
+        "strength_level": 2,
+        "signature_patterns": (
+            re.compile(r"(?i)syntax[_:/ -]*error"),
+        ),
+        "fault_filename": "injected_syntax_error.py",
+        "fault_content": "def broken(:\n    pass\n",
+        "description": "Rejects unparseable Python syntax in shipping modules",
+    },
+    "invalid_json_config": {
+        "check_path": "tests/test_static_hygiene_checks.py",
+        "pytest_node": "test_shipping_modules_pass_graduated_static_hygiene_checks",
+        "fault_key": "invalid_json",
+        "strength_level": 2,
+        "signature_patterns": (
+            re.compile(r"(?i)invalid[_:/ -]*json"),
+            re.compile(r"(?i)json[_:/ -]*parse"),
+        ),
+        "fault_filename": "injected_broken.json",
+        "fault_content": "{not valid json\n",
+        "description": "Rejects malformed JSON configuration files in shipping modules",
+    },
+}
+
+# Backwards-compatible read-only view of approved check paths derived strictly from GRADUATION_RULES.
 APPROVED_CHECKS: dict[str, dict[str, str]] = {
-    "tests/test_static_hygiene_checks.py": {
+    rule["check_path"]: {
         "runner": "pytest",
-        "description": "AST static hygiene checks (syntax, JSON, shell=True, bare python3, retired paths)",
-    },
-    "tests/test_check_graduation.py": {
-        "runner": "pytest",
-        "description": "Rule-5 check graduation scanner and verification gate tests",
-    },
-    "tests/test_feature_map.py": {
-        "runner": "pytest",
-        "description": "FEATURE_MAP structural and user-proof tests",
-    },
-    "ops/verify_feature_map.py": {
-        "runner": "script",
-        "description": "FEATURE_MAP structural integrity verifier",
-    },
+        "description": str(rule["description"]),
+    }
+    for rule in GRADUATION_RULES.values()
 }
 
 _DDL_GRADUATED_CHECKS: tuple[str, ...] = (
@@ -529,97 +601,135 @@ def scan_graduation_candidates(
         conn.close()
 
 
-def _resolve_approved_check(
-    check_path: str,
+def match_graduation_rule(
+    signature_key: str,
+    rules: Mapping[str, Mapping[str, Any]] | None = None,
+) -> str | None:
+    """Return the trusted rule_id covering `signature_key`, or None if unsupported."""
+    sig = (signature_key or "").strip()
+    if not sig:
+        return None
+    reg = rules if rules is not None else GRADUATION_RULES
+    for rule_id, spec in reg.items():
+        for pat in spec.get("signature_patterns") or ():
+            if pat.search(sig):
+                return rule_id
+    return None
+
+
+def _resolve_rule_check(
+    rule: Mapping[str, Any],
     repo_root: Path,
-    approved_checks: Mapping[str, Mapping[str, str]],
+    requested_check_path: str | None = None,
 ) -> tuple[str, Path, str]:
-    """Resolve `check_path` against `repo_root` and require membership in `approved_checks`."""
-    raw = (check_path or "").strip()
-    if not raw:
-        raise ValueError("check_path must be non-empty")
-    p = Path(raw).expanduser()
-    resolved = (p if p.is_absolute() else (repo_root / p)).resolve()
+    """Resolve the rule's trusted check path inside `repo_root` and reject mismatched paths."""
+    expected_rel = str(rule["check_path"]).replace("\\", "/")
+    root_resolved = repo_root.resolve()
+    expected_abs = (root_resolved / expected_rel).resolve()
     try:
-        rel = str(resolved.relative_to(repo_root.resolve())).replace("\\", "/")
+        expected_abs.relative_to(root_resolved)
     except ValueError as exc:
-        raise ValueError(
-            f"Refusing check_path outside repo_root ({repo_root}): {check_path}"
-        ) from exc
-    if rel not in approved_checks:
-        raise ValueError(
-            f"Refusing unapproved check_path {rel!r}; approved checks: {sorted(approved_checks)}"
-        )
-    if not resolved.is_file():
+        raise ValueError(f"Rule check_path escapes repo_root ({root_resolved}): {expected_rel}") from exc
+
+    if requested_check_path is not None and requested_check_path.strip():
+        raw_p = Path(requested_check_path.strip()).expanduser()
+        req_abs = (raw_p if raw_p.is_absolute() else (root_resolved / raw_p)).resolve()
+        try:
+            req_rel = str(req_abs.relative_to(root_resolved)).replace("\\", "/")
+        except ValueError as exc:
+            raise ValueError(
+                f"Refusing check_path outside repo_root ({root_resolved}): {requested_check_path}"
+            ) from exc
+        if req_rel != expected_rel:
+            raise ValueError(
+                f"Refusing mismatched check_path {req_rel!r}; trusted rule requires {expected_rel!r}"
+            )
+
+    if not expected_abs.is_file():
         raise FileNotFoundError(
-            f"Refusing status='verified': approved check does not exist on disk: {resolved}"
+            f"Refusing status='verified': trusted check missing on disk: {expected_abs}"
         )
-    runner = str(approved_checks[rel].get("runner") or "pytest")
-    if runner not in ("pytest", "script"):
-        raise ValueError(f"Unsupported check runner {runner!r} for {rel}")
-    return rel, resolved, runner
+    pytest_node = str(rule.get("pytest_node") or "").strip()
+    return expected_rel, expected_abs, pytest_node
 
 
-def run_approved_check(
-    check_rel: str,
+def measure_rule_red_green(
+    rule_id: str,
     *,
     repo_root: Path | None = None,
-    approved_checks: Mapping[str, Mapping[str, str]] | None = None,
+    rules: Mapping[str, Mapping[str, Any]] | None = None,
     timeout_s: int = 30,
 ) -> dict[str, Any]:
-    """Execute one allowlisted deterministic check with fixed argv (zero DB/lesson input)."""
+    """Measure BOTH the failing run on the fixed fault fixture and the passing run on `repo_root`.
+
+    Uses fixed argv with zero lesson text or database paths interpolated.
+    """
+    reg = rules if rules is not None else GRADUATION_RULES
+    if rule_id not in reg:
+        raise ValueError(f"Unknown graduation rule_id {rule_id!r}; supported: {sorted(reg)}")
+    rule = reg[rule_id]
     root = (repo_root or resolve_default_repo_root()).resolve()
-    registry = approved_checks if approved_checks is not None else APPROVED_CHECKS
-    rel, abs_path, runner = _resolve_approved_check(check_rel, root, registry)
-    if runner == "pytest":
-        argv = [sys.executable, "-m", "pytest", "-q", str(abs_path)]
-    else:
-        argv = [sys.executable, str(abs_path)]
-    proc = subprocess.run(
+    rel_path, abs_path, pytest_node = _resolve_rule_check(rule, root)
+    fault_key = str(rule["fault_key"])
+    fault_filename = str(rule["fault_filename"])
+    fault_content = str(rule["fault_content"])
+
+    argv = [sys.executable, "-m", "pytest", "-q"]
+    if pytest_node:
+        argv.extend(["-k", pytest_node])
+    argv.append(str(abs_path))
+
+    # 1. Measured RED run on an isolated temporary directory containing ONLY the fixed fault fixture.
+    with tempfile.TemporaryDirectory(prefix="em_grad_red_") as td:
+        fault_dir = Path(td)
+        (fault_dir / fault_filename).write_text(fault_content, encoding="utf-8")
+        red_env = dict(os.environ)
+        red_env["EM_HYGIENE_SCAN_ROOT"] = str(fault_dir)
+        red_proc = subprocess.run(
+            argv,
+            cwd=str(root),
+            env=red_env,
+            capture_output=True,
+            text=True,
+            shell=False,
+            check=False,
+            timeout=int(timeout_s),
+        )
+        red_out = ((red_proc.stdout or "") + "\n" + (red_proc.stderr or "")).strip()
+        red_rc = int(red_proc.returncode)
+        fault_detected = (
+            red_rc != 0
+            and fault_key in red_out
+            and fault_filename in red_out
+        )
+
+    # 2. Measured GREEN run against the real shipping repository.
+    green_env = dict(os.environ)
+    green_env.pop("EM_HYGIENE_SCAN_ROOT", None)
+    green_proc = subprocess.run(
         argv,
         cwd=str(root),
+        env=green_env,
         capture_output=True,
         text=True,
         shell=False,
         check=False,
         timeout=int(timeout_s),
     )
-    return {
-        "check_path": rel,
-        "runner": runner,
-        "exit_code": int(proc.returncode),
-        "passed": proc.returncode == 0,
-        "output_tail": (proc.stdout or proc.stderr or "").strip()[-240:],
-    }
+    green_out = ((green_proc.stdout or "") + "\n" + (green_proc.stderr or "")).strip()
+    green_rc = int(green_proc.returncode)
 
-
-def _validate_measured_proof(measured_proof: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Require structured red-before-green evidence; reject prose-only or always-passing proofs."""
-    if not isinstance(measured_proof, Mapping):
-        raise ValueError(
-            "Refusing status='verified' without structured measured_proof "
-            "({'fault_injected': ..., 'red_exit_code': <non-zero>, 'green_exit_code': 0})"
-        )
-    fault = str(measured_proof.get("fault_injected") or "").strip()
-    if len(fault) < 12:
-        raise ValueError(
-            "Refusing status='verified': measured_proof['fault_injected'] must describe "
-            "the concrete injected fault (>= 12 chars)"
-        )
-    red_rc = measured_proof.get("red_exit_code")
-    green_rc = measured_proof.get("green_exit_code")
-    if isinstance(red_rc, bool) or not isinstance(red_rc, int) or red_rc == 0:
-        raise ValueError(
-            f"Refusing status='verified': check must fail red (non-zero int red_exit_code), got {red_rc!r}"
-        )
-    if isinstance(green_rc, bool) or not isinstance(green_rc, int) or green_rc != 0:
-        raise ValueError(
-            f"Refusing status='verified': check must pass green (green_exit_code == 0), got {green_rc!r}"
-        )
     return {
-        "fault_injected": fault,
+        "rule_id": rule_id,
+        "check_path": rel_path,
+        "fault_key": fault_key,
+        "fault_filename": fault_filename,
         "red_exit_code": red_rc,
+        "fault_detected_on_red": fault_detected,
         "green_exit_code": green_rc,
+        "passed": bool(fault_detected and green_rc == 0),
+        "red_output_tail": red_out[-240:],
+        "green_output_tail": green_out[-240:],
     }
 
 
@@ -631,13 +741,11 @@ def register_graduated_check(
     source_refs: list[str],
     strength_level: int,
     check_path: str,
-    falsification_proof: str = "",
-    measured_proof: Mapping[str, Any] | None = None,
     status: str = "proposed",
     prose_retired: bool = False,
     notes: str = "",
     repo_root: str | Path | None = None,
-    approved_checks: Mapping[str, Mapping[str, str]] | None = None,
+    rules: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Record a deterministic check that replaces or backs a recurring prose memory.
 
@@ -645,10 +753,13 @@ def register_graduated_check(
     - `strength_level` must be in `{1, 2, 3, 4, 5}`.
     - `status` must be in `{'proposed', 'verified', 'retired'}`.
     - `status='verified'` REQUIRES:
-        1. `check_path` inside `repo_root` and present in `approved_checks`,
-        2. structured `measured_proof` with non-zero `red_exit_code`, zero `green_exit_code`,
-           and concrete `fault_injected` (>= 12 chars) — plain prose strings are rejected,
-        3. live green execution (`exit_code == 0`) via `run_approved_check`.
+        1. `signature_key` matches a trusted rule in `GRADUATION_RULES`,
+        2. `check_path` matches that rule's checked-in check inside `repo_root`,
+        3. `measure_rule_red_green` ITSELF measures both a failing red run on the
+           fixed fault fixture (`red_exit_code != 0`, expected fault detected) AND
+           a passing green run on `repo_root` (`green_exit_code == 0`).
+      Caller-claimed exit codes or prose strings are NEVER accepted.
+    - Unsupported lessons must remain `status='proposed'` with `prose_retired=False`.
     - `prose_retired=True` is refused unless `status='verified'`.
     """
     sig = (signature_key or "").strip()
@@ -667,32 +778,46 @@ def register_graduated_check(
     if not cpath:
         raise ValueError("check_path must be non-empty")
 
-    root = (Path(repo_root).expanduser() if repo_root is not None else resolve_default_repo_root()).resolve()
-    registry = approved_checks if approved_checks is not None else APPROVED_CHECKS
-    stored_proof = (falsification_proof or "").strip()
-    green_run: dict[str, Any] | None = None
-
-    if st == "verified":
-        rel_path, _, _ = _resolve_approved_check(cpath, root, registry)
-        cpath = rel_path
-        validated = _validate_measured_proof(measured_proof)
-        green_run = run_approved_check(rel_path, repo_root=root, approved_checks=registry)
-        if not green_run["passed"]:
-            raise RuntimeError(
-                f"Refusing status='verified': live run of {rel_path} exited {green_run['exit_code']}"
-            )
-        proof_payload: dict[str, Any] = {
-            **validated,
-            "check_path": rel_path,
-            "live_green_verified": True,
-            "live_green_exit_code": green_run["exit_code"],
-        }
-        if stored_proof:
-            proof_payload["summary"] = stored_proof
-        stored_proof = json.dumps(proof_payload, sort_keys=True)
-
     if prose_retired and st != "verified":
         raise ValueError("Refusing prose_retired=True before check status is 'verified'")
+
+    root = (Path(repo_root).expanduser() if repo_root is not None else resolve_default_repo_root()).resolve()
+    reg = rules if rules is not None else GRADUATION_RULES
+    stored_proof = ""
+    measured: dict[str, Any] | None = None
+
+    if st == "verified":
+        rule_id = match_graduation_rule(sig, rules=reg)
+        if rule_id is None:
+            raise ValueError(
+                f"Refusing status='verified' for unsupported signature_key {sig!r}; "
+                "no trusted deterministic rule covers this lesson (keep status='proposed')"
+            )
+        rel_path, _, _ = _resolve_rule_check(reg[rule_id], root, requested_check_path=cpath)
+        cpath = rel_path
+        measured = measure_rule_red_green(rule_id, repo_root=root, rules=reg)
+        if not measured["fault_detected_on_red"]:
+            raise RuntimeError(
+                f"Refusing status='verified': check {rel_path} did NOT fail red on fixed fault "
+                f"{measured['fault_key']!r} (red_exit_code={measured['red_exit_code']})"
+            )
+        if measured["green_exit_code"] != 0:
+            raise RuntimeError(
+                f"Refusing status='verified': live green run of {rel_path} exited {measured['green_exit_code']}"
+            )
+        stored_proof = json.dumps(
+            {
+                "rule_id": measured["rule_id"],
+                "check_path": measured["check_path"],
+                "fault_key": measured["fault_key"],
+                "fault_filename": measured["fault_filename"],
+                "red_exit_code": measured["red_exit_code"],
+                "fault_detected_on_red": True,
+                "green_exit_code": measured["green_exit_code"],
+                "measured_by_runner": True,
+            },
+            sort_keys=True,
+        )
 
     now = datetime.now(timezone.utc).isoformat()
     check_id = "chk_" + hashlib.sha256(sig.encode("utf-8")).hexdigest()[:16]
@@ -749,9 +874,86 @@ def register_graduated_check(
         "check_path": cpath,
         "status": st,
         "prose_retired": bool(prose_retired),
-        "live_green_verified": bool(green_run and green_run["passed"]),
+        "measured_red_green": measured,
         "updated_at": now,
     }
+
+
+def graduate_candidate(
+    db_path: str | Path,
+    signature_key: str,
+    *,
+    retire_prose: bool = False,
+    min_support: int = 5,
+    min_lesson_repeats: int = 2,
+    repo_root: str | Path | None = None,
+    rules: Mapping[str, Mapping[str, Any]] | None = None,
+    notes: str = "",
+) -> dict[str, Any]:
+    """Explicit production graduation path from a scanned candidate to a verified or proposed check.
+
+    Scans `db_path` read-only first, matches `signature_key` against the trusted
+    rule registry (never interpolating lesson text or DB paths into subprocess
+    argv), measures BOTH red and green runs for supported rules, and records
+    `status='verified'` (or `status='proposed'` for unsupported lessons).
+    """
+    sig = (signature_key or "").strip()
+    if not sig:
+        raise ValueError("signature_key must be non-empty")
+
+    scan = scan_graduation_candidates(
+        db_path,
+        min_support=min_support,
+        min_lesson_repeats=min_lesson_repeats,
+        limit=1000,
+        include_verified=True,
+    )
+    cand = next((c for c in scan["candidates"] if c["signature_key"] == sig), None)
+    if cand is None:
+        raise KeyError(f"Scanned candidate {sig!r} not found in {scan['db_path']}")
+
+    reg = rules if rules is not None else GRADUATION_RULES
+    rule_id = match_graduation_rule(sig, rules=reg)
+    if rule_id is None:
+        if retire_prose:
+            raise ValueError(
+                f"Refusing --retire-prose for unsupported signature_key {sig!r}; "
+                "no trusted rule covers this lesson"
+            )
+        reg_res = register_graduated_check(
+            db_path,
+            signature_key=sig,
+            source_kind=str(cand["source_kind"]),
+            source_refs=list(cand.get("source_refs") or []),
+            strength_level=int(cand["recommended_strength_level"]),
+            check_path="UNASSIGNED",
+            status="proposed",
+            prose_retired=False,
+            notes=notes or "No trusted deterministic check covers this lesson yet; kept proposed.",
+            repo_root=repo_root,
+            rules=reg,
+        )
+        reg_res["graduated"] = False
+        reg_res["rule_id"] = None
+        return reg_res
+
+    rule = reg[rule_id]
+    reg_res = register_graduated_check(
+        db_path,
+        signature_key=sig,
+        source_kind=str(cand["source_kind"]),
+        source_refs=list(cand.get("source_refs") or []),
+        strength_level=int(rule["strength_level"]),
+        check_path=str(rule["check_path"]),
+        status="verified",
+        prose_retired=bool(retire_prose),
+        notes=notes or str(rule["description"]),
+        repo_root=repo_root,
+        rules=reg,
+    )
+    reg_res["graduated"] = True
+    reg_res["rule_id"] = rule_id
+    return reg_res
 
 
 def list_graduated_checks(db_path: str | Path) -> list[dict[str, Any]]:
@@ -804,6 +1006,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--limit", type=int, default=20, help="Max candidates to return")
     ap.add_argument("--include-verified", action="store_true", help="Include already-verified signatures")
     ap.add_argument("--list-graduated", action="store_true", help="List registered graduated checks")
+    ap.add_argument(
+        "--graduate",
+        default=None,
+        metavar="SIGNATURE_KEY",
+        help="Explicitly graduate a scanned candidate via its trusted rule (measures red+green)",
+    )
+    ap.add_argument(
+        "--retire-prose",
+        action="store_true",
+        help="With --graduate, mark prose_retired=True only after measured red+green verification",
+    )
+    ap.add_argument("--repo-root", type=Path, default=None, help="Repository root for trusted checks")
     ap.add_argument("--json", action="store_true", help="Print JSON output")
     args = ap.parse_args(argv)
 
@@ -812,6 +1026,22 @@ def main(argv: list[str] | None = None) -> int:
         rows = list_graduated_checks(db_path)
         print(json.dumps({"ok": True, "db_path": str(db_path), "count": len(rows), "checks": rows}, indent=2))
         return 0
+
+    if args.graduate:
+        try:
+            res = graduate_candidate(
+                db_path,
+                args.graduate,
+                retire_prose=bool(args.retire_prose),
+                min_support=args.min_support,
+                min_lesson_repeats=args.min_lesson_repeats,
+                repo_root=args.repo_root,
+            )
+            print(json.dumps(res, indent=2))
+            return 0
+        except (KeyError, ValueError, FileNotFoundError, RuntimeError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            return 1
 
     report = scan_graduation_candidates(
         db_path,

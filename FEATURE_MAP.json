@@ -44,7 +44,7 @@
       "one_way_doors": [
         "Writing to the live operator store from an unisolated test"
       ],
-      "proof_id": "storage_and_fts_roundtrip"
+      "proof_id": "frontdoor_mcp_crud_daemon_roundtrip"
     },
     {
       "id": "hybrid_semantic_recall",
@@ -216,16 +216,17 @@
       "user_goal": "Learn opt-in per-memory Q-utility from settled goal and session outcomes and rerank fused hybrid candidates with Phase-A/Phase-B selection.",
       "entry_tools": [
         "hybrid_recall",
-        "record_goal_outcome"
+        "record_goal_outcome_tool"
       ],
       "backing_files": [
         "memrl_utility.py",
         "goal_outcomes.py",
-        "hybrid_recall_tools.py"
+        "hybrid_recall_tools.py",
+        "knowledge_wiki_tools.py"
       ],
       "invariants": [
         "Default OFF when ENHANCED_MEMORY_MEMRL_PHASE_B is unset (no MemRL tables or extra response fields created)",
-        "Optional MemRL config/DB failures fail open to plain limited RRF results and preserve primary goal writes via savepoint",
+        "Optional MemRL config/DB/timeout failures fail open to plain limited RRF results and preserve primary goal writes via savepoint",
         "Phase-A similarity gate is bypassed when lambda == 0 or no candidate has learned Q signal"
       ],
       "one_way_doors": [

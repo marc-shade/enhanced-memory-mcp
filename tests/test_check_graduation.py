@@ -180,81 +180,79 @@ def test_scan_clusters_session_named_failure_lessons_across_distinct_sessions_on
     assert not any("widget" in k or "01a1be1e" in k for k in by_sig)
 
 
-def test_register_graduated_check_requires_approved_check_and_measured_red_green_proof(
+def test_register_and_graduate_measure_real_red_green_and_reject_unsupported_or_always_passing(
     tmp_path: Path,
 ) -> None:
-    """Finding #4: reject prose-only proof, arbitrary/unrelated files, and always-passing checks."""
+    """Blockers #1 & #2: measure red+green directly on fixed fault fixtures; expose --graduate CLI."""
     db_path = tmp_path / "grad_gate.db"
     _seed_db(db_path)
-    arbitrary_comment_file = tmp_path / "comment_only.py"
-    arbitrary_comment_file.write_text("# comment only\n", encoding="utf-8")
 
-    # 1. Plain 12+ char prose string WITHOUT structured measured_proof MUST be refused.
-    with pytest.raises(ValueError, match="measured_proof"):
+    # 1. Default CLI scan MUST remain strictly read-only (does not create graduated_checks table).
+    rc_scan = cg.main(["--db", str(db_path), "--json"])
+    assert rc_scan == 0
+    con = sqlite3.connect(str(db_path))
+    try:
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    finally:
+        con.close()
+    assert "graduated_checks" not in tables
+
+    # 2. Unsupported lesson (sql:b608_fstring) CANNOT be verified or retired even with an approved check path.
+    with pytest.raises(ValueError, match="unsupported signature_key"):
         cg.register_graduated_check(
             db_path,
-            signature_key="python_env:python3",
+            signature_key="sql:b608_fstring",
             source_kind="distilled_strategy",
-            source_refs=["distilled_strategies:1"],
-            strength_level=3,
+            source_refs=["distilled_strategies:2"],
+            strength_level=2,
             check_path="tests/test_static_hygiene_checks.py",
-            falsification_proof="abcdefghijkl",
             status="verified",
+            prose_retired=True,
             repo_root=ROOT,
         )
 
-    # 2. Arbitrary file outside repo_root or not in APPROVED_CHECKS MUST be refused.
-    with pytest.raises(ValueError, match="outside repo_root|unapproved"):
+    # 3. Supported lesson paired with a mismatched check path MUST be refused.
+    with pytest.raises(ValueError, match="mismatched check_path"):
         cg.register_graduated_check(
             db_path,
             signature_key="python_env:python3",
             source_kind="distilled_strategy",
             source_refs=["distilled_strategies:1"],
             strength_level=3,
-            check_path=str(arbitrary_comment_file),
-            measured_proof={
-                "fault_injected": "Injected bare python3 call",
-                "red_exit_code": 1,
-                "green_exit_code": 0,
-            },
+            check_path="ops/verify_feature_map.py",
             status="verified",
             repo_root=ROOT,
         )
 
-    # 3. Unapproved checked-in file (not a deterministic check) MUST be refused.
-    with pytest.raises(ValueError, match="unapproved"):
+    # 4. Always-passing check MUST be caught by the runner's own RED measurement (not caller claims).
+    fake_repo = tmp_path / "fake_repo"
+    (fake_repo / "tests").mkdir(parents=True)
+    (fake_repo / "tests" / "test_always_pass.py").write_text(
+        "def test_always_green():\n    assert True\n", encoding="utf-8"
+    )
+    bogus_rules = {
+        "always_pass_rule": {
+            "check_path": "tests/test_always_pass.py",
+            "pytest_node": "test_always_green",
+            "fault_key": "bare_python3_subproc",
+            "strength_level": 3,
+            "signature_patterns": (cg.re.compile(r"python_env:python3"),),
+            "fault_filename": "bad.py",
+            "fault_content": "import subprocess\nsubprocess.run(['python3', 'x.py'])\n",
+            "description": "Always passes",
+        }
+    }
+    with pytest.raises(RuntimeError, match="did NOT fail red"):
         cg.register_graduated_check(
             db_path,
             signature_key="python_env:python3",
             source_kind="distilled_strategy",
             source_refs=["distilled_strategies:1"],
             strength_level=3,
-            check_path="ops/check_graduation.py",
-            measured_proof={
-                "fault_injected": "Injected bare python3 call",
-                "red_exit_code": 1,
-                "green_exit_code": 0,
-            },
+            check_path="tests/test_always_pass.py",
             status="verified",
-            repo_root=ROOT,
-        )
-
-    # 4. Always-passing check (red_exit_code == 0) MUST be refused.
-    with pytest.raises(ValueError, match="red_exit_code"):
-        cg.register_graduated_check(
-            db_path,
-            signature_key="python_env:python3",
-            source_kind="distilled_strategy",
-            source_refs=["distilled_strategies:1"],
-            strength_level=3,
-            check_path="tests/test_static_hygiene_checks.py",
-            measured_proof={
-                "fault_injected": "Check passed even when fault was injected",
-                "red_exit_code": 0,
-                "green_exit_code": 0,
-            },
-            status="verified",
-            repo_root=ROOT,
+            repo_root=fake_repo,
+            rules=bogus_rules,
         )
 
     # 5. Retiring prose before verification MUST be refused.
@@ -271,28 +269,30 @@ def test_register_graduated_check_requires_approved_check_and_measured_red_green
             repo_root=ROOT,
         )
 
-    # 6. Approved check + measured red/green proof + live green verification succeeds.
-    res = cg.register_graduated_check(
-        db_path,
-        signature_key="python_env:python3",
-        source_kind="distilled_strategy",
-        source_refs=["distilled_strategies:1"],
-        strength_level=3,
-        check_path="tests/test_static_hygiene_checks.py",
-        measured_proof={
-            "fault_injected": "Injected bare python3 subprocess call into shipping AST fixture",
-            "red_exit_code": 1,
-            "green_exit_code": 0,
-        },
-        status="verified",
-        prose_retired=True,
-        repo_root=ROOT,
+    # 6. Explicit production graduation CLI keeps unsupported lesson proposed and refuses --retire-prose.
+    assert cg.main(["--db", str(db_path), "--graduate", "sql:b608_fstring", "--retire-prose", "--repo-root", str(ROOT)]) == 1
+    assert cg.main(["--db", str(db_path), "--graduate", "sql:b608_fstring", "--repo-root", str(ROOT)]) == 0
+    listed_after_prop = {r["signature_key"]: r for r in cg.list_graduated_checks(db_path)}
+    assert listed_after_prop["sql:b608_fstring"]["status"] == "proposed"
+    assert listed_after_prop["sql:b608_fstring"]["prose_retired"] is False
+
+    # 7. Explicit production graduation CLI graduates supported python_env:python3 via real measured red + green.
+    rc_grad = cg.main(
+        ["--db", str(db_path), "--graduate", "python_env:python3", "--retire-prose", "--repo-root", str(ROOT)]
     )
-    assert res["ok"] is True
-    assert res["status"] == "verified"
-    assert res["prose_retired"] is True
-    assert res["live_green_verified"] is True
+    assert rc_grad == 0
+    listed = {r["signature_key"]: r for r in cg.list_graduated_checks(db_path)}
+    rec = listed["python_env:python3"]
+    assert rec["status"] == "verified"
+    assert rec["prose_retired"] is True
+    proof_obj = cg.json.loads(rec["falsification_proof"])
+    assert proof_obj["measured_by_runner"] is True
+    assert proof_obj["red_exit_code"] != 0
+    assert proof_obj["fault_detected_on_red"] is True
+    assert proof_obj["green_exit_code"] == 0
 
     after_scan = cg.scan_graduation_candidates(db_path, min_support=5)
-    assert "python_env:python3" not in {c["signature_key"] for c in after_scan["candidates"]}
+    remaining = {c["signature_key"] for c in after_scan["candidates"]}
+    assert "python_env:python3" not in remaining
+    assert "sql:b608_fstring" in remaining
     assert after_scan["distilled_strategies_already_verified"] == 1

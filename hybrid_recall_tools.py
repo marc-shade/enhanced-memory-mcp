@@ -67,6 +67,24 @@ PathResult = tuple[list[str], Optional[str], dict[str, dict[str, Any]]]
 PathFn = Callable[[str, int], Awaitable[PathResult]]
 
 
+async def _invoke_path_safely(path_fn: PathFn, query: str, pool: int) -> PathResult:
+    """Invoke a retrieval path, turning raised Exceptions into failure tuples while preserving cancellation."""
+    try:
+        res = await path_fn(query, pool)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        return [], f"{type(e).__name__}: {e}", {}
+    if not isinstance(res, tuple) or len(res) != 3:
+        return [], f"invalid path result shape: {type(res).__name__}", {}
+    names, err, detail = res
+    if err is not None:
+        return [], str(err), {}
+    if not isinstance(names, list) or not isinstance(detail, dict):
+        return [], "invalid path result payload types", {}
+    return names, None, detail
+
+
 async def hybrid_search(
     query: str,
     limit: int,
@@ -82,7 +100,7 @@ async def hybrid_search(
     memrl_lambda: Optional[float] = None,
     sim_threshold: Optional[float] = None,
 ) -> dict[str, Any]:
-    """Run both paths, fuse, and report which paths actually contributed.
+    """Run both paths concurrently, fuse, and report which paths actually contributed.
 
     When `use_memrl` is True (or `use_memrl is None` and
     `ENHANCED_MEMORY_MEMRL_PHASE_B=1`) and `db_path` is provided, applies
@@ -91,7 +109,10 @@ async def hybrid_search(
     fused candidate pool before truncating to `limit`.
     """
     (lex_names, lex_err, lex_detail), (den_names, den_err, den_detail) = (
-        await asyncio.gather(lexical(query, pool), dense(query, pool))
+        await asyncio.gather(
+            _invoke_path_safely(lexical, query, pool),
+            _invoke_path_safely(dense, query, pool),
+        )
     )
 
     if lex_err and den_err:
@@ -164,8 +185,16 @@ async def hybrid_search(
                 if sim_threshold is None
                 else sim_threshold
             )
-            q_map = memrl_utility.load_q_map(
-                db_path, [r["name"] for r in memrl_pool], domain=domain
+            eff_db_timeout = memrl_utility.configured_db_timeout_s()
+            q_map = await asyncio.wait_for(
+                asyncio.to_thread(
+                    memrl_utility.load_q_map,
+                    db_path,
+                    [r["name"] for r in memrl_pool],
+                    domain=domain,
+                    timeout_s=eff_db_timeout,
+                ),
+                timeout=eff_db_timeout,
             )
             reranked, memrl_meta = memrl_utility.phase_b_rerank(
                 memrl_pool,
@@ -214,17 +243,26 @@ def make_lexical_path(
                 resp = await search_nodes_fn(query, pool, viewer_agent, scope, match)
             else:
                 resp = await search_nodes_fn(query, pool, viewer_agent, scope)
+            if not isinstance(resp, dict):
+                return [], f"invalid lexical response type: {type(resp).__name__}", {}
+            if not resp.get("success"):
+                return [], str(resp.get("error", "search_nodes failed")), {}
+            rows = resp["results"] if "results" in resp else resp.get("entities", [])
+            if not isinstance(rows, list):
+                return [], f"invalid lexical results type: {type(rows).__name__}", {}
+            names, detail = [], {}
+            for r in rows:
+                if not isinstance(r, dict):
+                    return [], f"invalid lexical result item: {type(r).__name__}", {}
+                n = r.get("name")
+                if n:
+                    names.append(n)
+                    detail[n] = {"entity_type": r.get("entityType")}
+            return names, None, detail
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             return [], f"{type(e).__name__}: {e}", {}
-        if not resp.get("success"):
-            return [], str(resp.get("error", "search_nodes failed")), {}
-        names, detail = [], {}
-        for r in resp.get("results", resp.get("entities", [])):
-            n = r.get("name")
-            if n:
-                names.append(n)
-                detail[n] = {"entity_type": r.get("entityType")}
-        return names, None, detail
 
     return path
 
@@ -236,20 +274,29 @@ def make_dense_path(semantic_json_fn, viewer_agent=None, scope=None) -> PathFn:
         try:
             raw = await semantic_json_fn(query, pool, viewer_agent, scope)
             resp = json.loads(raw)
+            if not isinstance(resp, dict):
+                return [], f"invalid dense response type: {type(resp).__name__}", {}
+            if resp.get("error"):
+                return [], str(resp["error"]), {}
+            rows = resp.get("results", [])
+            if not isinstance(rows, list):
+                return [], f"invalid dense results type: {type(rows).__name__}", {}
+            names, detail = [], {}
+            for r in rows:
+                if not isinstance(r, dict):
+                    return [], f"invalid dense result item: {type(r).__name__}", {}
+                n = r.get("name")
+                if n:
+                    names.append(n)
+                    detail[n] = {
+                        "entity_type": r.get("entity_type"),
+                        "score": r.get("score"),
+                    }
+            return names, None, detail
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             return [], f"{type(e).__name__}: {e}", {}
-        if resp.get("error"):
-            return [], str(resp["error"]), {}
-        names, detail = [], {}
-        for r in resp.get("results", []):
-            n = r.get("name")
-            if n:
-                names.append(n)
-                detail[n] = {
-                    "entity_type": r.get("entity_type"),
-                    "score": r.get("score"),
-                }
-        return names, None, detail
 
     return path
 

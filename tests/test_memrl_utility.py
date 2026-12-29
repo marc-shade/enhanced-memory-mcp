@@ -43,11 +43,6 @@ def test_memrl_env_defaults_off_and_rejects_blank_or_unknown_values(monkeypatch)
         assert mu.phase_b_enabled() is True, repr(val)
 
 
-def test_unused_adaptive_similarity_threshold_removed() -> None:
-    """Finding #14: remove unused adaptive_similarity_threshold helper."""
-    assert not hasattr(mu, "adaptive_similarity_threshold")
-
-
 def test_z3_memrl_math_invariants_proved_unsat() -> None:
     """Machine-check MemRL core algebraic bounds via z3 (negation must be unsat)."""
     z3 = pytest.importorskip("z3")
@@ -815,3 +810,286 @@ def test_sync_q_from_session_outcomes_uses_only_cited_and_is_idempotent(tmp_path
     q_after_goal = mu.load_q_map(db_path, ["good_hint"], domain="ops")
     assert q_after_goal["good_hint"]["domain"] == "ops"
     assert q_after_goal["good_hint"]["q_value"] == pytest.approx(0.3, abs=1e-6)
+
+
+def test_reconcile_catches_up_missed_q_update_for_outcome_without_session_id(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Round 2 #4: nightly reconciliation recovers missed Q updates for session-less notices without replaying strategy feedback."""
+    db_path = tmp_path / "catchup_nosess.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE distilled_strategies (
+            strategy_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            signature_key TEXT NOT NULL,
+            domain TEXT NOT NULL,
+            confidence REAL NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1,
+            updated_at TIMESTAMP
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO distilled_strategies (signature_key, domain, confidence, active) VALUES ('k1', 'sqlite_qdrant', 0.50, 1)"
+    )
+    conn.commit()
+    conn.close()
+
+    checks_dir = tmp_path / "checks"
+    checks_dir.mkdir()
+    (checks_dir / "notices.jsonl").write_text(
+        json.dumps(
+            {
+                "id": "sqlite-canary",
+                "kind": "passed",
+                "at": 1766900000,
+                "message": "SQLite canary green. See recovery.md",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # First reconcile runs with MemRL enabled and bad alpha: outcome persists (session_id=None), Q fails.
+    monkeypatch.setenv(mu.MEMRL_PHASE_B_ENV, "1")
+    monkeypatch.setenv(mu.MEMRL_ALPHA_ENV, "bad")
+    r1 = goal_outcomes.reconcile_goal_outcomes(
+        db_path, outcome_checks_dir=checks_dir, durable_db_path=tmp_path / "absent.db", dry_run=False
+    )
+    assert r1["success"] is True
+    assert r1["outcomes_recorded"] == 1
+    assert mu.load_q_map(db_path, ["recovery.md"], domain="sqlite_qdrant") == {}
+
+    conn = sqlite3.connect(str(db_path))
+    conf_after_r1 = float(conn.execute("SELECT confidence FROM distilled_strategies WHERE signature_key='k1'").fetchone()[0])
+    conn.close()
+    assert conf_after_r1 > 0.50
+
+    # Repair alpha and reconcile again -> outcomes_recorded stays 0, strategy confidence does NOT replay,
+    # and missing Q update for recovery.md IS applied cleanly!
+    monkeypatch.delenv(mu.MEMRL_ALPHA_ENV, raising=False)
+    r2 = goal_outcomes.reconcile_goal_outcomes(
+        db_path, outcome_checks_dir=checks_dir, durable_db_path=tmp_path / "absent.db", dry_run=False
+    )
+    assert r2["success"] is True
+    assert r2["outcomes_recorded"] == 0
+    assert r2["goal_q_catchup_applied"] == 1
+    q_rec = mu.load_q_map(db_path, ["recovery.md"], domain="sqlite_qdrant")
+    assert q_rec["recovery.md"]["update_count"] == 1
+    assert q_rec["recovery.md"]["q_value"] == pytest.approx(0.3, abs=1e-6)
+
+    conn = sqlite3.connect(str(db_path))
+    conf_after_r2 = float(conn.execute("SELECT confidence FROM distilled_strategies WHERE signature_key='k1'").fetchone()[0])
+    conn.close()
+    assert conf_after_r2 == pytest.approx(conf_after_r1, abs=1e-6)
+
+
+def test_reconcile_learns_durable_outcomes_in_chronological_order(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Round 2 #5: failure followed by recovery in one nightly batch learns failure first, recovery second."""
+    monkeypatch.setenv(mu.MEMRL_PHASE_B_ENV, "1")
+    db_path = tmp_path / "chrono_mem.db"
+    durable_db = tmp_path / "durable.db"
+
+    mconn = sqlite3.connect(str(db_path))
+    mconn.execute(
+        """
+        CREATE TABLE retrieval_utility (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            entity_name TEXT NOT NULL,
+            cited INTEGER NOT NULL
+        )
+        """
+    )
+    mconn.execute(
+        "INSERT INTO retrieval_utility (session_id, entity_name, cited) VALUES ('sess-chrono', 'shared_recipe', 1)"
+    )
+    mconn.commit()
+    mconn.close()
+
+    dconn = sqlite3.connect(str(durable_db))
+    dconn.executescript(
+        """
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, name TEXT);
+        CREATE TABLE submissions (
+            id INTEGER PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            content TEXT,
+            answer TEXT,
+            settled_at REAL,
+            created_at REAL
+        );
+        INSERT INTO sessions VALUES ('sess-chrono', 'ops-worker');
+        -- Older failure (t=1000) followed by newer recovery (t=2000).
+        INSERT INTO submissions VALUES (1, 'sess-chrono', 'failed', 'step 1', 'err', 1000.0, 999.0);
+        INSERT INTO submissions VALUES (2, 'sess-chrono', 'done', 'step 2', 'ok', 2000.0, 1999.0);
+        """
+    )
+    dconn.commit()
+    dconn.close()
+
+    checks_dir = tmp_path / "empty_checks"
+    checks_dir.mkdir()
+    rec = goal_outcomes.reconcile_goal_outcomes(
+        db_path, outcome_checks_dir=checks_dir, durable_db_path=durable_db, dry_run=False
+    )
+    assert rec["success"] is True
+    assert rec["outcomes_recorded"] == 2
+
+    # Chronological EMA (alpha=0.3):
+    #   step 1 fail (-1.0): Q = -0.3
+    #   step 2 win  (+1.0): Q = -0.3 + 0.3 * (1.0 - (-0.3)) = +0.09
+    # Reverse order would wrongly yield -0.09!
+    q_map = mu.load_q_map(db_path, ["shared_recipe"])
+    assert q_map["shared_recipe"]["update_count"] == 2
+    assert q_map["shared_recipe"]["q_value"] == pytest.approx(0.09, abs=1e-5)
+
+
+def test_hybrid_search_offloads_q_lookup_from_event_loop_with_bounded_timeout(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    """Round 2 #6: slow/blocked load_q_map never stalls the event loop and times out cleanly to plain RRF."""
+    import time
+
+    db_path = tmp_path / "timeout.db"
+    sqlite3.connect(db_path).close()
+
+    def _slow_load_q_map(*args, **kwargs):
+        time.sleep(0.25)
+        return {}
+
+    monkeypatch.setattr(mu, "load_q_map", _slow_load_q_map)
+    monkeypatch.setenv(mu.MEMRL_DB_TIMEOUT_ENV, "0.05")
+
+    async def lex(q, n):
+        return ["a", "b"], None, {}
+
+    async def den(q, n):
+        return ["a", "b"], None, {"a": {"score": 0.9}, "b": {"score": 0.8}}
+
+    async def _run_with_heartbeat():
+        ticks = 0
+        stop = False
+
+        async def _heartbeat():
+            nonlocal ticks
+            while not stop:
+                ticks += 1
+                await asyncio.sleep(0.01)
+
+        hb = asyncio.create_task(_heartbeat())
+        try:
+            res = await hrt.hybrid_search("q", 2, lex, den, use_memrl=True, db_path=db_path)
+        finally:
+            stop = True
+            await hb
+        return res, ticks
+
+    with caplog.at_level("WARNING", logger="enhanced-memory"):
+        res, ticks = _run(_run_with_heartbeat())
+
+    assert ticks >= 2, f"Event loop appeared stalled during Q lookup (ticks={ticks})"
+    assert res["fusion"] == "rrf(k=60)"
+    assert "memrl" not in res
+    assert [r["name"] for r in res["results"]] == ["a", "b"]
+    assert any("MemRL optional ranking failed" in r.message for r in caplog.records)
+
+
+def test_two_opposing_goals_in_one_session_credit_only_their_linked_entities(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Round 2 #7: two opposing goals in one session with distinct linked_entities never cross-credit."""
+    monkeypatch.setenv(mu.MEMRL_PHASE_B_ENV, "1")
+    db_path = tmp_path / "opposing_goals.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE retrieval_utility (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            entity_name TEXT NOT NULL,
+            cited INTEGER NOT NULL
+        )
+        """
+    )
+    conn.executemany(
+        "INSERT INTO retrieval_utility (session_id, entity_name, cited) VALUES (?, ?, 1)",
+        [("sess-opp", "ent_A"), ("sess-opp", "ent_B")],
+    )
+    conn.commit()
+    conn.close()
+
+    goal_outcomes.record_goal_outcome(
+        db_path,
+        goal_id="g-opp-1",
+        title="Goal A failed",
+        status="failed",
+        score=0.0,
+        session_id="sess-opp",
+        linked_entities=["ent_A"],
+        domain="ops",
+    )
+    goal_outcomes.record_goal_outcome(
+        db_path,
+        goal_id="g-opp-2",
+        title="Goal B succeeded",
+        status="succeeded",
+        score=1.0,
+        session_id="sess-opp",
+        linked_entities=["ent_B"],
+        domain="ops",
+    )
+
+    sync_rep = mu.sync_q_from_session_outcomes(db_path, dry_run=False)
+    assert sync_rep["events_applied"] == 0
+
+    empty_checks = tmp_path / "empty_checks"
+    empty_checks.mkdir()
+    rec_rep = goal_outcomes.reconcile_goal_outcomes(
+        db_path, outcome_checks_dir=empty_checks, durable_db_path=tmp_path / "absent.db", dry_run=False
+    )
+    assert rec_rep["goal_q_catchup_applied"] == 0
+    assert rec_rep["session_q_events_applied"] == 0
+
+    q = mu.load_q_map(db_path, ["ent_A", "ent_B"], domain="ops")
+    assert q["ent_A"]["update_count"] == 1
+    assert q["ent_A"]["q_value"] == pytest.approx(-0.3, abs=1e-6)
+    assert q["ent_B"]["update_count"] == 1
+    assert q["ent_B"]["q_value"] == pytest.approx(0.3, abs=1e-6)
+
+
+def test_long_entity_names_over_200_chars_preserved_losslessly(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Round 2 nit: entity names >200 chars sharing a 200-char prefix stay distinct across write and lookup."""
+    monkeypatch.setenv(mu.MEMRL_PHASE_B_ENV, "1")
+    db_path = tmp_path / "long_names.db"
+    prefix = "long_memory_entity_prefix_" + ("x" * 190)
+    name_fail = prefix + "_tail_fail"
+    name_win = prefix + "_tail_win"
+    assert len(name_fail) > 210 and name_fail[:200] == name_win[:200]
+
+    goal_outcomes.record_goal_outcome(
+        db_path,
+        goal_id="g-long-1",
+        title="Long fail",
+        status="failed",
+        score=0.0,
+        linked_entities=[name_fail],
+    )
+    goal_outcomes.record_goal_outcome(
+        db_path,
+        goal_id="g-long-2",
+        title="Long win",
+        status="succeeded",
+        score=1.0,
+        linked_entities=[name_win],
+    )
+
+    q = mu.load_q_map(db_path, [name_fail, name_win])
+    assert q[name_fail]["q_value"] == pytest.approx(-0.3, abs=1e-6)
+    assert q[name_win]["q_value"] == pytest.approx(0.3, abs=1e-6)

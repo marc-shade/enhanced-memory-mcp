@@ -9,12 +9,17 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
 _EXCLUDED_DIRS: frozenset[str] = frozenset(
     {".venv", "tests", "evals", "__pycache__", "migrations", ".git"}
+)
+
+_SUBPROC_METHODS: frozenset[str] = frozenset(
+    {"run", "Popen", "check_output", "check_call", "call"}
 )
 
 
@@ -68,6 +73,7 @@ def scan_shipping_python_hygiene(root: Path) -> dict[str, list[str]]:
             for node in ast.walk(expr):
                 if not isinstance(node, ast.Call):
                     continue
+                args_kw_expr: ast.AST | None = None
                 for kw in node.keywords:
                     if (
                         kw.arg == "shell"
@@ -77,14 +83,17 @@ def scan_shipping_python_hygiene(root: Path) -> dict[str, list[str]]:
                         loc = f"{rel}:{node.lineno}"
                         if loc not in findings["shell_true"]:
                             findings["shell_true"].append(loc)
+                    elif kw.arg == "args":
+                        args_kw_expr = kw.value
                 fn = node.func
                 fname = (
                     fn.attr
                     if isinstance(fn, ast.Attribute)
                     else (fn.id if isinstance(fn, ast.Name) else "")
                 )
-                if fname in ("run", "Popen", "check_output", "check_call") and node.args:
-                    if _is_bare_python3_seq(node.args[0], env):
+                if fname in _SUBPROC_METHODS:
+                    cmd_expr = node.args[0] if node.args else args_kw_expr
+                    if cmd_expr is not None and _is_bare_python3_seq(cmd_expr, env):
                         loc = f"{rel}:{node.lineno}"
                         if loc not in findings["bare_python3_subproc"]:
                             findings["bare_python3_subproc"].append(loc)
@@ -102,7 +111,6 @@ def scan_shipping_python_hygiene(root: Path) -> dict[str, list[str]]:
                     continue
                 if isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
                     _inspect_expr(stmt.value, local_bare)
-                    # Preserves existing bare-python3 status on `cmd += [...]`.
                     continue
 
                 if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -140,7 +148,9 @@ def scan_shipping_python_hygiene(root: Path) -> dict[str, list[str]]:
 
 
 def test_shipping_modules_pass_graduated_static_hygiene_checks() -> None:
-    findings = scan_shipping_python_hygiene(ROOT)
+    override = os.environ.get("EM_HYGIENE_SCAN_ROOT", "").strip()
+    scan_root = Path(override).expanduser().resolve() if override else ROOT
+    findings = scan_shipping_python_hygiene(scan_root)
     assert findings == {
         "syntax_error": [],
         "invalid_json": [],
@@ -190,6 +200,14 @@ def test_static_hygiene_scanner_falsification_catches_every_injected_fault(
         "    return subprocess.Popen(cmd)\n",
         encoding="utf-8",
     )
+    (tmp_path / "bad_py3_call.py").write_text(
+        "import subprocess\nsubprocess.call(['python3', 'worker.py'])\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "bad_py3_kwargs.py").write_text(
+        "import subprocess\nsubprocess.run(args=['python3', 'worker.py'], shell=False)\n",
+        encoding="utf-8",
+    )
     (tmp_path / "bad_path.py").write_text(
         "DATA = '/Volumes/SSDRAID0/agentic-system/memory.db'\n",
         encoding="utf-8",
@@ -202,10 +220,9 @@ def test_static_hygiene_scanner_falsification_catches_every_injected_fault(
 
     bad = scan_shipping_python_hygiene(tmp_path)
     assert len(bad["shell_true"]) == 1 and bad["shell_true"][0].startswith("bad_shell.py:")
-    assert any(loc.startswith("bad_py3.py:") for loc in bad["bare_python3_subproc"])
-    assert any(loc.startswith("bad_py3_cmdvar.py:") for loc in bad["bare_python3_subproc"])
-    assert any(loc.startswith("bad_py3_popen.py:") for loc in bad["bare_python3_subproc"])
-    assert len(bad["bare_python3_subproc"]) == 3
+    for fname in ("bad_py3.py:", "bad_py3_cmdvar.py:", "bad_py3_popen.py:", "bad_py3_call.py:", "bad_py3_kwargs.py:"):
+        assert any(loc.startswith(fname) for loc in bad["bare_python3_subproc"]), (fname, bad["bare_python3_subproc"])
+    assert len(bad["bare_python3_subproc"]) == 5
     assert bad["retired_ssdraid0_path"] == ["bad_path.py"]
     assert len(bad["syntax_error"]) == 1 and bad["syntax_error"][0].startswith("bad_syntax.py:")
     assert len(bad["invalid_json"]) == 1 and bad["invalid_json"][0].startswith("bad_cfg.json:")

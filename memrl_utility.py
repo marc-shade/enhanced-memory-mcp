@@ -55,11 +55,14 @@ MEMRL_PHASE_B_ENV = "ENHANCED_MEMORY_MEMRL_PHASE_B"
 MEMRL_LAMBDA_ENV = "ENHANCED_MEMORY_MEMRL_LAMBDA"
 MEMRL_ALPHA_ENV = "ENHANCED_MEMORY_MEMRL_ALPHA"
 MEMRL_SIM_GATE_ENV = "ENHANCED_MEMORY_MEMRL_SIM_GATE"
+MEMRL_DB_TIMEOUT_ENV = "ENHANCED_MEMORY_MEMRL_DB_TIMEOUT_S"
 
 DEFAULT_ALPHA = 0.3
 DEFAULT_LAMBDA = 0.5
 DEFAULT_Q_INIT = 0.0
 DEFAULT_SIM_GATE = 0.25
+DEFAULT_DB_TIMEOUT_S = 0.25
+MAX_DB_TIMEOUT_S = 2.0
 Q_MIN = -1.0
 Q_MAX = 1.0
 GLOBAL_DOMAIN = "global"
@@ -157,6 +160,24 @@ def configured_sim_gate(override: Optional[float] = None) -> float:
     return val
 
 
+def configured_db_timeout_s(override: Optional[float] = None) -> float:
+    """Resolve bounded hot-path SQLite lookup timeout in (0.0, MAX_DB_TIMEOUT_S] (default 0.25s)."""
+    raw = override if override is not None else os.environ.get(MEMRL_DB_TIMEOUT_ENV)
+    if raw is None or str(raw).strip() == "":
+        return DEFAULT_DB_TIMEOUT_S
+    if isinstance(raw, bool):
+        raise ValueError(f"invalid memrl db_timeout_s: {raw!r}")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid memrl db_timeout_s: {raw!r}") from exc
+    if not math.isfinite(val) or not (0.0 < val <= MAX_DB_TIMEOUT_S):
+        raise ValueError(
+            f"memrl db_timeout_s must be finite in (0.0, {MAX_DB_TIMEOUT_S}], got {val!r}"
+        )
+    return val
+
+
 def ensure_memrl_schema(conn: sqlite3.Connection) -> None:
     """Idempotently create MemRL tables using individual statements (never executescript)."""
     for stmt in MEMRL_UTILITY_DDL_STATEMENTS:
@@ -165,7 +186,7 @@ def ensure_memrl_schema(conn: sqlite3.Connection) -> None:
 
 def goal_entity_event_key(outcome_id: int, entity_name: str) -> str:
     """Canonical event identity shared by direct goal recording and session-outcome sync."""
-    clean_name = str(entity_name or "").strip()[:200]
+    clean_name = str(entity_name or "").strip()
     return f"goal:{int(outcome_id)}:{clean_name}"
 
 
@@ -271,7 +292,7 @@ def apply_outcome_q_updates(
     """
     eff_alpha = configured_alpha(alpha)
     reward = score_to_reward(score)
-    names = sorted({str(n).strip()[:200] for n in (entity_names or ()) if str(n).strip()})
+    names = sorted({str(n).strip() for n in (entity_names or ()) if str(n).strip()})
     if not names:
         return {
             "entities_updated": 0,
@@ -376,12 +397,14 @@ def load_q_map(
     entity_names: Sequence[str],
     *,
     domain: Optional[str] = None,
+    timeout_s: Optional[float] = None,
 ) -> dict[str, dict[str, Any]]:
     """Read learned Q-values for `entity_names` read-only, preferring `domain` over 'global'.
 
-    Returns `{}` when the database file or `entity_q_utility` table does not exist
-    (clean cold-start). Raises `sqlite3.Error` or `ValueError` on database errors
-    or malformed stored numeric values so callers can log and fall back to plain RRF.
+    Uses a short bounded hot-path SQLite timeout (default 0.25s). Returns `{}` when
+    the database file or `entity_q_utility` table does not exist (clean cold-start).
+    Raises `sqlite3.Error` or `ValueError` on database errors or malformed stored
+    numeric values so callers can log and fall back to plain RRF.
     """
     names = sorted({str(n).strip() for n in (entity_names or ()) if str(n).strip()})
     if not names:
@@ -390,10 +413,11 @@ def load_q_map(
     if not p.is_file():
         return {}
 
+    eff_timeout = configured_db_timeout_s(timeout_s)
     dom = _normalize_domain(domain)
     conn: Optional[sqlite3.Connection] = None
     try:
-        conn = sqlite3.connect(_ro_uri(p), uri=True, timeout=5.0)
+        conn = sqlite3.connect(_ro_uri(p), uri=True, timeout=eff_timeout)
         has_table = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='entity_q_utility'"
         ).fetchone()
@@ -707,6 +731,172 @@ def cited_entities_for_session(
     return [str(r[0]).strip() for r in rows if str(r[0]).strip() and not _CFGI_RE.search(str(r[0]))]
 
 
+def _parse_linked_entities_json(raw: Any) -> list[str]:
+    """Decode `goal_outcomes.linked_entities_json` safely without truncating entity names."""
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(str(raw))
+    except ValueError:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return sorted(
+        {
+            str(e).strip()
+            for e in parsed
+            if str(e).strip() and not _CFGI_RE.search(str(e))
+        }
+    )
+
+
+def sync_q_from_goal_outcomes(
+    db_path: str | Path,
+    *,
+    dry_run: bool = False,
+    alpha: Optional[float] = None,
+    limit: int = 500,
+) -> dict[str, Any]:
+    """Catch up unapplied Q updates for persisted `goal_outcomes` in chronological order.
+
+    Recovers missed Q updates for previously recorded outcomes (including outcomes
+    WITHOUT a `session_id`, such as outcome-checker notices with `linked_entities`)
+    without duplicating `goal_outcomes` rows or replaying strategy feedback.
+
+    Attribution policy:
+    - Goals with non-empty `linked_entities_json` credit ONLY their named entities.
+    - Goals without `linked_entities_json` that carry a `session_id` fall back to
+      the distinct cited entities in `retrieval_utility` for that session.
+    """
+    p = Path(db_path).expanduser()
+    eff_alpha = configured_alpha(alpha)
+    lim = max(1, min(int(limit), 5000))
+
+    if not p.is_file():
+        return {
+            "success": False,
+            "error": f"database not found: {p}",
+            "dry_run": bool(dry_run),
+            "candidates": 0,
+            "events_applied": 0,
+            "skipped_existing": 0,
+            "entities_touched": 0,
+        }
+
+    if dry_run:
+        conn = sqlite3.connect(_ro_uri(p), uri=True, timeout=10.0)
+    else:
+        conn = sqlite3.connect(str(p), timeout=30.0)
+        conn.execute("PRAGMA busy_timeout = 30000")
+
+    try:
+        goal_cols = _table_columns(conn, "goal_outcomes")
+        required = {"outcome_id", "score", "domain", "linked_entities_json", "session_id", "recorded_at"}
+        if not required.issubset(goal_cols):
+            return {
+                "success": True,
+                "dry_run": bool(dry_run),
+                "candidates": 0,
+                "events_applied": 0,
+                "skipped_existing": 0,
+                "entities_touched": 0,
+                "note": "goal_outcomes table absent or missing required columns",
+            }
+
+        applied_keys: set[str] = set()
+        if _table_exists(conn, "memrl_applied_events"):
+            applied_keys = {
+                str(r[0])
+                for r in conn.execute("SELECT event_key FROM memrl_applied_events").fetchall()
+            }
+
+        rows = conn.execute(
+            """
+            SELECT outcome_id, score, domain, linked_entities_json, session_id
+            FROM goal_outcomes
+            ORDER BY recorded_at ASC, outcome_id ASC
+            """
+        ).fetchall()
+
+        cited_cache: dict[str, list[str]] = {}
+        pending: list[tuple[str, str, float, Optional[str], int]] = []
+        seen_pending_keys: set[str] = set()
+        skipped_existing = 0
+
+        for oid_raw, sc_raw, dom, linked_raw, sid_raw in rows:
+            oid = int(oid_raw)
+            sc = float(sc_raw)
+            linked = _parse_linked_entities_json(linked_raw)
+            if linked:
+                targets = linked
+            elif sid_raw and str(sid_raw).strip():
+                sid = str(sid_raw).strip()
+                if sid not in cited_cache:
+                    cited_cache[sid] = cited_entities_for_session(conn, sid, limit=50)
+                targets = cited_cache[sid]
+            else:
+                continue
+
+            for ename in targets:
+                ekey = goal_entity_event_key(oid, ename)
+                if ekey in applied_keys or ekey in seen_pending_keys:
+                    skipped_existing += 1
+                    continue
+                seen_pending_keys.add(ekey)
+                pending.append((ekey, ename, sc, dom, oid))
+                if len(pending) >= lim:
+                    break
+            if len(pending) >= lim:
+                break
+
+        if dry_run or not pending:
+            return {
+                "success": True,
+                "dry_run": bool(dry_run),
+                "candidates": len(pending),
+                "events_applied": 0,
+                "skipped_existing": skipped_existing,
+                "entities_touched": len({row[1] for row in pending}) if dry_run else 0,
+                "alpha": eff_alpha,
+            }
+
+        ensure_memrl_schema(conn)
+        applied = 0
+        touched: set[str] = set()
+        for _ekey, ename, sc, dom, oid in pending:
+            upd = apply_outcome_q_updates(
+                conn,
+                entity_names=[ename],
+                score=sc,
+                domain=dom,
+                outcome_id=oid,
+                alpha=eff_alpha,
+                event_source="goal_outcome",
+                ensure_schema=False,
+            )
+            if int(upd.get("entities_updated") or 0) > 0:
+                applied += 1
+                touched.add(ename)
+            else:
+                skipped_existing += int(upd.get("skipped_existing") or 0)
+        conn.commit()
+        return {
+            "success": True,
+            "dry_run": False,
+            "candidates": len(pending),
+            "events_applied": applied,
+            "skipped_existing": skipped_existing,
+            "entities_touched": len(touched),
+            "alpha": eff_alpha,
+        }
+    except Exception:
+        if not dry_run:
+            conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 def sync_q_from_session_outcomes(
     db_path: str | Path,
     *,
@@ -717,18 +907,17 @@ def sync_q_from_session_outcomes(
 ) -> dict[str, Any]:
     """Close the MemRL loop from cited `retrieval_utility` rows joined to real session outcomes.
 
-    Only updates entities with `retrieval_utility.cited = 1` that have settled
-    downstream outcomes (preferring `goal_outcomes.score` when present for that
-    `session_id`, otherwise mean `action_outcomes.success_score` with at least
-    `min_actions` rows via `COUNT(*)` so statusline schemas with `id` instead of
-    `action_id` work seamlessly).
-
-    - Uses canonical event keys (`goal:<outcome_id>:<entity_name>` for goal-backed
-      sessions, `ru:<id>` for action-only sessions) shared with `record_goal_outcome`.
-    - Keyset-pages through `retrieval_utility` and filters already-applied and
-      unsettled citations BEFORE filling `limit`, preventing batch starvation.
-    - Applies the batch atomically inside a single transaction (no per-row
-      `executescript` implicit commits).
+    Attribution and ordering invariants:
+    - Explicitly linked `goal_outcomes` (non-empty `linked_entities_json`) apply
+      ONLY to their named entities and NEVER credit unrelated session citations.
+    - Unlinked `goal_outcomes` (empty `linked_entities_json`) retain EVERY goal
+      in chronological order (`recorded_at ASC, outcome_id ASC`) and apply each
+      once per cited entity via canonical `goal:<outcome_id>:<entity_name>`.
+    - Action-outcome fallback (`AVG(success_score)` via `COUNT(*)`, supporting
+      statusline schemas with `id` instead of `action_id`) applies only to
+      sessions that have no `goal_outcomes`.
+    - Keyset-pages `retrieval_utility` and excludes applied and unsettled rows
+      before filling `limit`.
     """
     p = Path(db_path).expanduser()
     eff_alpha = configured_alpha(alpha)
@@ -745,7 +934,6 @@ def sync_q_from_session_outcomes(
             "skipped_existing": 0,
         }
 
-    # Read-only candidate scan when dry_run=True so inspection never writes to the DB.
     if dry_run:
         conn = sqlite3.connect(_ro_uri(p), uri=True, timeout=10.0)
     else:
@@ -769,6 +957,7 @@ def sync_q_from_session_outcomes(
         goal_cols = _table_columns(conn, "goal_outcomes")
         has_actions = {"session_id", "success_score"}.issubset(action_cols)
         has_goals = {"session_id", "score", "domain", "outcome_id"}.issubset(goal_cols)
+        has_linked_col = "linked_entities_json" in goal_cols
         if not has_actions and not has_goals:
             return {
                 "success": True,
@@ -787,17 +976,46 @@ def sync_q_from_session_outcomes(
                 for r in conn.execute("SELECT event_key FROM memrl_applied_events").fetchall()
             }
 
-        goal_by_session: dict[str, tuple[float, Optional[str], int]] = {}
+        # Retain ALL goals per session in chronological order and separate
+        # explicitly-linked goals from unlinked session-level goals.
+        sessions_with_goals: set[str] = set()
+        linked_goals_by_session: dict[str, list[tuple[float, Optional[str], int, set[str], str]]] = {}
+        unlinked_goals_by_session: dict[str, list[tuple[float, Optional[str], int, str]]] = {}
         if has_goals:
-            for sid, sc, dom, oid in conn.execute(
-                """
-                SELECT session_id, score, domain, outcome_id
-                FROM goal_outcomes
-                WHERE session_id IS NOT NULL AND session_id != ''
-                ORDER BY recorded_at ASC, outcome_id ASC
-                """
-            ).fetchall():
-                goal_by_session[str(sid)] = (float(sc), dom, int(oid))
+            if has_linked_col:
+                g_rows = conn.execute(
+                    """
+                    SELECT session_id, score, domain, outcome_id, linked_entities_json, recorded_at
+                    FROM goal_outcomes
+                    WHERE session_id IS NOT NULL AND session_id != ''
+                    ORDER BY recorded_at ASC, outcome_id ASC
+                    """
+                ).fetchall()
+            else:
+                g_rows = [
+                    (r[0], r[1], r[2], r[3], "[]", r[4])
+                    for r in conn.execute(
+                        """
+                        SELECT session_id, score, domain, outcome_id, recorded_at
+                        FROM goal_outcomes
+                        WHERE session_id IS NOT NULL AND session_id != ''
+                        ORDER BY recorded_at ASC, outcome_id ASC
+                        """
+                    ).fetchall()
+                ]
+            for sid_raw, sc, dom, oid, linked_raw, rec_at in g_rows:
+                sid = str(sid_raw).strip()
+                sessions_with_goals.add(sid)
+                linked_set = set(_parse_linked_entities_json(linked_raw))
+                ts_key = str(rec_at or "")
+                if linked_set:
+                    linked_goals_by_session.setdefault(sid, []).append(
+                        (float(sc), dom, int(oid), linked_set, ts_key)
+                    )
+                else:
+                    unlinked_goals_by_session.setdefault(sid, []).append(
+                        (float(sc), dom, int(oid), ts_key)
+                    )
 
         action_by_session: dict[str, tuple[float, int]] = {}
         if has_actions:
@@ -814,8 +1032,9 @@ def sync_q_from_session_outcomes(
                 action_by_session[str(sid)] = (max(0.0, min(1.0, float(avg_sc))), int(cnt))
 
         # Keyset-page through retrieval_utility, excluding already-applied and
-        # unsettled rows BEFORE filling `limit` so later citations are never starved.
-        pending: list[tuple[str, str, float, Optional[str], Optional[int], str]] = []
+        # unsettled rows BEFORE filling `limit`.
+        # Tuple: (sort_ts, sort_oid, sort_ru_id, ekey, ename, sc, dom, oid, src)
+        pending: list[tuple[str, int, int, str, str, float, Optional[str], Optional[int], str]] = []
         seen_pending_keys: set[str] = set()
         skipped_existing = 0
         skipped_unsettled = 0
@@ -841,30 +1060,58 @@ def sync_q_from_session_outcomes(
 
             for ru_id, sid_raw, ename_raw in ru_rows:
                 last_ru_id = int(ru_id)
-                ename = str(ename_raw).strip()[:200]
+                ename = str(ename_raw).strip()
                 sid = str(sid_raw).strip()
                 if not ename or _CFGI_RE.search(ename):
                     continue
-                if sid in goal_by_session:
-                    sc, dom, oid = goal_by_session[sid]
-                    ekey = goal_entity_event_key(oid, ename)
-                    src = "goal_outcome"
+
+                if sid in sessions_with_goals:
+                    matched_any = False
+                    # 1. Explicitly-linked goals apply ONLY if `ename` is in that goal's linked_entities.
+                    for sc, dom, oid, linked_set, ts_key in linked_goals_by_session.get(sid, ()):
+                        if ename not in linked_set:
+                            continue
+                        matched_any = True
+                        ekey = goal_entity_event_key(oid, ename)
+                        if ekey in applied_keys or ekey in seen_pending_keys:
+                            skipped_existing += 1
+                            continue
+                        seen_pending_keys.add(ekey)
+                        pending.append((ts_key, oid, last_ru_id, ekey, ename, sc, dom, oid, "goal_outcome"))
+                        if len(pending) >= lim:
+                            break
+                    # 2. Unlinked goals in this session apply chronologically to all cited entities.
+                    if len(pending) < lim:
+                        for sc, dom, oid, ts_key in unlinked_goals_by_session.get(sid, ()):
+                            matched_any = True
+                            ekey = goal_entity_event_key(oid, ename)
+                            if ekey in applied_keys or ekey in seen_pending_keys:
+                                skipped_existing += 1
+                                continue
+                            seen_pending_keys.add(ekey)
+                            pending.append((ts_key, oid, last_ru_id, ekey, ename, sc, dom, oid, "goal_outcome"))
+                            if len(pending) >= lim:
+                                break
+                    if not matched_any:
+                        # Session had only goals explicitly linked to other entities: do not misattribute.
+                        skipped_unsettled += 1
                 elif sid in action_by_session:
                     sc, _cnt = action_by_session[sid]
-                    dom, oid = None, None
                     ekey = f"ru:{last_ru_id}"
-                    src = "action_outcomes"
+                    if ekey in applied_keys or ekey in seen_pending_keys:
+                        skipped_existing += 1
+                        continue
+                    seen_pending_keys.add(ekey)
+                    pending.append(("", 0, last_ru_id, ekey, ename, sc, None, None, "action_outcomes"))
                 else:
                     skipped_unsettled += 1
                     continue
 
-                if ekey in applied_keys or ekey in seen_pending_keys:
-                    skipped_existing += 1
-                    continue
-                seen_pending_keys.add(ekey)
-                pending.append((ekey, ename, sc, dom, oid, src))
                 if len(pending) >= lim:
                     break
+
+        # Apply goal-backed events in strict chronological order (recorded_at, outcome_id, ru_id).
+        pending.sort(key=lambda row: (row[0], row[1], row[2]))
 
         if dry_run:
             return {
@@ -874,14 +1121,14 @@ def sync_q_from_session_outcomes(
                 "events_applied": 0,
                 "skipped_existing": skipped_existing,
                 "skipped_unsettled": skipped_unsettled,
-                "entities_touched": len({row[1] for row in pending}),
+                "entities_touched": len({row[4] for row in pending}),
                 "sample": [
                     {
-                        "event_key": row[0],
-                        "entity_name": row[1],
-                        "score": round(row[2], 4),
-                        "reward": round(score_to_reward(row[2]), 4),
-                        "source": row[5],
+                        "event_key": row[3],
+                        "entity_name": row[4],
+                        "score": round(row[5], 4),
+                        "reward": round(score_to_reward(row[5]), 4),
+                        "source": row[8],
                     }
                     for row in pending[:10]
                 ],
@@ -899,12 +1146,11 @@ def sync_q_from_session_outcomes(
                 "alpha": eff_alpha,
             }
 
-        # Ensure schema once before entering the batch transaction (no per-row executescript).
         ensure_memrl_schema(conn)
 
         applied = 0
         touched: set[str] = set()
-        for ekey, ename, sc, dom, oid, src in pending:
+        for _ts, _soid, _sru, ekey, ename, sc, dom, oid, src in pending:
             if oid is not None:
                 upd = apply_outcome_q_updates(
                     conn,
@@ -917,7 +1163,6 @@ def sync_q_from_session_outcomes(
                     ensure_schema=False,
                 )
             else:
-                # Action-outcome citation keyed by `ru:<id>`.
                 ev_cur = conn.execute(
                     """
                     INSERT OR IGNORE INTO memrl_applied_events (event_key, entity_name, source, reward)

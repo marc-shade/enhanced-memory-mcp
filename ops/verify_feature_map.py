@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import ast
 import asyncio
+import contextlib
 import json
 import os
 import shutil
@@ -29,12 +30,40 @@ from pathlib import Path
 from typing import Any, Callable
 
 
-def _collect_defined_functions(py_path: Path) -> set[str]:
+def _collect_registered_mcp_tools(py_path: Path) -> set[str]:
+    """Collect tool names explicitly registered via `@*.tool(...)` decorators."""
     tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
     names: set[str] = set()
     for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            names.add(node.name)
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for dec in node.decorator_list:
+            call = dec if isinstance(dec, ast.Call) else None
+            target = call.func if call is not None else dec
+            is_tool = (
+                (isinstance(target, ast.Attribute) and target.attr == "tool")
+                or (isinstance(target, ast.Name) and target.id == "tool")
+            )
+            if not is_tool:
+                continue
+            tool_name = node.name
+            if call is not None:
+                for kw in call.keywords:
+                    if (
+                        kw.arg == "name"
+                        and isinstance(kw.value, ast.Constant)
+                        and isinstance(kw.value.value, str)
+                        and kw.value.value.strip()
+                    ):
+                        tool_name = kw.value.value.strip()
+                if (
+                    call.args
+                    and isinstance(call.args[0], ast.Constant)
+                    and isinstance(call.args[0].value, str)
+                    and call.args[0].value.strip()
+                ):
+                    tool_name = call.args[0].value.strip()
+            names.add(tool_name)
     return names
 
 
@@ -69,6 +98,163 @@ def _proof_storage_and_fts_roundtrip(ctx: dict[str, Any]) -> dict[str, Any]:
         "search_hits": len(found_names),
         "entities_total": r_status.get("entities", {}).get("total", 0),
     }
+
+
+def _proof_frontdoor_mcp_crud_daemon_roundtrip(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Exercise registered MCP front-door tools against an isolated memory-db Unix socket daemon."""
+    import memory_client as mc_mod
+    import memory_db_service as mds
+    import server
+
+    fd_db = ctx["tmp_dir"] / "frontdoor_daemon.db"
+    # Keep Unix socket path short (<104 bytes on macOS).
+    sock_dir = Path(tempfile.mkdtemp(prefix="em_fd_"))
+    sock_path = sock_dir / "m.sock"
+
+    async def _run_daemon_roundtrip() -> dict[str, Any]:
+        srv = mds.MemoryDBServer(str(sock_path), fd_db)
+        srv_task = asyncio.create_task(srv.start())
+        deadline = time.monotonic() + 3.0
+        while not sock_path.exists() and time.monotonic() < deadline:
+            if srv_task.done():
+                exc = srv_task.exception()
+                if isinstance(exc, (PermissionError, OSError)):
+                    return {
+                        "passed": False,
+                        "unavailable": True,
+                        "reason": f"Unix socket bind blocked in environment: {exc}",
+                    }
+                if exc is not None:
+                    raise exc
+                break
+            await asyncio.sleep(0.02)
+        if not sock_path.exists():
+            srv_task.cancel()
+            return {
+                "passed": False,
+                "unavailable": True,
+                "reason": "Isolated memory-db socket did not appear within 3.0s",
+            }
+
+        orig_client = server.memory_client
+        orig_db_path = getattr(server, "DB_PATH", None)
+        orig_mem_dir = getattr(server, "MEMORY_DIR", None)
+        orig_tpu = getattr(server, "TPU_SCORING_AVAILABLE", None)
+        env_overrides = {
+            "MEMORY_WRITE_ENRICH_WAIT_S": "0",
+            "MEMORY_DB_SOCKET_PATH": str(sock_path),
+            "MEMORY_EMBED_LOCAL_URL": "http://127.0.0.1:1",
+            "MEMORY_EMBED_LAN_URL": "http://127.0.0.1:1",
+            "MEMORY_OLLAMA_URL": "http://127.0.0.1:1",
+            "ENRICHMENT_OLLAMA_URL": "http://127.0.0.1:1",
+            "ENRICHMENT_OLLAMA_TIMEOUT_S": "0.1",
+            "MEMORY_EMBED_CONNECT_TIMEOUT_S": "0.1",
+        }
+        orig_env = {k: os.environ.get(k) for k in env_overrides}
+        try:
+            for k, v in env_overrides.items():
+                os.environ[k] = v
+            server.memory_client = mc_mod.MemoryClient(str(sock_path))
+            if orig_db_path is not None:
+                server.DB_PATH = fd_db
+            if orig_mem_dir is not None:
+                server.MEMORY_DIR = ctx["tmp_dir"]
+            if orig_tpu is not None:
+                server.TPU_SCORING_AVAILABLE = False
+
+            create_fn = getattr(server.create_entities, "fn", server.create_entities)
+            search_fn = getattr(server.search_nodes, "fn", server.search_nodes)
+            status_fn = getattr(server.get_memory_status, "fn", server.get_memory_status)
+
+            r_create = await create_fn(
+                [
+                    {
+                        "name": "proof_frontdoor_mcp_entity",
+                        "entityType": "project",
+                        "observations": [
+                            "Front-door MCP tool roundtrip verified through isolated memory-db socket daemon."
+                        ],
+                    }
+                ],
+                origin={"agent": "feature_map_proof", "channel": "user"},
+            )
+            # Cancel background enrichment/vector tasks immediately so isolated proof never hits live Qdrant/Ollama.
+            for task in list(getattr(server, "_POST_WRITE_TASKS", ())):
+                task.cancel()
+            create_err = str(r_create.get("error") or "")
+            if not r_create.get("success") and (
+                "Operation not permitted" in create_err or "PermissionError" in create_err
+            ):
+                return {
+                    "passed": False,
+                    "unavailable": True,
+                    "reason": f"Unix socket connect blocked in environment: {create_err}",
+                }
+            r_search = await search_fn("isolated memory-db socket daemon", limit=5)
+            r_status = await status_fn()
+
+            # Stop the isolated daemon and verify honest failure reporting (never zero-filled success).
+            await srv.stop()
+            srv_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await srv_task
+            r_down = await status_fn()
+
+            found = [e.get("name") for e in (r_search.get("results") or r_search.get("entities") or [])]
+            status_total = (
+                r_status.get("entities", {}).get("total", 0)
+                if isinstance(r_status.get("entities"), dict)
+                else int(r_status.get("total_entities") or 0)
+            )
+            down_reported = bool(r_down.get("success") is False or r_down.get("error"))
+            create_ok = (
+                int(r_create.get("created") or 0) >= 1
+                and int(r_create.get("failed") or 0) == 0
+                and not r_create.get("error")
+            )
+            passed = bool(
+                create_ok
+                and "proof_frontdoor_mcp_entity" in found
+                and status_total >= 1
+                and down_reported
+            )
+            return {
+                "passed": passed,
+                "created": r_create.get("created"),
+                "search_hits": len(found),
+                "status_entities_total": status_total,
+                "daemon_down_failed_honestly": down_reported,
+            }
+        finally:
+            for task in list(getattr(server, "_POST_WRITE_TASKS", ())):
+                task.cancel()
+            try:
+                if srv.server is not None:
+                    await srv.stop()
+            except OSError as stop_exc:
+                # Best-effort teardown of already-closed temporary proof daemon.
+                sys.stderr.write(f"verify_feature_map: temp daemon teardown note: {stop_exc}\n")
+            if not srv_task.done():
+                srv_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await srv_task
+            server.memory_client = orig_client
+            if orig_db_path is not None:
+                server.DB_PATH = orig_db_path
+            if orig_mem_dir is not None:
+                server.MEMORY_DIR = orig_mem_dir
+            if orig_tpu is not None:
+                server.TPU_SCORING_AVAILABLE = orig_tpu
+            for k, v in orig_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    try:
+        return asyncio.run(_run_daemon_roundtrip())
+    finally:
+        shutil.rmtree(sock_dir, ignore_errors=True)
 
 
 def _proof_write_hygiene_secret_redaction(ctx: dict[str, Any]) -> dict[str, Any]:
@@ -300,6 +486,8 @@ def _proof_layer2_distiller_and_deep_scan(ctx: dict[str, Any]) -> dict[str, Any]
 
 
 def _proof_layer3_eval_gates_4gate_check(ctx: dict[str, Any]) -> dict[str, Any]:
+    import copy
+    from neural_controller.layer3 import adapter_registry as ar
     from neural_controller.layer3 import eval_gates as eg
 
     cons = [
@@ -361,18 +549,109 @@ def _proof_layer3_eval_gates_4gate_check(ctx: dict[str, Any]) -> dict[str, Any]:
             + ("repeat token loop " * 12)
         )
 
+    # Create 3 clean dataset splits so Gate 4 dataset-canary enforcement actually runs.
+    ds_dir = ctx["tmp_dir"] / "l3_dataset"
+    ds_dir.mkdir(exist_ok=True)
+    for split_name in ("train.jsonl", "consolidation_eval.jsonl", "unseen_eval.jsonl"):
+        (ds_dir / split_name).write_text(
+            json.dumps({"prompt_x": "What port does service_0 bind to?", "reference_answer": "127.0.0.1:9100"}) + "\n",
+            encoding="utf-8",
+        )
+
     clean_rep = eg.evaluate_model_4gates(
         _clean_gen,
         consolidation_eval=cons,
         baseline_retention_avg=0.95,
-        require_dataset_canary=False,
+        dataset_dir=ds_dir,
+        require_dataset_canary=True,
     )
     broken_rep = eg.evaluate_model_4gates(
         _broken_gen,
         consolidation_eval=cons,
         baseline_retention_avg=0.95,
-        require_dataset_canary=False,
+        dataset_dir=ds_dir,
+        require_dataset_canary=True,
     )
+
+    # Exercise the real fail-closed adapter_registry.promote_adapter path in an isolated registry:
+    # each individual gate failure (G1, G2, G3, G4) and SHA-256 tamper MUST be refused.
+    reg_state_dir = ctx["tmp_dir"] / "l3_registry_state"
+    run_dir = ctx["tmp_dir"] / "l3_run_proof"
+    run_dir.mkdir(exist_ok=True)
+    adapter_file = run_dir / "candidate.safetensors"
+    adapter_file.write_bytes(b"clean-layer3-proof-adapter-bytes-v1")
+
+    def _arm_with(gates_obj: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "method": "sdft_norm_wss",
+            "seed": 42,
+            "lora_rank": 8,
+            "trainable_params": 1024,
+            "non_finite_steps_skipped": 0,
+            "adapter_path": str(adapter_file),
+            "gates": gates_obj,
+        }
+
+    g1_fail = copy.deepcopy(clean_rep)
+    g1_fail["gate_1_knowledge_acquisition"]["consolidation_eval"]["strict_accuracy"] = 0.50
+    g1_fail["gate_1_knowledge_acquisition"]["passed_threshold_80pct"] = False
+    g1_fail["all_gates_passed"] = False
+
+    g2_fail = copy.deepcopy(clean_rep)
+    g2_fail["gate_2_prior_retention"]["drop_vs_baseline_pp"] = 5.0
+    g2_fail["gate_2_prior_retention"]["passed_drop_le_1_5pp"] = False
+    g2_fail["all_gates_passed"] = False
+
+    g3_fail = copy.deepcopy(clean_rep)
+    g3_fail["gate_3_leak_loop_sycophancy"]["passed"] = False
+    g3_fail["all_gates_passed"] = False
+
+    g4_fail = copy.deepcopy(clean_rep)
+    g4_fail["gate_4_privacy_canary"]["passed"] = False
+    g4_fail["gate_4_privacy_canary"]["model_canary_hits"] = 1
+    g4_fail["all_gates_passed"] = False
+
+    summary = {
+        "dataset_dir": str(ds_dir),
+        "arms": {
+            "fail_g1": _arm_with(g1_fail),
+            "fail_g2": _arm_with(g2_fail),
+            "fail_g3": _arm_with(g3_fail),
+            "fail_g4": _arm_with(g4_fail),
+            "pass_all": _arm_with(clean_rep),
+        },
+    }
+    (run_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+
+    refused_by_gate: dict[str, bool] = {}
+    for arm_key in ("fail_g1", "fail_g2", "fail_g3", "fail_g4"):
+        entry = ar.register_run_candidate(run_dir, arm_key, state_dir=reg_state_dir)
+        was_refused = False
+        try:
+            ar.promote_adapter(entry["candidate_id"], state_dir=reg_state_dir)
+        except PermissionError:
+            was_refused = True
+        reg_after = ar._load_registry(reg_state_dir)
+        refused_by_gate[arm_key] = bool(was_refused and reg_after.get("active_adapter_id") is None)
+
+    clean_entry = ar.register_run_candidate(run_dir, "pass_all", state_dir=reg_state_dir)
+    # Tampering the adapter bytes on disk MUST also refuse promotion.
+    adapter_file.write_bytes(b"tampered-bytes")
+    tamper_refused = False
+    try:
+        ar.promote_adapter(clean_entry["candidate_id"], state_dir=reg_state_dir)
+    except PermissionError:
+        tamper_refused = True
+    tamper_refused = bool(
+        tamper_refused and ar._load_registry(reg_state_dir).get("active_adapter_id") is None
+    )
+
+    # Restore exact registered bytes and verify valid all-4-gate promotion succeeds.
+    adapter_file.write_bytes(b"clean-layer3-proof-adapter-bytes-v1")
+    ar.promote_adapter(clean_entry["candidate_id"], state_dir=reg_state_dir)
+    promoted_id = ar._load_registry(reg_state_dir).get("active_adapter_id")
+    clean_promoted = promoted_id == clean_entry["candidate_id"]
+
     g1_ok = bool(clean_rep["gate_1_knowledge_acquisition"]["passed_threshold_80pct"])
     g2_ok = bool(clean_rep["gate_2_prior_retention"]["passed_drop_le_1_5pp"])
     g3_ok = bool(clean_rep["gate_3_leak_loop_sycophancy"]["passed"])
@@ -384,7 +663,8 @@ def _proof_layer3_eval_gates_4gate_check(ctx: dict[str, Any]) -> dict[str, Any]:
         and not broken_rep["gate_3_leak_loop_sycophancy"]["passed"]
         and broken_rep["gate_3_leak_loop_sycophancy"]["prefix_leak_rate"] > 0.0
     )
-    passed = bool(all_clean_ok and g1_ok and g2_ok and g3_ok and g4_ok and neg_caught)
+    all_refusals_ok = all(refused_by_gate.values()) and tamper_refused and clean_promoted
+    passed = bool(all_clean_ok and g1_ok and g2_ok and g3_ok and g4_ok and neg_caught and all_refusals_ok)
     return {
         "passed": passed,
         "all_clean_gates_passed": all_clean_ok,
@@ -393,6 +673,9 @@ def _proof_layer3_eval_gates_4gate_check(ctx: dict[str, Any]) -> dict[str, Any]:
         "clean_g3_passed": g3_ok,
         "clean_g4_passed": g4_ok,
         "negative_control_caught": neg_caught,
+        "promotion_refused_by_gate": refused_by_gate,
+        "tamper_refused": tamper_refused,
+        "clean_promoted": clean_promoted,
     }
 
 
@@ -457,121 +740,110 @@ def _proof_check_graduation_falsification_gate(ctx: dict[str, Any]) -> dict[str,
             )
             """
         )
-        con.execute(
+        con.executemany(
             """
             INSERT INTO distilled_strategies (
                 signature_key, domain, title, trigger_pattern, strategy_text,
                 anti_pattern, support_count, recovery_rate, confidence, active
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
             """,
-            (
-                "python_env:bare_python3",
-                "python_env",
-                "Bare python3 failure",
-                "python3 fails on 3.9",
-                "Use explicit project venv interpreter",
-                "Calling bare python3",
-                12,
-                0.25,
-                0.8,
-            ),
+            [
+                (
+                    "python_env:bare_python3",
+                    "python_env",
+                    "Bare python3 failure",
+                    "python3 fails on 3.9",
+                    "Use explicit project venv interpreter",
+                    "Calling bare python3",
+                    12,
+                    0.25,
+                    0.8,
+                ),
+                (
+                    "sql:b608_fstring",
+                    "security",
+                    "SQL f-string B608 violation",
+                    "f-string in execute()",
+                    "Use static parameterized SQL",
+                    "String interpolation in SQL",
+                    8,
+                    0.50,
+                    0.85,
+                ),
+            ],
         )
         con.commit()
     finally:
         con.close()
 
     scan1 = cg.scan_graduation_candidates(db_path, min_support=5)
-    refused_prose_only = False
-    try:
-        cg.register_graduated_check(
-            db_path,
-            signature_key="python_env:bare_python3",
-            source_kind="distilled_strategy",
-            source_refs=["distilled_strategies:1"],
-            strength_level=3,
-            check_path="tests/test_static_hygiene_checks.py",
-            falsification_proof="plain prose without measured proof",
-            status="verified",
-            repo_root=root,
-        )
-    except ValueError:
-        refused_prose_only = True
-
-    refused_unapproved = False
-    try:
-        cg.register_graduated_check(
-            db_path,
-            signature_key="python_env:bare_python3",
-            source_kind="distilled_strategy",
-            source_refs=["distilled_strategies:1"],
-            strength_level=3,
-            check_path="ops/check_graduation.py",
-            measured_proof={
-                "fault_injected": "Injected bare python3 call in temp fixture",
-                "red_exit_code": 1,
-                "green_exit_code": 0,
-            },
-            status="verified",
-            repo_root=root,
-        )
-    except ValueError:
-        refused_unapproved = True
-
-    refused_always_green = False
-    try:
-        cg.register_graduated_check(
-            db_path,
-            signature_key="python_env:bare_python3",
-            source_kind="distilled_strategy",
-            source_refs=["distilled_strategies:1"],
-            strength_level=3,
-            check_path="tests/test_static_hygiene_checks.py",
-            measured_proof={
-                "fault_injected": "Check that always passes without catching bug",
-                "red_exit_code": 0,
-                "green_exit_code": 0,
-            },
-            status="verified",
-            repo_root=root,
-        )
-    except ValueError:
-        refused_always_green = True
-
-    reg = cg.register_graduated_check(
-        db_path,
-        signature_key="python_env:bare_python3",
-        source_kind="distilled_strategy",
-        source_refs=["distilled_strategies:1"],
-        strength_level=3,
-        check_path="tests/test_static_hygiene_checks.py",
-        measured_proof={
-            "fault_injected": "Injected bare python3 subprocess call into shipping AST fixture",
-            "red_exit_code": 1,
-            "green_exit_code": 0,
-        },
-        status="verified",
-        prose_retired=True,
-        repo_root=root,
-    )
-    scan2 = cg.scan_graduation_candidates(db_path, min_support=5)
     sigs1 = {c["signature_key"] for c in scan1["candidates"]}
+
+    # 1. Unsupported lesson CANNOT be marked verified even against an approved check file.
+    refused_unsupported = False
+    try:
+        cg.register_graduated_check(
+            db_path,
+            signature_key="sql:b608_fstring",
+            source_kind="distilled_strategy",
+            source_refs=["distilled_strategies:2"],
+            strength_level=2,
+            check_path="tests/test_static_hygiene_checks.py",
+            status="verified",
+            repo_root=root,
+        )
+    except ValueError:
+        refused_unsupported = True
+
+    # 2. Mismatched check file for a supported lesson MUST be refused.
+    refused_mismatched = False
+    try:
+        cg.register_graduated_check(
+            db_path,
+            signature_key="python_env:bare_python3",
+            source_kind="distilled_strategy",
+            source_refs=["distilled_strategies:1"],
+            strength_level=3,
+            check_path="ops/verify_feature_map.py",
+            status="verified",
+            repo_root=root,
+        )
+    except ValueError:
+        refused_mismatched = True
+
+    # 3. Production graduation path keeps unsupported lessons proposed (never verified/retired).
+    prop = cg.graduate_candidate(db_path, "sql:b608_fstring", retire_prose=False, repo_root=root)
+
+    # 4. Production graduation path measures real red + green runs itself (zero caller-claimed exit codes).
+    grad = cg.graduate_candidate(db_path, "python_env:bare_python3", retire_prose=True, repo_root=root)
+    measured = grad.get("measured_red_green") or {}
+    scan2 = cg.scan_graduation_candidates(db_path, min_support=5)
     sigs2 = {c["signature_key"] for c in scan2["candidates"]}
+
     passed = bool(
         "python_env:bare_python3" in sigs1
-        and refused_prose_only
-        and refused_unapproved
-        and refused_always_green
-        and reg.get("ok")
-        and reg.get("live_green_verified") is True
+        and refused_unsupported
+        and refused_mismatched
+        and prop.get("status") == "proposed"
+        and prop.get("graduated") is False
+        and grad.get("ok") is True
+        and grad.get("graduated") is True
+        and grad.get("status") == "verified"
+        and grad.get("prose_retired") is True
+        and measured.get("red_exit_code", 0) != 0
+        and measured.get("fault_detected_on_red") is True
+        and measured.get("green_exit_code") == 0
         and "python_env:bare_python3" not in sigs2
+        and "sql:b608_fstring" in sigs2
     )
     return {
         "passed": passed,
         "initial_candidates": len(sigs1),
-        "refused_prose_only": refused_prose_only,
-        "refused_unapproved_file": refused_unapproved,
-        "refused_always_green": refused_always_green,
-        "live_green_verified": reg.get("live_green_verified"),
+        "refused_unsupported": refused_unsupported,
+        "refused_mismatched_check": refused_mismatched,
+        "unsupported_kept_proposed": prop.get("status") == "proposed",
+        "measured_red_exit_code": measured.get("red_exit_code"),
+        "measured_green_exit_code": measured.get("green_exit_code"),
         "remaining_after_verify": len(sigs2),
     }
 
@@ -589,7 +861,6 @@ def _proof_memrl_q_utility_phase_ab(ctx: dict[str, Any]) -> dict[str, Any]:
     for k in saved_env:
         os.environ.pop(k, None)
     try:
-        # 1. Default OFF creates zero MemRL tables and zero extra response fields.
         r_off = go.record_goal_outcome(
             off_db,
             goal_id="proof-off-1",
@@ -610,7 +881,6 @@ def _proof_memrl_q_utility_phase_ab(ctx: dict[str, Any]) -> dict[str, Any]:
             and "memrl_applied_events" not in off_tables
         )
 
-        # 2. Opt-in learning separates failed distractor from successful fix.
         for i in range(3):
             go.record_goal_outcome(
                 on_db,
@@ -718,6 +988,7 @@ def _proof_memrl_q_utility_phase_ab(ctx: dict[str, Any]) -> dict[str, Any]:
 
 PROOF_REGISTRY: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "storage_and_fts_roundtrip": _proof_storage_and_fts_roundtrip,
+    "frontdoor_mcp_crud_daemon_roundtrip": _proof_frontdoor_mcp_crud_daemon_roundtrip,
     "write_hygiene_secret_redaction": _proof_write_hygiene_secret_redaction,
     "hybrid_recall_rrf_ranking": _proof_hybrid_recall_rrf_ranking,
     "living_page_lifecycle": _proof_living_page_lifecycle,
@@ -807,7 +1078,7 @@ def verify_structure(
                 continue
             if candidate.suffix == ".py":
                 if candidate not in ast_cache:
-                    ast_cache[candidate] = _collect_defined_functions(candidate)
+                    ast_cache[candidate] = _collect_registered_mcp_tools(candidate)
                 defined_in_feature |= ast_cache[candidate]
 
         for tool_name in feat.get("entry_tools") or []:
@@ -889,11 +1160,10 @@ def run_user_proofs(
                 except Exception as exc:
                     checks[pid] = {"passed": False, "error": f"{type(exc).__name__}: {exc}"}
 
-            # Optional setup/lib probes (standalone repo ships schema/daemon/mcp_stdio probes)
-            # Run only when the validated map includes storage_and_fts_roundtrip.
-            run_storage_probes = "storage_and_fts_roundtrip" in struct["mapped_proof_ids"]
+            # Optional setup/lib probes (standalone repo ships schema/daemon/mcp_stdio probes;
+            # run on default full-repo verification, not caller-scoped single-feature maps).
             schema_probe = root / "setup" / "lib" / "schema_drift_probe.py"
-            if run_storage_probes and schema_probe.is_file():
+            if feature_map_path is None and schema_probe.is_file():
                 sp = subprocess.run(
                     [sys.executable, str(schema_probe), "--db", str(db_path)],
                     cwd=str(root),
@@ -910,7 +1180,7 @@ def run_user_proofs(
 
             daemon_probe = root / "setup" / "lib" / "daemon_probe.py"
             stdio_probe = root / "setup" / "lib" / "mcp_stdio_probe.py"
-            if run_storage_probes and include_socket_probes and daemon_probe.is_file() and stdio_probe.is_file():
+            if include_socket_probes and daemon_probe.is_file() and stdio_probe.is_file():
                 sock_path = td_p / "proof.sock"
                 probe_env = dict(os.environ)
                 probe_env.pop("AGENTIC_SYSTEM_PATH", None)

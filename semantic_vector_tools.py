@@ -23,16 +23,40 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sqlite3
 import threading
 import time
+from dataclasses import dataclass, field
+from pathlib import Path
 
 logger = logging.getLogger("enhanced-memory")
 
 _QDRANT_CACHE_LOCK = threading.Lock()
 _QDRANT_CLIENTS: dict[tuple[type, str], object] = {}
-_INDEXED_IDS_CACHE: dict[tuple[type, str, str], tuple[float, frozenset[int]]] = {}
+# Cache entry: (monotonic_ts, generation, frozenset[int] | None).
+# None means the collection exceeded MEMORY_QDRANT_INDEXED_IDS_MAX_CACHE.
+_INDEXED_IDS_CACHE: dict[
+    tuple[type, str, str], tuple[float, int, frozenset[int] | None]
+] = {}
+_INDEXED_IDS_GENERATION: dict[tuple[type, str, str], int] = {}
+
+
+@dataclass
+class _InflightScan:
+    generation: int
+    event: threading.Event = field(default_factory=threading.Event)
+    result: frozenset[int] | None = None
+    error: Exception | None = None
+    done: bool = False
+
+
+_INDEXED_IDS_INFLIGHT: dict[tuple[type, str, str], _InflightScan] = {}
 DEFAULT_INDEXED_IDS_TTL_S = 60.0
+DEFAULT_INDEXED_IDS_MAX_CACHE = 50000
+DEFAULT_SUPPRESS_CAP = 4000
+DEFAULT_MAX_REFILL_LIMIT = 10000
+_MAX_REFILL_ROUNDS = 12
 
 
 def _indexed_ids_ttl_s() -> float:
@@ -46,11 +70,77 @@ def _indexed_ids_ttl_s() -> float:
         return DEFAULT_INDEXED_IDS_TTL_S
 
 
+def _indexed_ids_max_cache() -> int:
+    raw = os.environ.get("MEMORY_QDRANT_INDEXED_IDS_MAX_CACHE", "").strip()
+    if not raw:
+        return DEFAULT_INDEXED_IDS_MAX_CACHE
+    try:
+        return int(raw)
+    except ValueError:
+        return DEFAULT_INDEXED_IDS_MAX_CACHE
+
+
+def _max_refill_limit(limit: int) -> int:
+    raw = os.environ.get("MEMORY_QDRANT_MAX_REFILL_LIMIT", "").strip()
+    if not raw:
+        return max(limit, DEFAULT_MAX_REFILL_LIMIT)
+    try:
+        parsed = int(raw)
+        return max(limit, parsed if parsed > 0 else DEFAULT_MAX_REFILL_LIMIT)
+    except ValueError:
+        return max(limit, DEFAULT_MAX_REFILL_LIMIT)
+
+
+def _close_client_safely(client: object) -> None:
+    close_fn = getattr(client, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception as exc:
+            logger.debug("semantic_recall: failed to close retired Qdrant client (%s)", exc)
+
+
 def _clear_qdrant_caches() -> None:
     """Reset cached Qdrant clients and indexed point ID sets (for tests or reloads)."""
     with _QDRANT_CACHE_LOCK:
+        retired = list(_QDRANT_CLIENTS.values())
         _QDRANT_CLIENTS.clear()
         _INDEXED_IDS_CACHE.clear()
+        for key in set(_INDEXED_IDS_GENERATION) | set(_INDEXED_IDS_INFLIGHT):
+            _INDEXED_IDS_GENERATION[key] = _INDEXED_IDS_GENERATION.get(key, 0) + 1
+        _INDEXED_IDS_INFLIGHT.clear()
+    for client in retired:
+        _close_client_safely(client)
+
+
+def _evict_qdrant_client(
+    qdrant_cls,
+    url: str,
+    *,
+    expected_client: object | None = None,
+) -> None:
+    """Invalidate a cached Qdrant client and every indexed-ID snapshot for that endpoint."""
+    key = (qdrant_cls, url)
+    retired = None
+    with _QDRANT_CACHE_LOCK:
+        current = _QDRANT_CLIENTS.get(key)
+        if current is not None and (expected_client is None or current is expected_client):
+            retired = _QDRANT_CLIENTS.pop(key, None)
+        cache_keys = [
+            ck
+            for ck in (
+                set(_INDEXED_IDS_CACHE)
+                | set(_INDEXED_IDS_GENERATION)
+                | set(_INDEXED_IDS_INFLIGHT)
+            )
+            if ck[0] is qdrant_cls and ck[1] == url
+        ]
+        for ck in cache_keys:
+            _INDEXED_IDS_CACHE.pop(ck, None)
+            _INDEXED_IDS_INFLIGHT.pop(ck, None)
+            _INDEXED_IDS_GENERATION[ck] = _INDEXED_IDS_GENERATION.get(ck, 0) + 1
+    if retired is not None:
+        _close_client_safely(retired)
 
 
 def _get_qdrant_client(qdrant_cls, url: str):
@@ -63,60 +153,260 @@ def _get_qdrant_client(qdrant_cls, url: str):
         return client
 
 
+def _scroll_indexed_ids_bounded(
+    qdrant_cls,
+    url: str,
+    collection: str,
+    max_cache: int,
+) -> frozenset[int] | None:
+    """Scroll up to `max_cache` point IDs from Qdrant with one client-recovery retry."""
+    if max_cache <= 0:
+        return None
+
+    for attempt in range(2):
+        client = _get_qdrant_client(qdrant_cls, url)
+        ids: set[int] = set()
+        offset = None
+        page_size = min(10000, max_cache + 1)
+        try:
+            while True:
+                kwargs = {
+                    "collection_name": collection,
+                    "limit": page_size,
+                    "with_payload": False,
+                    "with_vectors": False,
+                }
+                if offset is not None:
+                    kwargs["offset"] = offset
+                pts, next_offset = client.scroll(**kwargs)
+                for p in pts:
+                    ids.add(int(p.id))
+                    if len(ids) > max_cache:
+                        logger.warning(
+                            "semantic_recall: collection %s exceeds %d indexed-ID cache cap; "
+                            "falling back to progressive post-filtering",
+                            collection,
+                            max_cache,
+                        )
+                        return None
+                if next_offset is None or not pts:
+                    break
+                offset = next_offset
+            return frozenset(ids)
+        except Exception:
+            _evict_qdrant_client(qdrant_cls, url, expected_client=client)
+            if attempt == 1:
+                raise
+    return None
+
+
 def _get_indexed_ids(
     qdrant_cls,
     url: str,
     collection: str,
     *,
     force_refresh: bool = False,
-) -> frozenset[int]:
-    """Return cached Qdrant point IDs for `collection`, scrolling only on miss/expiry/refresh."""
+) -> frozenset[int] | None:
+    """Return cached Qdrant point IDs for `collection`, coalescing concurrent misses.
+
+    Returns `None` if the collection exceeds `MEMORY_QDRANT_INDEXED_IDS_MAX_CACHE`,
+    signaling the caller to use progressive post-filtering rather than unbounded RAM.
+    """
     ttl = _indexed_ids_ttl_s()
+    max_cache = _indexed_ids_max_cache()
+    if max_cache <= 0:
+        return None
+
     key = (qdrant_cls, url, collection)
-    now = time.monotonic()
-    if not force_refresh and ttl > 0.0:
-        with _QDRANT_CACHE_LOCK:
-            cached = _INDEXED_IDS_CACHE.get(key)
-            if cached is not None and (now - cached[0]) < ttl:
-                return cached[1]
+    if ttl <= 0.0:
+        return _scroll_indexed_ids_bounded(qdrant_cls, url, collection, max_cache)
 
-    client = _get_qdrant_client(qdrant_cls, url)
-    ids: set[int] = set()
-    offset = None
     while True:
-        kwargs = {
-            "collection_name": collection,
-            "limit": 100000,
-            "with_payload": False,
-            "with_vectors": False,
-        }
-        if offset is not None:
-            kwargs["offset"] = offset
-        pts, next_offset = client.scroll(**kwargs)
-        for p in pts:
-            ids.add(p.id)
-        if next_offset is None or not pts:
-            break
-        offset = next_offset
-
-    frozen = frozenset(ids)
-    if ttl > 0.0:
+        now = time.monotonic()
+        scan: _InflightScan | None = None
+        is_owner = False
         with _QDRANT_CACHE_LOCK:
-            _INDEXED_IDS_CACHE[key] = (time.monotonic(), frozen)
-    return frozen
+            if not force_refresh:
+                cached = _INDEXED_IDS_CACHE.get(key)
+                if cached is not None and (now - cached[0]) < ttl:
+                    return cached[2]
+                existing = _INDEXED_IDS_INFLIGHT.get(key)
+                if existing is not None:
+                    scan = existing
+                else:
+                    gen = _INDEXED_IDS_GENERATION.get(key, 0) + 1
+                    _INDEXED_IDS_GENERATION[key] = gen
+                    scan = _InflightScan(generation=gen)
+                    _INDEXED_IDS_INFLIGHT[key] = scan
+                    is_owner = True
+            else:
+                gen = _INDEXED_IDS_GENERATION.get(key, 0) + 1
+                _INDEXED_IDS_GENERATION[key] = gen
+                scan = _InflightScan(generation=gen)
+                _INDEXED_IDS_INFLIGHT[key] = scan
+                is_owner = True
+
+        if not is_owner:
+            assert scan is not None
+            scan.event.wait()
+            if scan.error is not None:
+                raise scan.error
+            with _QDRANT_CACHE_LOCK:
+                cached = _INDEXED_IDS_CACHE.get(key)
+                if cached is not None and cached[1] >= scan.generation:
+                    return cached[2]
+            return scan.result
+
+        assert scan is not None
+        try:
+            result = _scroll_indexed_ids_bounded(qdrant_cls, url, collection, max_cache)
+        except Exception as exc:
+            with _QDRANT_CACHE_LOCK:
+                if _INDEXED_IDS_INFLIGHT.get(key) is scan:
+                    _INDEXED_IDS_INFLIGHT.pop(key, None)
+                scan.error = exc
+                scan.done = True
+                scan.event.set()
+            raise
+
+        with _QDRANT_CACHE_LOCK:
+            if _INDEXED_IDS_INFLIGHT.get(key) is scan:
+                _INDEXED_IDS_INFLIGHT.pop(key, None)
+            current_gen = _INDEXED_IDS_GENERATION.get(key, 0)
+            if current_gen == scan.generation:
+                _INDEXED_IDS_CACHE[key] = (time.monotonic(), scan.generation, result)
+                scan.result = result
+            else:
+                cached = _INDEXED_IDS_CACHE.get(key)
+                if cached is not None and cached[1] > scan.generation:
+                    scan.result = cached[2]
+                else:
+                    scan.result = result
+            scan.done = True
+            scan.event.set()
+        return scan.result
+
+
+def _ro_sqlite_connect(db_path) -> sqlite3.Connection:
+    ro_uri = f"{Path(db_path).expanduser().resolve().as_uri()}?mode=ro"
+    return sqlite3.connect(ro_uri, uri=True, timeout=1.0)
+
+
+def _validate_and_load_scope(db_path, scope: str) -> tuple[list[int] | None, dict | None]:
+    """Validate `scope` and load matching entity IDs before calling any embedder."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", scope):
+        return None, {
+            "error": f"invalid scope {scope!r}",
+            "count": 0,
+            "results": [],
+        }
+    con = _ro_sqlite_connect(db_path)
+    try:
+        has_tbl = con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_scope'"
+        ).fetchone()
+        if not has_tbl:
+            return None, {
+                "error": "memory_scope table missing; run memory_promotion.py",
+                "count": 0,
+                "results": [],
+            }
+        known = {r[0] for r in con.execute("SELECT DISTINCT scope FROM memory_scope")}
+        if scope not in known:
+            return None, {
+                "error": f"unknown scope {scope!r}",
+                "known_scopes": sorted(known),
+                "count": 0,
+                "results": [],
+            }
+        scope_ids = [
+            int(r[0])
+            for r in con.execute(
+                "SELECT e.id FROM memory_scope ms "
+                "JOIN entities e ON e.name = ms.entity_name "
+                "WHERE ms.scope = ?",
+                (scope,),
+            )
+        ]
+        return scope_ids, None
+    finally:
+        con.close()
+
+
+def _load_suppression_set(db_path, include_superseded: bool) -> set[int]:
+    """Load suppressed entity IDs from SQLite; raises on DB failure (never fails open)."""
+    con = _ro_sqlite_connect(db_path)
+    try:
+        if include_superseded:
+            sup_sql = (
+                "SELECT id FROM entities "
+                "WHERE archived_at IS NOT NULL "
+                "OR tier IN ('archive', 'quarantine')"
+            )
+        else:
+            sup_sql = (
+                "SELECT id FROM entities "
+                "WHERE archived_at IS NOT NULL "
+                "OR superseded_by IS NOT NULL "
+                "OR tier IN ('archive', 'quarantine')"
+            )
+        return {int(r[0]) for r in con.execute(sup_sql)}
+    finally:
+        con.close()
+
+
+def _load_live_among_ids(
+    db_path,
+    candidate_ids: list[int],
+    include_superseded: bool,
+) -> set[int]:
+    """Re-verify candidate point IDs against live SQLite visibility; raises on DB failure."""
+    if not candidate_ids:
+        return set()
+    unique_ids = list(dict.fromkeys(int(i) for i in candidate_ids))
+    if include_superseded:
+        sql = (
+            "SELECT id FROM entities "
+            "WHERE id IN (SELECT value FROM json_each(?)) "
+            "AND archived_at IS NULL "
+            "AND COALESCE(tier, '') NOT IN ('archive', 'quarantine')"
+        )
+    else:
+        sql = (
+            "SELECT id FROM entities "
+            "WHERE id IN (SELECT value FROM json_each(?)) "
+            "AND archived_at IS NULL "
+            "AND superseded_by IS NULL "
+            "AND COALESCE(tier, '') NOT IN ('archive', 'quarantine')"
+        )
+    live: set[int] = set()
+    con = _ro_sqlite_connect(db_path)
+    try:
+        for i in range(0, len(unique_ids), 500):
+            chunk = unique_ids[i : i + 500]
+            for row in con.execute(sql, (json.dumps(chunk),)):
+                live.add(int(row[0]))
+    finally:
+        con.close()
+    return live
 
 
 def _make_can_view(db_path):
-    """Return the visibility ACL checker bound to this database.
+    """Lazily import the visibility ACL checker (governance sidecar)."""
+    import sys
 
-    visibility.py ships in this repository so viewer-scoped filtering works
-    standalone without walking outside the tree.
-    """
+    _mf = (
+        Path(__file__).resolve().parent.parent.parent
+        / "intelligent-agents"
+        / "memory_federation"
+    )
+    if str(_mf) not in sys.path and _mf.exists():
+        sys.path.insert(0, str(_mf))
 
     def can_view(entity_id, viewer):
         from visibility import can_view as _cv
 
-        return _cv(str(db_path), entity_id, viewer)
+        return _cv(db_path, entity_id, viewer)
 
     return can_view
 
@@ -149,99 +439,30 @@ async def semantic_recall_json(
         from retrieval_quality import vector_low_confidence
 
         collection = collection_for(DEFAULT_MODEL)
-        SUPPRESS_CAP = 4000
+        suppress_cap = DEFAULT_SUPPRESS_CAP
 
-        def _load_sqlite_filters():
-            sup_set: set[int] = set()
-            try:
-                _c = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-                try:
-                    if include_superseded:
-                        _sup_sql = (
-                            "SELECT id FROM entities "
-                            "WHERE archived_at IS NOT NULL OR tier = 'quarantine'"
-                        )
-                    else:
-                        _sup_sql = (
-                            "SELECT id FROM entities "
-                            "WHERE archived_at IS NOT NULL "
-                            "OR superseded_by IS NOT NULL "
-                            "OR tier = 'quarantine'"
-                        )
-                    sup_set = {int(r[0]) for r in _c.execute(_sup_sql)}
-                finally:
-                    _c.close()
-            except Exception as exc:  # reported, never silently skipped
-                logging.getLogger(__name__).warning(
-                    "semantic_recall: could not load suppression set (%s); "
-                    "results may include retired memories",
-                    exc,
-                )
+        # Validate scoped requests BEFORE invoking any embedding backend so
+        # invalid/unknown scopes return immediately and never lose their error
+        # when the embedder is down.
+        scope_ids: list[int] | None = None
+        if scope is not None:
+            scope_ids, scope_err = await asyncio.to_thread(
+                _validate_and_load_scope, db_path, scope
+            )
+            if scope_err is not None:
+                return json.dumps(scope_err)
 
-            scope_ids: list[int] | None = None
-            scope_err: dict | None = None
-            if scope is not None:
-                import re as _re
-
-                if not _re.fullmatch(r"[A-Za-z0-9_-]{1,64}", scope):
-                    scope_err = {
-                        "error": f"invalid scope {scope!r}",
-                        "count": 0,
-                        "results": [],
-                    }
-                else:
-                    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-                    try:
-                        has_tbl = con.execute(
-                            "SELECT 1 FROM sqlite_master WHERE type='table' "
-                            "AND name='memory_scope'"
-                        ).fetchone()
-                        if not has_tbl:
-                            scope_err = {
-                                "error": "memory_scope table missing; run memory_promotion.py",
-                                "count": 0,
-                                "results": [],
-                            }
-                        else:
-                            known = {
-                                r[0]
-                                for r in con.execute(
-                                    "SELECT DISTINCT scope FROM memory_scope"
-                                )
-                            }
-                            if scope not in known:
-                                scope_err = {
-                                    "error": f"unknown scope {scope!r}",
-                                    "known_scopes": sorted(known),
-                                    "count": 0,
-                                    "results": [],
-                                }
-                            else:
-                                scope_ids = [
-                                    int(r[0])
-                                    for r in con.execute(
-                                        "SELECT e.id FROM memory_scope ms "
-                                        "JOIN entities e ON e.name = ms.entity_name "
-                                        "WHERE ms.scope = ?",
-                                        (scope,),
-                                    )
-                                ]
-                    finally:
-                        con.close()
-            return sup_set, scope_ids, scope_err
-
-        # Run SQLite filter prep concurrently with query embedding so local I/O
-        # overlaps with Ollama inference.
-        (suppressed_set, scope_ids, scope_err), outcome = await asyncio.gather(
-            asyncio.to_thread(_load_sqlite_filters),
+        # Overlap SQLite suppression load with query embedding. If SQLite fails,
+        # propagate the error (fail closed) so retired memories never leak.
+        suppressed_set, outcome = await asyncio.gather(
+            asyncio.to_thread(_load_suppression_set, db_path, include_superseded),
             asyncio.to_thread(embed_with_fallback, [query], DEFAULT_MODEL),
         )
-        if scope_err is not None:
-            return json.dumps(scope_err)
 
         def _build_qfilter(sup_set: set[int], *, force_refresh: bool = False):
             local_conds = []
             local_must_not = []
+            server_excluded = True
             if scope_ids is not None:
                 from qdrant_client.models import HasIdCondition
 
@@ -258,7 +479,10 @@ async def semantic_recall_json(
                         collection,
                         force_refresh=force_refresh,
                     )
-                    sup_list = [i for i in sup_set if i in indexed]
+                    if indexed is not None:
+                        sup_list = [i for i in sup_set if i in indexed]
+                    else:
+                        sup_list = list(sup_set)
                 except Exception as exc:
                     logging.getLogger(__name__).warning(
                         "semantic_recall: could not read the point set (%s); "
@@ -267,12 +491,13 @@ async def semantic_recall_json(
                     )
                     sup_list = list(sup_set)
 
-                if len(sup_list) > SUPPRESS_CAP:
+                if len(sup_list) > suppress_cap:
+                    server_excluded = False
                     logging.getLogger(__name__).warning(
-                        "semantic_recall: %d indexed suppressed entities exceeds "
-                        "the %d cap; retired memories may be returned",
+                        "semantic_recall: %d suppressed entities exceeds "
+                        "the %d cap; using progressive live post-filtering",
                         len(sup_list),
-                        SUPPRESS_CAP,
+                        suppress_cap,
                     )
                 elif sup_list:
                     local_must_not.append(HasIdCondition(has_id=sup_list))
@@ -280,33 +505,96 @@ async def semantic_recall_json(
             if local_conds or local_must_not:
                 from qdrant_client.models import Filter
 
-                return Filter(
-                    must=local_conds or None,
-                    must_not=local_must_not or None,
+                return (
+                    Filter(
+                        must=local_conds or None,
+                        must_not=local_must_not or None,
+                    ),
+                    server_excluded,
                 )
-            return None
+            return None, server_excluded
+
+        def _query_points_with_recovery(
+            qv_vec, fetch_limit: int, qf, current_server_excluded: bool, cur_sup: set[int]
+        ):
+            """Execute Qdrant query_points, evicting and retrying once on client error."""
+            cur_qf = qf
+            cur_se = current_server_excluded
+            for attempt in range(2):
+                client = _get_qdrant_client(QdrantClient, QDRANT)
+                try:
+                    pts = client.query_points(
+                        collection,
+                        query=qv_vec,
+                        limit=fetch_limit,
+                        query_filter=cur_qf,
+                    ).points
+                    return pts, cur_qf, cur_se
+                except Exception:
+                    _evict_qdrant_client(QdrantClient, QDRANT, expected_client=client)
+                    if attempt == 1:
+                        raise
+                    cur_qf, cur_se = _build_qfilter(cur_sup, force_refresh=False)
+            return [], cur_qf, cur_se
 
         def _query_qdrant(qv_vec):
-            client = _get_qdrant_client(QdrantClient, QDRANT)
-            qf = _build_qfilter(suppressed_set, force_refresh=False)
-            raw_hits = client.query_points(
-                collection,
-                query=qv_vec,
-                limit=limit,
-                query_filter=qf,
-            ).points
-            if not suppressed_set:
-                return raw_hits
-            live_hits = [h for h in raw_hits if int(h.id) not in suppressed_set]
-            if len(live_hits) < len(raw_hits):
-                qf_fresh = _build_qfilter(suppressed_set, force_refresh=True)
-                refreshed = client.query_points(
-                    collection,
-                    query=qv_vec,
-                    limit=limit,
-                    query_filter=qf_fresh,
-                ).points
-                live_hits = [h for h in refreshed if int(h.id) not in suppressed_set]
+            if limit <= 0:
+                return []
+
+            effective_sup = set(suppressed_set)
+            qf, server_excluded = _build_qfilter(effective_sup, force_refresh=False)
+            max_window = _max_refill_limit(limit)
+
+            # Fast path when server-side exclusion is active: request exact `limit`.
+            # When over-cap (no server-side must_not), start with a wider window.
+            fetch_limit = limit if server_excluded else min(max_window, max(limit * 4, limit + 8))
+            refreshed_index = False
+            live_hits = []
+
+            for _ in range(_MAX_REFILL_ROUNDS):
+                raw_hits, qf, server_excluded = _query_points_with_recovery(
+                    qv_vec, fetch_limit, qf, server_excluded, effective_sup
+                )
+                if not raw_hits:
+                    return []
+
+                # Always re-verify returned IDs against CURRENT SQLite visibility
+                # (catches mid-flight archive/quarantine/supersede/delete).
+                live_ids = _load_live_among_ids(
+                    db_path, [int(h.id) for h in raw_hits], include_superseded
+                )
+                live_hits = [h for h in raw_hits if int(h.id) in live_ids]
+
+                if len(live_hits) >= limit:
+                    return live_hits[:limit]
+
+                exhausted = len(raw_hits) < fetch_limit
+                dropped_any = len(live_hits) < len(raw_hits)
+
+                if not dropped_any or exhausted:
+                    return live_hits
+
+                # At least one hit was hidden/stale; record newly discovered hidden IDs.
+                for h in raw_hits:
+                    hid = int(h.id)
+                    if hid not in live_ids:
+                        effective_sup.add(hid)
+
+                if server_excluded and not refreshed_index:
+                    # Refresh indexed IDs once and re-query with updated must_not so
+                    # newly indexed retired points or mid-flight quarantines are
+                    # excluded server-side and top-k refills cleanly.
+                    refreshed_index = True
+                    qf, server_excluded = _build_qfilter(effective_sup, force_refresh=True)
+                    if server_excluded:
+                        continue
+                    fetch_limit = min(max_window, max(limit * 4, limit + 8))
+                    continue
+
+                if fetch_limit >= max_window:
+                    return live_hits
+                fetch_limit = min(max_window, max(fetch_limit * 2, limit * 4))
+
             return live_hits
 
         qv = outcome.vectors[0]
@@ -612,14 +900,13 @@ async def fused_recall_json(
     candidate_pool = [t[2] for t in kept[:pool_limit]]
 
     # Layer 1 (gated Head B OWM reranking + Head A S3 1-hop graph expansion) + Layer 2
-    # (strict k=1 distilled_strategy). Strictly post-gate (runs after ACL, scope,
-    # suppression, and validity filters). Preserves `rrf_score` verbatim; fail-open.
+    # (strict k=1 distilled_strategy). Strictly post-gate (runs after ACL, scope, suppression,
+    # and validity filters). Preserves `rrf_score` verbatim; fail-open with explicit status.
     neural_routing: dict = {"rerank_active": False, "reason": "not_run"}
     deep_rerank_meta: dict | None = None
     distilled_strategy: dict | None = None
     living_pages_hits: list[dict] = []
     graph_neighbors: list[dict] = []
-    reranked_pool = list(candidate_pool)
     try:
         from neural_controller.live_serving import (
             _fetch_snippets_by_name,
@@ -650,9 +937,7 @@ async def fused_recall_json(
                 max_candidates=10,
             )
             reranked_pool = deep_reordered + reranked_pool[len(pool_for_deep) :]
-
         results = reranked_pool[: max(0, limit)]
-
         if viewer_agent is None:
             distilled_strategy = await asyncio.to_thread(
                 lookup_top1_strategy, db_path, query, scope=scope
@@ -774,9 +1059,9 @@ def register_semantic_vector_tools(app, db_path, search_nodes_fn=None):
         Returns:
             JSON string: {query, count, confidence, low_confidence, mode, fusion,
                           embedder?, degraded?, excluded_invalid, deep_rerank?,
-                          results: [{name, entity_type, score,
-                          rrf_score, lexical_rank, dense_rank, deep_rerank_p?,
-                          superseded_by?, valid_until?}]}
+                          results: [{name, entity_type, score, rrf_score,
+                                     lexical_rank, dense_rank, deep_rerank_p?,
+                                     superseded_by?, valid_until?}]}
         """
         return await fused_recall_json(
             db_path,

@@ -46,6 +46,7 @@ def _make_minimal_db(db_path: Path) -> None:
         );
         CREATE TABLE forgetting_curves (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            entity_id INTEGER,
             initial_strength REAL,
             current_strength REAL
         );
@@ -80,7 +81,7 @@ def _make_minimal_db(db_path: Path) -> None:
     conn.execute(
         "INSERT INTO observations (entity_id, content) VALUES (1, 'Always manage ML experiment configs with Hydra snapshots and verify z3 proofs.')"
     )
-    conn.execute("INSERT INTO forgetting_curves (initial_strength, current_strength) VALUES (1.0, 0.4)")
+    conn.execute("INSERT INTO forgetting_curves (entity_id, initial_strength, current_strength) VALUES (1, 1.0, 0.4)")
     conn.execute(
         "INSERT INTO retrieval_log (session_id, query, entity_id, rank, source, retrieved_at, cited) "
         "VALUES ('unknown', 'hydra config', 1, 0, 'search_nodes', '2026-12-28T00:00:00+00:00', 0)"
@@ -206,15 +207,19 @@ def test_observability_report_flags_real_alerts_and_renders_cleanly(tmp_path):
         hindsight_url="http://127.0.0.1:9",
         repo_root=tmp_path,
         work_tmp=tmp_path,
+        forgetting_audit_path=tmp_path / "missing_audit.jsonl",
         probe_hindsight=False,
     )
     surfaces = {a["surface"] for a in rep["alerts"]}
     assert "retrieval_log" in surfaces
-    assert "memory_traces" in surfaces
+    assert "citation_feedback" in surfaces
     assert "decay" in surfaces
     assert "recall_shadow" in surfaces
     assert "memory_md" in surfaces
-    assert "hindsight" in surfaces
+    # Hindsight offline alert must be suppressed when HTTP probing is disabled.
+    assert "hindsight" not in surfaces
+    assert rep["hindsight"]["status"] == "unprobed"
+    assert rep["hindsight"]["daemon_live"] is None
     rendered = mor.render_report(rep)
     assert "MEMORY OBSERVABILITY & EVAL SCORECARD" in rendered
     assert "ALERTS & BLIND SPOTS" in rendered
