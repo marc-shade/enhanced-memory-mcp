@@ -24,8 +24,86 @@ import json
 import logging
 import os
 import sqlite3
+import threading
+import time
 
 logger = logging.getLogger("enhanced-memory")
+
+_QDRANT_CACHE_LOCK = threading.Lock()
+_QDRANT_CLIENTS: dict[tuple[type, str], object] = {}
+_INDEXED_IDS_CACHE: dict[tuple[type, str, str], tuple[float, frozenset[int]]] = {}
+DEFAULT_INDEXED_IDS_TTL_S = 60.0
+
+
+def _indexed_ids_ttl_s() -> float:
+    raw = os.environ.get("MEMORY_QDRANT_INDEXED_IDS_TTL_S", "").strip()
+    if not raw:
+        return DEFAULT_INDEXED_IDS_TTL_S
+    try:
+        val = float(raw)
+        return max(0.0, val) if val == val else DEFAULT_INDEXED_IDS_TTL_S
+    except ValueError:
+        return DEFAULT_INDEXED_IDS_TTL_S
+
+
+def _clear_qdrant_caches() -> None:
+    """Reset cached Qdrant clients and indexed point ID sets (for tests or reloads)."""
+    with _QDRANT_CACHE_LOCK:
+        _QDRANT_CLIENTS.clear()
+        _INDEXED_IDS_CACHE.clear()
+
+
+def _get_qdrant_client(qdrant_cls, url: str):
+    key = (qdrant_cls, url)
+    with _QDRANT_CACHE_LOCK:
+        client = _QDRANT_CLIENTS.get(key)
+        if client is None:
+            client = qdrant_cls(url=url)
+            _QDRANT_CLIENTS[key] = client
+        return client
+
+
+def _get_indexed_ids(
+    qdrant_cls,
+    url: str,
+    collection: str,
+    *,
+    force_refresh: bool = False,
+) -> frozenset[int]:
+    """Return cached Qdrant point IDs for `collection`, scrolling only on miss/expiry/refresh."""
+    ttl = _indexed_ids_ttl_s()
+    key = (qdrant_cls, url, collection)
+    now = time.monotonic()
+    if not force_refresh and ttl > 0.0:
+        with _QDRANT_CACHE_LOCK:
+            cached = _INDEXED_IDS_CACHE.get(key)
+            if cached is not None and (now - cached[0]) < ttl:
+                return cached[1]
+
+    client = _get_qdrant_client(qdrant_cls, url)
+    ids: set[int] = set()
+    offset = None
+    while True:
+        kwargs = {
+            "collection_name": collection,
+            "limit": 100000,
+            "with_payload": False,
+            "with_vectors": False,
+        }
+        if offset is not None:
+            kwargs["offset"] = offset
+        pts, next_offset = client.scroll(**kwargs)
+        for p in pts:
+            ids.add(p.id)
+        if next_offset is None or not pts:
+            break
+        offset = next_offset
+
+    frozen = frozenset(ids)
+    if ttl > 0.0:
+        with _QDRANT_CACHE_LOCK:
+            _INDEXED_IDS_CACHE[key] = (time.monotonic(), frozen)
+    return frozen
 
 
 def _make_can_view(db_path):
@@ -70,171 +148,169 @@ async def semantic_recall_json(
         from qdrant_client import QdrantClient
         from retrieval_quality import vector_low_confidence
 
-        conditions = []
-        must_not = []
-
-        # Suppression parity with search_nodes (added 2026-08-09).
-        #
-        # memory_db_service._visibility() excludes archived_at, superseded_by
-        # and tier='quarantine' from every SQL search. This path honoured
-        # NONE of them, so a fact retired in SQLite stayed fully recallable
-        # by meaning -- and this is the path _proactive_recall uses to inject
-        # memories into prompts, so it is the one that matters most.
-        #
-        # Demonstrated the same day: eleven April-2026 ARC score reports were
-        # marked superseded, disappeared from search_nodes immediately, and
-        # "what is the current leaderboard score" still returned the April
-        # snapshot as the TOP semantic hit. This is the identical shape as
-        # the 2026-07-24 quarantine incident, where search_nodes and the
-        # indexer honoured tier='quarantine' and the injection path did not.
-        #
-        # Excluded by id rather than payload, because suppression lives in
-        # SQLite and is not mirrored into the Qdrant payload.
-        try:
-            _c = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-            try:
-                if include_superseded:
-                    _sup_sql = (
-                        "SELECT id FROM entities "
-                        "WHERE archived_at IS NOT NULL OR tier = 'quarantine'"
-                    )
-                else:
-                    _sup_sql = (
-                        "SELECT id FROM entities "
-                        "WHERE archived_at IS NOT NULL "
-                        "OR superseded_by IS NOT NULL "
-                        "OR tier = 'quarantine'"
-                    )
-                suppressed = [r[0] for r in _c.execute(_sup_sql)]
-            finally:
-                _c.close()
-        except Exception as exc:  # reported, never silently skipped
-            logging.getLogger(__name__).warning(
-                "semantic_recall: could not load suppression set (%s); "
-                "results may include retired memories",
-                exc,
-            )
-            suppressed = []
-
-        # Only the suppressed entities that are actually INDEXED matter.
-        # Taking the whole SQLite suppression set produced 9,962 ids, blew
-        # the cap, and disabled the filter entirely -- while just 11 of them
-        # existed as points. Intersecting with the collection is what makes
-        # the payload small enough to send.
-        #
-        # The scroll costs one id-only request against a ~2k-point
-        # collection, which is nothing beside the embedding call this
-        # function already makes over the network.
+        collection = collection_for(DEFAULT_MODEL)
         SUPPRESS_CAP = 4000
-        if suppressed:
-            from qdrant_client.models import HasIdCondition
 
+        def _load_sqlite_filters():
+            sup_set: set[int] = set()
             try:
-                _client = QdrantClient(url=QDRANT)
-                _pts, _ = _client.scroll(
-                    collection_name=collection_for(DEFAULT_MODEL),
-                    limit=100000,
-                    with_payload=False,
-                    with_vectors=False,
-                )
-                indexed = {p.id for p in _pts}
-                suppressed = [i for i in suppressed if i in indexed]
-            except Exception as exc:
+                _c = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                try:
+                    if include_superseded:
+                        _sup_sql = (
+                            "SELECT id FROM entities "
+                            "WHERE archived_at IS NOT NULL OR tier = 'quarantine'"
+                        )
+                    else:
+                        _sup_sql = (
+                            "SELECT id FROM entities "
+                            "WHERE archived_at IS NOT NULL "
+                            "OR superseded_by IS NOT NULL "
+                            "OR tier = 'quarantine'"
+                        )
+                    sup_set = {int(r[0]) for r in _c.execute(_sup_sql)}
+                finally:
+                    _c.close()
+            except Exception as exc:  # reported, never silently skipped
                 logging.getLogger(__name__).warning(
-                    "semantic_recall: could not read the point set (%s); "
-                    "falling back to the unintersected suppression list",
+                    "semantic_recall: could not load suppression set (%s); "
+                    "results may include retired memories",
                     exc,
                 )
 
-            if len(suppressed) > SUPPRESS_CAP:
-                # Say so rather than quietly dropping the filter: an
-                # unfiltered result that looks filtered is the exact failure
-                # this block exists to prevent.
-                logging.getLogger(__name__).warning(
-                    "semantic_recall: %d indexed suppressed entities exceeds "
-                    "the %d cap; retired memories may be returned",
-                    len(suppressed),
-                    SUPPRESS_CAP,
+            scope_ids: list[int] | None = None
+            scope_err: dict | None = None
+            if scope is not None:
+                import re as _re
+
+                if not _re.fullmatch(r"[A-Za-z0-9_-]{1,64}", scope):
+                    scope_err = {
+                        "error": f"invalid scope {scope!r}",
+                        "count": 0,
+                        "results": [],
+                    }
+                else:
+                    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                    try:
+                        has_tbl = con.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' "
+                            "AND name='memory_scope'"
+                        ).fetchone()
+                        if not has_tbl:
+                            scope_err = {
+                                "error": "memory_scope table missing; run memory_promotion.py",
+                                "count": 0,
+                                "results": [],
+                            }
+                        else:
+                            known = {
+                                r[0]
+                                for r in con.execute(
+                                    "SELECT DISTINCT scope FROM memory_scope"
+                                )
+                            }
+                            if scope not in known:
+                                scope_err = {
+                                    "error": f"unknown scope {scope!r}",
+                                    "known_scopes": sorted(known),
+                                    "count": 0,
+                                    "results": [],
+                                }
+                            else:
+                                scope_ids = [
+                                    int(r[0])
+                                    for r in con.execute(
+                                        "SELECT e.id FROM memory_scope ms "
+                                        "JOIN entities e ON e.name = ms.entity_name "
+                                        "WHERE ms.scope = ?",
+                                        (scope,),
+                                    )
+                                ]
+                    finally:
+                        con.close()
+            return sup_set, scope_ids, scope_err
+
+        # Run SQLite filter prep concurrently with query embedding so local I/O
+        # overlaps with Ollama inference.
+        (suppressed_set, scope_ids, scope_err), outcome = await asyncio.gather(
+            asyncio.to_thread(_load_sqlite_filters),
+            asyncio.to_thread(embed_with_fallback, [query], DEFAULT_MODEL),
+        )
+        if scope_err is not None:
+            return json.dumps(scope_err)
+
+        def _build_qfilter(sup_set: set[int], *, force_refresh: bool = False):
+            local_conds = []
+            local_must_not = []
+            if scope_ids is not None:
+                from qdrant_client.models import HasIdCondition
+
+                local_conds.append(HasIdCondition(has_id=scope_ids))
+
+            if sup_set:
+                from qdrant_client.models import HasIdCondition
+
+                sup_list: list[int]
+                try:
+                    indexed = _get_indexed_ids(
+                        QdrantClient,
+                        QDRANT,
+                        collection,
+                        force_refresh=force_refresh,
+                    )
+                    sup_list = [i for i in sup_set if i in indexed]
+                except Exception as exc:
+                    logging.getLogger(__name__).warning(
+                        "semantic_recall: could not read the point set (%s); "
+                        "falling back to the unintersected suppression list",
+                        exc,
+                    )
+                    sup_list = list(sup_set)
+
+                if len(sup_list) > SUPPRESS_CAP:
+                    logging.getLogger(__name__).warning(
+                        "semantic_recall: %d indexed suppressed entities exceeds "
+                        "the %d cap; retired memories may be returned",
+                        len(sup_list),
+                        SUPPRESS_CAP,
+                    )
+                elif sup_list:
+                    local_must_not.append(HasIdCondition(has_id=sup_list))
+
+            if local_conds or local_must_not:
+                from qdrant_client.models import Filter
+
+                return Filter(
+                    must=local_conds or None,
+                    must_not=local_must_not or None,
                 )
-            elif suppressed:
-                must_not.append(HasIdCondition(has_id=suppressed))
+            return None
 
-        qfilter = None
-        if scope is not None:
-            # Scope lives in SQLite, not in the Qdrant payload, so it cannot
-            # be expressed as a payload condition. Qdrant point ids ARE the
-            # entities-table ids (local_semantic_recall backfill), so the
-            # scope resolves to an id set and filters SERVER-SIDE via
-            # HasIdCondition.
-            #
-            # Deliberately not "fetch limit, then drop out-of-scope hits":
-            # that is how the ACL filter below works and it is a known wart,
-            # because asking for 5 and discarding 4 returns 1 while looking
-            # like a top-5. Filtering before the limit gives the real top-k
-            # within the project. Scope sets here are small (largest folder
-            # is ~113 entities), so the id list is cheap.
-            import re as _re
+        def _query_qdrant(qv_vec):
+            client = _get_qdrant_client(QdrantClient, QDRANT)
+            qf = _build_qfilter(suppressed_set, force_refresh=False)
+            raw_hits = client.query_points(
+                collection,
+                query=qv_vec,
+                limit=limit,
+                query_filter=qf,
+            ).points
+            if not suppressed_set:
+                return raw_hits
+            live_hits = [h for h in raw_hits if int(h.id) not in suppressed_set]
+            if len(live_hits) < len(raw_hits):
+                qf_fresh = _build_qfilter(suppressed_set, force_refresh=True)
+                refreshed = client.query_points(
+                    collection,
+                    query=qv_vec,
+                    limit=limit,
+                    query_filter=qf_fresh,
+                ).points
+                live_hits = [h for h in refreshed if int(h.id) not in suppressed_set]
+            return live_hits
 
-            if not _re.fullmatch(r"[A-Za-z0-9_-]{1,64}", scope):
-                return json.dumps(
-                    {"error": f"invalid scope {scope!r}", "count": 0, "results": []}
-                )
-            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-            try:
-                has_tbl = con.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' "
-                    "AND name='memory_scope'"
-                ).fetchone()
-                if not has_tbl:
-                    return json.dumps(
-                        {
-                            "error": "memory_scope table missing; run memory_promotion.py",
-                            "count": 0,
-                            "results": [],
-                        }
-                    )
-                known = {
-                    r[0]
-                    for r in con.execute("SELECT DISTINCT scope FROM memory_scope")
-                }
-                if scope not in known:
-                    return json.dumps(
-                        {
-                            "error": f"unknown scope {scope!r}",
-                            "known_scopes": sorted(known),
-                            "count": 0,
-                            "results": [],
-                        }
-                    )
-                ids = [
-                    r[0]
-                    for r in con.execute(
-                        "SELECT e.id FROM memory_scope ms "
-                        "JOIN entities e ON e.name = ms.entity_name "
-                        "WHERE ms.scope = ?",
-                        (scope,),
-                    )
-                ]
-            finally:
-                con.close()
-            from qdrant_client.models import HasIdCondition
-
-            conditions.append(HasIdCondition(has_id=ids))
-
-        if conditions or must_not:
-            from qdrant_client.models import Filter
-
-            qfilter = Filter(must=conditions or None, must_not=must_not or None)
-
-        outcome = await asyncio.to_thread(embed_with_fallback, [query], DEFAULT_MODEL)
         qv = outcome.vectors[0]
-        client = QdrantClient(url=QDRANT)
-        hits = client.query_points(
-            collection_for(DEFAULT_MODEL),
-            query=qv,
-            limit=limit,
-            query_filter=qfilter,
-        ).points
+        hits = await asyncio.to_thread(_query_qdrant, qv)
         # Fail-closed ACL scoping for scoped viewers (Phase D, 2026-08-05).
         can_view = _make_can_view(db_path) if viewer_agent else None
         results = [

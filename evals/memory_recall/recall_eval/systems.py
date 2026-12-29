@@ -66,12 +66,20 @@ class PlainFilesSystem:
 
     name = "plain_files"
 
-    def __init__(self, root: str | Path):
+    def __init__(self, root: str | Path, *, indexed_only: bool = False):
         self.root = Path(root).expanduser()
         if not self.root.is_dir():
             raise FileNotFoundError(f"memory tree not found: {self.root}")
+        index_text = ""
+        if indexed_only:
+            self.name = "memory_md_indexed"
+            idx_file = self.root / "MEMORY.md"
+            if idx_file.is_file():
+                index_text = idx_file.read_text(encoding="utf-8", errors="replace")
         self._docs: dict[str, str] = {}
         for p in sorted(self.root.rglob("*.md")):
+            if indexed_only and p.name != "MEMORY.md" and p.name not in index_text:
+                continue
             try:
                 self._docs.setdefault(p.stem, p.read_text(encoding="utf-8", errors="replace").lower())
             except OSError:
@@ -214,3 +222,95 @@ async def seed_server(call_tool: CallTool, corpus: dict[str, str]) -> int:
         if not res.get("success"):
             raise ServerError(f"create_entities for {name!r} did not succeed: {res}")
     return len(corpus)
+
+
+class HindsightSystem:
+    """HTTP adapter for a Hindsight memory bank (`POST /v1/default/banks/{bank}/memories/recall`).
+
+    Fails loudly via ServerError when the Hindsight daemon is offline or returns non-2xx so
+    an unreachable backend never masquerades as 0.0 recall.
+    """
+
+    def __init__(
+        self,
+        url: str,
+        bank: str,
+        *,
+        timeout_s: float = 10.0,
+        aliases: dict[str, str] | None = None,
+    ):
+        self.url = url.strip().rstrip("/")
+        self.bank = bank.strip()
+        if not self.bank:
+            raise ValueError("HindsightSystem requires a non-empty bank id")
+        self.timeout_s = float(timeout_s)
+        self.name = f"hindsight_{self.bank}"
+        self._aliases = dict(aliases or {})
+
+    def _id(self, raw_id: str) -> str:
+        return self._aliases.get(raw_id, raw_id)
+
+    def _recall_sync(self, query: str, pool: int) -> Retrieval:
+        import http.client
+        import urllib.parse
+
+        parsed = urllib.parse.urlparse(self.url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ServerError(f"Hindsight URL must be http(s), got {self.url!r}")
+        base_path = parsed.path.rstrip("/")
+        path = f"{base_path}/v1/default/banks/{urllib.parse.quote(self.bank, safe='')}/memories/recall"
+        payload = json.dumps({"query": query, "max_tokens": max(256, pool * 64), "limit": int(pool)}).encode("utf-8")
+        conn_cls = (
+            http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+        )
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        hc = conn_cls(parsed.hostname, port, timeout=self.timeout_s)
+        try:
+            hc.request(
+                "POST",
+                path,
+                body=payload,
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+            )
+            resp = hc.getresponse()
+            raw = resp.read().decode("utf-8", errors="replace")
+            if resp.status < 200 or resp.status >= 300:
+                raise ServerError(f"Hindsight recall HTTP {resp.status} at {path}: {raw[:160]!r}")
+        except (http.client.HTTPException, OSError, TimeoutError) as exc:
+            raise ServerError(f"Hindsight recall failed at {self.url}{path}: {exc}") from exc
+        finally:
+            hc.close()
+        try:
+            obj = json.loads(raw)
+        except ValueError as exc:
+            raise ServerError(f"Hindsight returned non-JSON: {raw[:120]!r}") from exc
+        if not isinstance(obj, dict):
+            raise ServerError(f"Hindsight returned {type(obj).__name__}, expected object")
+        items = obj.get("results") or obj.get("memories") or []
+        if not isinstance(items, list):
+            raise ServerError(f"Hindsight results field has unexpected type: {type(items).__name__}")
+        ids: list[str] = []
+        top = 0.0
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            ident = (
+                it.get("document_id")
+                or it.get("title")
+                or it.get("name")
+                or (it.get("metadata") or {}).get("id")
+                or it.get("id")
+            )
+            if ident:
+                ids.append(self._id(str(ident)))
+            sc = it.get("score")
+            if sc is None:
+                sc = it.get("similarity")
+            if isinstance(sc, (int, float)):
+                top = max(top, float(sc))
+        return Retrieval(tuple(ids[:pool]), top)
+
+    async def retrieve(self, query: str, pool: int) -> Retrieval:
+        import asyncio
+
+        return await asyncio.to_thread(self._recall_sync, query, pool)

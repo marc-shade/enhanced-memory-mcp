@@ -55,7 +55,7 @@ sys.path.insert(0, str(HERE))
 from recall_eval.queries import load_queries  # noqa: E402
 from recall_eval.runner import evaluate, suggest_floor  # noqa: E402
 from recall_eval.systems import (  # noqa: E402
-    PlainFilesSystem, ServerSystem, load_corpus, open_server, seed_server,
+    HindsightSystem, PlainFilesSystem, ServerSystem, load_corpus, open_server, seed_server,
 )
 
 
@@ -80,6 +80,18 @@ async def run(cfg: DictConfig) -> dict:
 
     if cfg.system.kind == "plain_files":
         result = await go(PlainFilesSystem(corpus_root))
+    elif cfg.system.kind == "memory_md":
+        result = await go(PlainFilesSystem(corpus_root, indexed_only=True))
+    elif cfg.system.kind == "hindsight":
+        aliases = json.loads(_path(cfg.data.aliases).read_text()) if cfg.data.get("aliases") else None
+        result = await go(
+            HindsightSystem(
+                str(cfg.system.url),
+                str(cfg.system.bank),
+                timeout_s=float(cfg.system.get("timeout_s", 10.0)),
+                aliases=aliases,
+            )
+        )
     elif cfg.system.kind == "server":
         async with open_server(cfg.system.url) as call:
             if cfg.system.seed:
@@ -101,11 +113,20 @@ async def run(cfg: DictConfig) -> dict:
 def main(cfg: DictConfig) -> None:
     result = asyncio.run(run(cfg))
     out = Path(HydraConfig.get().runtime.output_dir)
+    traces = result.pop("traces", [])
     (out / "results.json").write_text(json.dumps(result, indent=1, ensure_ascii=False))
+    if traces:
+        (out / "traces.jsonl").write_text(
+            "".join(json.dumps(t, ensure_ascii=False, separators=(",", ":")) + "\n" for t in traces)
+        )
     summary = {k: v for k, v in result.items() if k != "rows"}
     summary["config"] = OmegaConf.to_container(cfg, resolve=True)
     (out / "summary.json").write_text(json.dumps(summary, indent=1))
-    print(f"system={result['system']} split={result['split']} n={result['n_queries']} -> {out}")
+    lat = result.get("latency_ms", {})
+    print(
+        f"system={result['system']} split={result['split']} n={result['n_queries']} "
+        f"lat_p50={lat.get('p50')}ms lat_p95={lat.get('p95')}ms -> {out}"
+    )
     for scope, ms in result["summary"].items():
         parts = [f"{m}={v['mean']:.3f}[{v['ci_low']:.3f},{v['ci_high']:.3f}]n={v['n']}" for m, v in ms.items()]
         print(f"  {scope:17} " + "  ".join(parts))

@@ -1,0 +1,5 @@
+kind: hindsight
+url: ${oc.env:HINDSIGHT_API_URL,http://127.0.0.1:9077}
+bank: ${oc.env:HINDSIGHT_EVAL_BANK,coding-agent::agentic-system}
+timeout_s: 10.0
+confidence_floor: 0.5

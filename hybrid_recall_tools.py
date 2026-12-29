@@ -26,6 +26,7 @@ is evals/hybrid_recall/run_eval.py; its result is a measurement on one query
 set, not a guarantee.
 """
 
+import asyncio
 import json
 import logging
 from pathlib import Path
@@ -89,8 +90,9 @@ async def hybrid_search(
     selection (`(1 - lambda) * zscore(sim) + lambda * zscore(Q)`) over the
     fused candidate pool before truncating to `limit`.
     """
-    lex_names, lex_err, lex_detail = await lexical(query, pool)
-    den_names, den_err, den_detail = await dense(query, pool)
+    (lex_names, lex_err, lex_detail), (den_names, den_err, den_detail) = (
+        await asyncio.gather(lexical(query, pool), dense(query, pool))
+    )
 
     if lex_err and den_err:
         return {
