@@ -14,6 +14,7 @@ Security & Boundaries:
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -23,6 +24,8 @@ from pathlib import Path
 from typing import Any, Optional
 
 import memrl_utility
+
+logger = logging.getLogger("enhanced-memory")
 
 GOAL_OUTCOMES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS goal_outcomes (
@@ -115,6 +118,47 @@ def _apply_strategy_feedback(
     return updated
 
 
+def _apply_memrl_in_savepoint(
+    conn: sqlite3.Connection,
+    *,
+    outcome_id: int,
+    score: float,
+    domain: Optional[str],
+    linked_entities: list[str],
+    session_id: Optional[str],
+) -> tuple[int, Optional[str]]:
+    """Run optional MemRL Q-updates inside a SQLite savepoint so failures never affect primary writes."""
+    conn.execute("SAVEPOINT memrl_q_update")
+    try:
+        q_targets = list(linked_entities)
+        if not q_targets and session_id:
+            q_targets = memrl_utility.cited_entities_for_session(conn, session_id)
+        if not q_targets:
+            conn.execute("RELEASE SAVEPOINT memrl_q_update")
+            return 0, None
+        q_update = memrl_utility.apply_outcome_q_updates(
+            conn,
+            entity_names=q_targets,
+            score=score,
+            domain=domain,
+            outcome_id=outcome_id,
+        )
+        conn.execute("RELEASE SAVEPOINT memrl_q_update")
+        return int(q_update.get("entities_updated") or 0), None
+    except Exception as exc:
+        try:
+            conn.execute("ROLLBACK TO SAVEPOINT memrl_q_update")
+            conn.execute("RELEASE SAVEPOINT memrl_q_update")
+        except sqlite3.Error:
+            pass
+        logger.warning(
+            "MemRL Q-update failed for goal outcome %s; primary write preserved: %s",
+            outcome_id,
+            exc,
+        )
+        return 0, f"{type(exc).__name__}: {exc}"
+
+
 def record_goal_outcome(
     db_path: str | Path,
     *,
@@ -130,6 +174,7 @@ def record_goal_outcome(
     session_id: Optional[str] = None,
     domain: Optional[str] = None,
     recorded_at: Optional[str] = None,
+    use_memrl: Optional[bool] = None,
 ) -> dict[str, Any]:
     """Durably record a goal-level downstream outcome and propagate bounded feedback."""
     gid = str(goal_id or "").strip()[:160]
@@ -161,23 +206,51 @@ def record_goal_outcome(
             "error": "refused: CFGI content is blocked from personal enhanced-memory goal_outcomes",
         }
 
+    eff_memrl = memrl_utility.is_memrl_enabled(use_memrl)
     ts = recorded_at or datetime.now(timezone.utc).isoformat()
     conn = sqlite3.connect(str(db_path), timeout=30.0)
+    q_entities_updated = 0
+    memrl_error: Optional[str] = None
     try:
         conn.execute("PRAGMA busy_timeout = 30000")
         ensure_goal_outcomes_schema(conn)
         if external_key:
             existing = conn.execute(
-                "SELECT outcome_id FROM goal_outcomes WHERE external_key = ?",
+                """
+                SELECT outcome_id, score, domain, linked_entities_json, session_id
+                FROM goal_outcomes
+                WHERE external_key = ?
+                """,
                 (str(external_key),),
             ).fetchone()
             if existing is not None:
-                return {
+                existing_id = int(existing[0])
+                dup_resp: dict[str, Any] = {
                     "success": True,
                     "inserted": False,
-                    "outcome_id": int(existing[0]),
+                    "outcome_id": existing_id,
                     "external_key": str(external_key),
                 }
+                if eff_memrl:
+                    try:
+                        stored_ents = json.loads(existing[3] or "[]")
+                        if not isinstance(stored_ents, list):
+                            stored_ents = []
+                    except ValueError:
+                        stored_ents = []
+                    q_cnt, q_err = _apply_memrl_in_savepoint(
+                        conn,
+                        outcome_id=existing_id,
+                        score=float(existing[1]),
+                        domain=existing[2],
+                        linked_entities=[str(e) for e in stored_ents if str(e).strip()],
+                        session_id=existing[4],
+                    )
+                    conn.commit()
+                    dup_resp["q_entities_updated"] = q_cnt
+                    if q_err:
+                        dup_resp["memrl_error"] = q_err
+                return dup_resp
 
         cur = conn.execute(
             """
@@ -220,21 +293,20 @@ def record_goal_outcome(
         strategies_adjusted = _apply_strategy_feedback(
             conn, score=sc, strategy_keys=skeys, domain=domain
         )
-        q_targets = list(ents)
-        if not q_targets and session_id:
-            q_targets = memrl_utility.cited_entities_for_session(conn, session_id)
-        q_update = memrl_utility.apply_outcome_q_updates(
-            conn,
-            entity_names=q_targets,
-            score=sc,
-            domain=domain,
-            outcome_id=outcome_id,
-        )
+        if eff_memrl:
+            q_entities_updated, memrl_error = _apply_memrl_in_savepoint(
+                conn,
+                outcome_id=outcome_id,
+                score=sc,
+                domain=domain,
+                linked_entities=ents,
+                session_id=session_id,
+            )
         conn.commit()
     finally:
         conn.close()
 
-    return {
+    resp: dict[str, Any] = {
         "success": True,
         "inserted": True,
         "outcome_id": outcome_id,
@@ -243,8 +315,12 @@ def record_goal_outcome(
         "score": round(sc, 4),
         "action_rows_backfilled": action_backfilled,
         "strategies_adjusted": strategies_adjusted,
-        "q_entities_updated": int(q_update.get("entities_updated") or 0),
     }
+    if eff_memrl:
+        resp["q_entities_updated"] = q_entities_updated
+        if memrl_error:
+            resp["memrl_error"] = memrl_error
+    return resp
 
 
 def list_goal_outcomes(
@@ -327,6 +403,7 @@ def reconcile_goal_outcomes(
     outcome_checks_dir: Optional[str | Path] = None,
     durable_db_path: Optional[str | Path] = None,
     dry_run: bool = False,
+    use_memrl: Optional[bool] = None,
 ) -> dict[str, Any]:
     """Ingest real downstream outcomes from outcome-checker files and durable-agents DB."""
     checks_dir = Path(
@@ -466,10 +543,10 @@ def reconcile_goal_outcomes(
     finally:
         conn.close()
 
+    eff_memrl = memrl_utility.is_memrl_enabled(use_memrl)
     new_candidates = [c for c in candidates if c["external_key"] not in existing_keys]
-    session_sync = memrl_utility.sync_q_from_session_outcomes(db_path, dry_run=dry_run)
     if dry_run:
-        return {
+        dry_out: dict[str, Any] = {
             "success": True,
             "dry_run": True,
             "candidates": len(new_candidates),
@@ -477,10 +554,19 @@ def reconcile_goal_outcomes(
             "skipped_existing": len(candidates) - len(new_candidates),
             "action_rows_backfilled": 0,
             "strategies_adjusted": 0,
-            "q_entities_updated": 0,
-            "session_q_candidates": int(session_sync.get("candidates") or 0),
             "sources_scanned": sources_scanned,
         }
+        if eff_memrl:
+            try:
+                session_sync = memrl_utility.sync_q_from_session_outcomes(db_path, dry_run=True)
+                dry_out["q_entities_updated"] = 0
+                dry_out["session_q_candidates"] = int(session_sync.get("candidates") or 0)
+            except Exception as exc:
+                logger.warning("MemRL dry-run session sync failed during reconciliation: %s", exc)
+                dry_out["q_entities_updated"] = 0
+                dry_out["session_q_candidates"] = 0
+                dry_out["session_q_error"] = f"{type(exc).__name__}: {exc}"
+        return dry_out
 
     inserted = 0
     skipped = len(candidates) - len(new_candidates)
@@ -488,16 +574,17 @@ def reconcile_goal_outcomes(
     strategies_adjusted = 0
     q_entities_updated = 0
     for c in new_candidates:
-        res = record_goal_outcome(db_path, **c)
+        res = record_goal_outcome(db_path, use_memrl=eff_memrl, **c)
         if res.get("success") and res.get("inserted"):
             inserted += 1
             action_backfilled += int(res.get("action_rows_backfilled") or 0)
             strategies_adjusted += int(res.get("strategies_adjusted") or 0)
-            q_entities_updated += int(res.get("q_entities_updated") or 0)
+            if eff_memrl:
+                q_entities_updated += int(res.get("q_entities_updated") or 0)
         else:
             skipped += 1
 
-    return {
+    out: dict[str, Any] = {
         "success": True,
         "dry_run": False,
         "candidates": len(new_candidates),
@@ -505,7 +592,21 @@ def reconcile_goal_outcomes(
         "skipped_existing": skipped,
         "action_rows_backfilled": action_backfilled,
         "strategies_adjusted": strategies_adjusted,
-        "q_entities_updated": q_entities_updated,
-        "session_q_events_applied": int(session_sync.get("events_applied") or 0),
         "sources_scanned": sources_scanned,
     }
+    if eff_memrl:
+        session_q_events = 0
+        session_q_error: Optional[str] = None
+        try:
+            session_sync = memrl_utility.sync_q_from_session_outcomes(db_path, dry_run=False)
+            session_q_events = int(session_sync.get("events_applied") or 0)
+            if not session_sync.get("success"):
+                session_q_error = str(session_sync.get("error") or "session_sync failed")
+        except Exception as exc:
+            logger.warning("MemRL session sync failed during reconciliation; goal closure preserved: %s", exc)
+            session_q_error = f"{type(exc).__name__}: {exc}"
+        out["q_entities_updated"] = q_entities_updated
+        out["session_q_events_applied"] = session_q_events
+        if session_q_error:
+            out["session_q_error"] = session_q_error
+    return out

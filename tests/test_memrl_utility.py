@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 import sys
 from pathlib import Path
@@ -22,15 +23,29 @@ def _run(coro):
     return asyncio.run(coro)
 
 
+def _table_names(db_path: Path) -> set[str]:
+    conn = sqlite3.connect(str(db_path))
+    try:
+        return {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    finally:
+        conn.close()
+
+
 def test_memrl_env_defaults_off_and_rejects_blank_or_unknown_values(monkeypatch) -> None:
     monkeypatch.delenv(mu.MEMRL_PHASE_B_ENV, raising=False)
     assert mu.phase_b_enabled() is False
+    assert mu.is_memrl_enabled() is False
     for val in ("", " ", "0", "false", "no", "off", "none", "disabled"):
         monkeypatch.setenv(mu.MEMRL_PHASE_B_ENV, val)
         assert mu.phase_b_enabled() is False, repr(val)
     for val in ("1", "true", "yes", "on", " TRUE "):
         monkeypatch.setenv(mu.MEMRL_PHASE_B_ENV, val)
         assert mu.phase_b_enabled() is True, repr(val)
+
+
+def test_unused_adaptive_similarity_threshold_removed() -> None:
+    """Finding #14: remove unused adaptive_similarity_threshold helper."""
+    assert not hasattr(mu, "adaptive_similarity_threshold")
 
 
 def test_z3_memrl_math_invariants_proved_unsat() -> None:
@@ -58,8 +73,7 @@ def test_z3_memrl_math_invariants_proved_unsat() -> None:
         "monotone_contraction",
     )
 
-    # 3. Inductive variance bound (MemRL Eq. 13/18):
-    # If v <= (alpha / (2 - alpha)) * sigma2, then (1 - alpha)^2 * v + alpha^2 * sigma2 <= (alpha / (2 - alpha)) * sigma2.
+    # 3. Inductive variance bound (MemRL Eq. 13/18).
     v, sigma2 = z3.Reals("v sigma2")
     alpha_open = z3.And(alpha > 0, alpha < 1, v >= 0, sigma2 >= 0)
     bound = (alpha / (2 - alpha)) * sigma2
@@ -93,10 +107,82 @@ def test_z3_memrl_math_invariants_proved_unsat() -> None:
     )
 
 
-def test_goal_outcomes_updates_q_idempotently_and_separates_failure_from_unvisited(tmp_path: Path) -> None:
+def test_default_off_creates_no_memrl_tables_and_preserves_original_response_keys(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Finding #1: with env unset, recording and reconciliation create no MemRL tables or extra keys."""
+    monkeypatch.delenv(mu.MEMRL_PHASE_B_ENV, raising=False)
+    db_path = tmp_path / "default_off.db"
+    sqlite3.connect(db_path).close()
+
+    expected_record_keys = {
+        "success",
+        "inserted",
+        "outcome_id",
+        "goal_id",
+        "status",
+        "score",
+        "action_rows_backfilled",
+        "strategies_adjusted",
+    }
+    expected_reconcile_keys = {
+        "success",
+        "dry_run",
+        "candidates",
+        "outcomes_recorded",
+        "skipped_existing",
+        "action_rows_backfilled",
+        "strategies_adjusted",
+        "sources_scanned",
+    }
+
+    r1 = goal_outcomes.record_goal_outcome(
+        db_path,
+        goal_id="g-off-1",
+        title="Ordinary outcome",
+        status="succeeded",
+        score=1.0,
+        external_key="k-off-1",
+        linked_entities=["some_entity"],
+    )
+    assert set(r1.keys()) == expected_record_keys
+    assert "entity_q_utility" not in _table_names(db_path)
+    assert "memrl_applied_events" not in _table_names(db_path)
+
+    # Duplicate replay with env unset also preserves exact original keys and tables.
+    r1_dup = goal_outcomes.record_goal_outcome(
+        db_path,
+        goal_id="g-off-1",
+        title="Ordinary outcome",
+        status="succeeded",
+        score=1.0,
+        external_key="k-off-1",
+        linked_entities=["some_entity"],
+    )
+    assert set(r1_dup.keys()) == {"success", "inserted", "outcome_id", "external_key"}
+
+    empty_checks = tmp_path / "checks"
+    empty_checks.mkdir()
+    missing_durable = tmp_path / "no_durable.db"
+
+    rec_dry = goal_outcomes.reconcile_goal_outcomes(
+        db_path, outcome_checks_dir=empty_checks, durable_db_path=missing_durable, dry_run=True
+    )
+    assert set(rec_dry.keys()) == expected_reconcile_keys
+    rec_run = goal_outcomes.reconcile_goal_outcomes(
+        db_path, outcome_checks_dir=empty_checks, durable_db_path=missing_durable, dry_run=False
+    )
+    assert set(rec_run.keys()) == expected_reconcile_keys
+    assert "entity_q_utility" not in _table_names(db_path)
+    assert "memrl_applied_events" not in _table_names(db_path)
+
+
+def test_goal_outcomes_updates_q_idempotently_and_separates_failure_from_unvisited(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv(mu.MEMRL_PHASE_B_ENV, "1")
     db_path = tmp_path / "memrl_outcomes.db"
 
-    # 1. Failed outcome pushes entity Q strictly below unvisited 0.0 (-0.3 after 1 failure at alpha=0.3).
     r_fail = goal_outcomes.record_goal_outcome(
         db_path,
         goal_id="g-ssh-1",
@@ -116,7 +202,7 @@ def test_goal_outcomes_updates_q_idempotently_and_separates_failure_from_unvisit
     assert q_after_fail["bad_sed_recipe"]["failure_count"] == 1
     assert "unvisited_recipe" not in q_after_fail
 
-    # 2. Idempotent replay with same external_key MUST NOT double-update Q.
+    # Idempotent replay with same external_key MUST NOT double-update Q.
     r_dup = goal_outcomes.record_goal_outcome(
         db_path,
         goal_id="g-ssh-1",
@@ -128,11 +214,11 @@ def test_goal_outcomes_updates_q_idempotently_and_separates_failure_from_unvisit
         domain="ssh_cluster",
     )
     assert r_dup["inserted"] is False
+    assert r_dup["q_entities_updated"] == 0
     q_after_dup = mu.load_q_map(db_path, ["bad_sed_recipe"], domain="ssh_cluster")
     assert q_after_dup["bad_sed_recipe"]["update_count"] == 1
     assert q_after_dup["bad_sed_recipe"]["q_value"] == pytest.approx(-0.3, abs=1e-6)
 
-    # 3. Near-miss failure reflection later helps 3 subsequent tasks succeed -> Q climbs strongly positive.
     for i in range(3):
         r_ok = goal_outcomes.record_goal_outcome(
             db_path,
@@ -146,10 +232,9 @@ def test_goal_outcomes_updates_q_idempotently_and_separates_failure_from_unvisit
         )
         assert r_ok["q_entities_updated"] == 1
 
-    # Domain lookup returns domain-specific Q; unrelated domain falls back to global Q.
     q_dom = mu.load_q_map(db_path, ["failure_reflection_sed_comments"], domain="ssh_cluster")
     q_other = mu.load_q_map(db_path, ["failure_reflection_sed_comments"], domain="git_ops")
-    expected_q = 1.0 - (0.7 ** 3)  # 0.657
+    expected_q = 1.0 - (0.7 ** 3)
     assert q_dom["failure_reflection_sed_comments"]["domain"] == "ssh_cluster"
     assert q_dom["failure_reflection_sed_comments"]["q_value"] == pytest.approx(expected_q, abs=1e-5)
     assert q_other["failure_reflection_sed_comments"]["domain"] == "global"
@@ -162,14 +247,193 @@ def test_goal_outcomes_updates_q_idempotently_and_separates_failure_from_unvisit
     assert stats["bottom_utility"][0]["entity_name"] == "bad_sed_recipe"
 
 
+def test_memrl_schema_has_no_implicit_commit_and_savepoint_isolates_q_failure_with_retry(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Finding #3: no executescript implicit commit; bad alpha preserves primary write and retry recovers Q."""
+    # Part A: ensure_memrl_schema / apply_outcome_q_updates NEVER implicitly commits caller's transaction.
+    tx_db = tmp_path / "tx_isolation.db"
+    conn = sqlite3.connect(str(tx_db))
+    try:
+        conn.execute("CREATE TABLE outer_probe (id INTEGER PRIMARY KEY, label TEXT)")
+        conn.commit()
+        conn.execute("INSERT INTO outer_probe (label) VALUES ('uncommitted_row')")
+        assert conn.in_transaction is True
+        mu.apply_outcome_q_updates(conn, entity_names=["ent_tx"], score=1.0, outcome_id=99)
+        assert conn.in_transaction is True
+        conn.rollback()
+        assert conn.execute("SELECT COUNT(*) FROM outer_probe").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+    # Part B: with MemRL enabled and bad alpha, primary goal_outcome still succeeds and commits,
+    # savepoint rolls back optional Q work, and retrying same external_key after fixing alpha learns ONCE.
+    db3 = tmp_path / "bad_alpha_retry.db"
+    monkeypatch.setenv(mu.MEMRL_PHASE_B_ENV, "1")
+    monkeypatch.setenv(mu.MEMRL_ALPHA_ENV, "bad")
+    r1 = goal_outcomes.record_goal_outcome(
+        db3,
+        goal_id="g3",
+        title="Primary goal must persist despite bad alpha",
+        status="succeeded",
+        score=1.0,
+        external_key="k3",
+        linked_entities=["ent_retry"],
+        domain="ops",
+    )
+    assert r1["success"] is True
+    assert r1["inserted"] is True
+    assert r1["q_entities_updated"] == 0
+    assert "memrl_error" in r1
+
+    conn = sqlite3.connect(str(db3))
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM goal_outcomes").fetchone()[0] == 1
+    finally:
+        conn.close()
+    assert mu.load_q_map(db3, ["ent_retry"], domain="ops") == {}
+
+    # Fix alpha and retry with same external_key -> goal not duplicated, missing Q update now applied ONCE.
+    monkeypatch.delenv(mu.MEMRL_ALPHA_ENV, raising=False)
+    r2 = goal_outcomes.record_goal_outcome(
+        db3,
+        goal_id="g3",
+        title="Primary goal must persist despite bad alpha",
+        status="succeeded",
+        score=1.0,
+        external_key="k3",
+        linked_entities=["ent_retry"],
+        domain="ops",
+    )
+    assert r2["success"] is True
+    assert r2["inserted"] is False
+    assert r2["q_entities_updated"] == 1
+    q_after_retry = mu.load_q_map(db3, ["ent_retry"], domain="ops")
+    assert q_after_retry["ent_retry"]["update_count"] == 1
+    assert q_after_retry["ent_retry"]["q_value"] == pytest.approx(0.3, abs=1e-6)
+
+    # Third call is strictly idempotent (already recorded in memrl_applied_events).
+    r3 = goal_outcomes.record_goal_outcome(
+        db3,
+        goal_id="g3",
+        title="Primary goal must persist despite bad alpha",
+        status="succeeded",
+        score=1.0,
+        external_key="k3",
+        linked_entities=["ent_retry"],
+        domain="ops",
+    )
+    assert r3["inserted"] is False
+    assert r3["q_entities_updated"] == 0
+    assert mu.load_q_map(db3, ["ent_retry"], domain="ops")["ent_retry"]["update_count"] == 1
+
+
+def test_hybrid_search_fails_open_to_plain_rrf_on_bad_config_corrupt_q_or_sqlite_error(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    """Finding #2: invalid config, malformed stored Q values, and SQLite errors fall back to plain limited RRF."""
+    db_path = tmp_path / "corrupt_q.db"
+    conn = sqlite3.connect(str(db_path))
+    mu.ensure_memrl_schema(conn)
+    conn.execute(
+        "INSERT INTO entity_q_utility (entity_name, domain, q_value, update_count) VALUES ('a', 'global', 'not_a_float', 2)"
+    )
+    conn.commit()
+    conn.close()
+
+    async def lex(q, n):
+        return ["a", "b", "c"], None, {}
+
+    async def den(q, n):
+        return ["a", "b", "c"], None, {"a": {"score": 0.2}, "b": {"score": 0.9}, "c": {"score": 0.8}}
+
+    plain = _run(hrt.hybrid_search("q", 3, lex, den))
+    plain_names = [r["name"] for r in plain["results"]]
+    assert plain_names == ["a", "b", "c"]
+
+    # 1. Invalid ENHANCED_MEMORY_MEMRL_LAMBDA=bad fails open to plain limited RRF (never raises) and logs warning.
+    monkeypatch.setenv(mu.MEMRL_LAMBDA_ENV, "bad")
+    with caplog.at_level("WARNING", logger="enhanced-memory"):
+        bad_lam = _run(hrt.hybrid_search("q", 3, lex, den, use_memrl=True, db_path=db_path))
+    assert bad_lam["fusion"] == "rrf(k=60)"
+    assert "memrl" not in bad_lam
+    assert [r["name"] for r in bad_lam["results"]] == plain_names
+    assert any("MemRL optional ranking failed" in rec.message for rec in caplog.records)
+    monkeypatch.delenv(mu.MEMRL_LAMBDA_ENV, raising=False)
+
+    # 2. Malformed stored numeric value raises inside load_q_map, and hybrid_search fails open cleanly.
+    with pytest.raises(ValueError, match="malformed"):
+        mu.load_q_map(db_path, ["a", "b", "c"])
+    bad_stored = _run(hrt.hybrid_search("q", 3, lex, den, use_memrl=True, db_path=db_path))
+    assert bad_stored["fusion"] == "rrf(k=60)"
+    assert "memrl" not in bad_stored
+    assert [r["name"] for r in bad_stored["results"]] == plain_names
+
+    # 3. SQLite schema error is NOT silently swallowed in load_q_map; hybrid_search catches and returns plain RRF.
+    broken_db = tmp_path / "broken_schema.db"
+    bconn = sqlite3.connect(str(broken_db))
+    bconn.execute("CREATE TABLE entity_q_utility (only_one_col TEXT)")
+    bconn.commit()
+    bconn.close()
+    with pytest.raises(sqlite3.Error):
+        mu.load_q_map(broken_db, ["a", "b", "c"])
+    broken_out = _run(hrt.hybrid_search("q", 3, lex, den, use_memrl=True, db_path=broken_db))
+    assert broken_out["fusion"] == "rrf(k=60)"
+    assert "memrl" not in broken_out
+    assert [r["name"] for r in broken_out["results"]] == plain_names
+
+
+def test_phase_a_gate_bypassed_at_lambda_zero_and_cold_start_for_top_k_below_threshold(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Finding #8: below-threshold top-k result is preserved when lambda == 0 or Q DB has no learned signal."""
+    monkeypatch.delenv(mu.MEMRL_PHASE_B_ENV, raising=False)
+
+    async def lex(q, n):
+        return ["a", "b", "c"], None, {}
+
+    async def den(q, n):
+        return ["a", "b", "c"], None, {"a": {"score": 0.2}, "b": {"score": 0.9}, "c": {"score": 0.8}}
+
+    plain = _run(hrt.hybrid_search("q", 3, lex, den))
+    expected = [r["name"] for r in plain["results"]]
+    assert expected == ["a", "b", "c"]
+
+    # 1. Cold-start DB (empty Q table) with non-zero lambda=0.5 MUST NOT drop 'a' (dense=0.2 < 0.25).
+    cold_db = tmp_path / "cold.db"
+    sqlite3.connect(cold_db).close()
+    cold_res = _run(
+        hrt.hybrid_search("q", 3, lex, den, use_memrl=True, db_path=cold_db, memrl_lambda=0.5, sim_threshold=0.25)
+    )
+    assert [r["name"] for r in cold_res["results"]] == expected
+    assert cold_res["memrl"]["phase_a_bypassed"] is True
+    assert cold_res["memrl"]["phase_a_bypass_reason"] == "no_q_signal"
+
+    # 2. Populated Q DB with lambda=0.0 MUST STILL NOT drop 'a' (dense=0.2 < 0.25).
+    pop_db = tmp_path / "populated.db"
+    goal_outcomes.record_goal_outcome(
+        pop_db,
+        goal_id="g-pop",
+        title="Populated Q",
+        status="succeeded",
+        score=1.0,
+        linked_entities=["b"],
+        use_memrl=True,
+    )
+    lam0_res = _run(
+        hrt.hybrid_search("q", 3, lex, den, use_memrl=True, db_path=pop_db, memrl_lambda=0.0, sim_threshold=0.25)
+    )
+    assert [r["name"] for r in lam0_res["results"]] == expected
+    assert lam0_res["memrl"]["phase_a_bypassed"] is True
+    assert lam0_res["memrl"]["phase_a_bypass_reason"] == "lambda_zero"
+
+
 def test_hybrid_search_memrl_phase_a_gate_phase_b_rerank_and_cold_start_safety(
     tmp_path: Path, monkeypatch
 ) -> None:
     db_path = tmp_path / "memrl_hybrid.db"
     monkeypatch.delenv(mu.MEMRL_PHASE_B_ENV, raising=False)
 
-    # Populate Q-values: distractor failed 3x (-0.657), good_fix succeeded 3x (+0.657),
-    # ood_high_q succeeded 5x (+0.83193) but has low dense similarity (0.12 < delta=0.25).
     for i in range(3):
         goal_outcomes.record_goal_outcome(
             db_path,
@@ -179,6 +443,7 @@ def test_hybrid_search_memrl_phase_a_gate_phase_b_rerank_and_cold_start_safety(
             score=0.0,
             linked_entities=["distractor_high_sim"],
             domain="ops",
+            use_memrl=True,
         )
         goal_outcomes.record_goal_outcome(
             db_path,
@@ -188,6 +453,7 @@ def test_hybrid_search_memrl_phase_a_gate_phase_b_rerank_and_cold_start_safety(
             score=1.0,
             linked_entities=["verified_fix_mid_sim"],
             domain="ops",
+            use_memrl=True,
         )
     for i in range(5):
         goal_outcomes.record_goal_outcome(
@@ -198,6 +464,7 @@ def test_hybrid_search_memrl_phase_a_gate_phase_b_rerank_and_cold_start_safety(
             score=1.0,
             linked_entities=["unrelated_high_q"],
             domain="ops",
+            use_memrl=True,
         )
 
     async def lex(q, n):
@@ -209,11 +476,10 @@ def test_hybrid_search_memrl_phase_a_gate_phase_b_rerank_and_cold_start_safety(
             ("distractor_high_sim", 0.91),
             ("verified_fix_mid_sim", 0.84),
             ("neutral_unvisited", 0.78),
-            ("unrelated_high_q", 0.12),  # Below sim_threshold=0.25 -> must be dropped in Phase A
+            ("unrelated_high_q", 0.12),
         ]
         return [r[0] for r in rows], None, {r[0]: {"entity_type": "reasoning_lesson/ops", "score": r[1]} for r in rows}
 
-    # 1. Default OFF: pure RRF ordering preserved identically.
     off_out = _run(hrt.hybrid_search("fix ssh config", 3, lex, den, db_path=db_path, domain="ops"))
     assert off_out["fusion"] == "rrf(k=60)"
     assert "memrl" not in off_out
@@ -223,9 +489,6 @@ def test_hybrid_search_memrl_phase_a_gate_phase_b_rerank_and_cold_start_safety(
         "neutral_unvisited",
     ]
 
-    # 2. Phase B ON (lambda=0.5, sim_threshold=0.25):
-    # - verified_fix_mid_sim overtakes distractor_high_sim
-    # - unrelated_high_q is filtered out in Phase A despite having highest Q (+0.83193)
     on_out = _run(
         hrt.hybrid_search(
             "fix ssh config",
@@ -246,44 +509,190 @@ def test_hybrid_search_memrl_phase_a_gate_phase_b_rerank_and_cold_start_safety(
     assert "unrelated_high_q" not in ranked
     assert ranked[0] == "verified_fix_mid_sim"
     assert on_out["results"][0]["q_value"] > 0.6
-    # Distractor Q is strictly negative while verified_fix is strictly positive and overtakes it.
     by_name = {r["name"]: r for r in on_out["results"]}
     assert by_name["distractor_high_sim"]["q_value"] < -0.6
     assert by_name["verified_fix_mid_sim"]["memrl_score"] > by_name["distractor_high_sim"]["memrl_score"]
 
-    # 3. Cold-start DB (no entity_q_utility table yet): Phase B fails open and preserves pure similarity order.
-    cold_db = tmp_path / "cold_empty.db"
-    sqlite3.connect(cold_db).close()
-    cold_out = _run(
-        hrt.hybrid_search(
-            "fix ssh config",
-            3,
-            lex,
-            den,
-            use_memrl=True,
-            db_path=cold_db,
-            domain="ops",
-            sim_threshold=0.25,
-        )
-    )
-    assert [r["name"] for r in cold_out["results"]] == [
-        "distractor_high_sim",
-        "verified_fix_mid_sim",
-        "neutral_unvisited",
-    ]
-
-    # 4. Zero-variance z-score edge case never produces NaN or division error.
     assert mu.zscore_normalize([0.5, 0.5, 0.5]) == [0.0, 0.0, 0.0]
     assert mu.zscore_normalize([0.5]) == [0.0]
     assert mu.zscore_normalize([]) == []
 
 
+def test_direct_goal_recording_and_session_reconciliation_share_event_key_without_double_reward(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Finding #7: direct record_goal_outcome followed by sync/reconcile updates Q exactly ONCE."""
+    monkeypatch.setenv(mu.MEMRL_PHASE_B_ENV, "1")
+    db_path = tmp_path / "no_double_reward.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE retrieval_utility (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            entity_name TEXT NOT NULL,
+            cited INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO retrieval_utility (session_id, entity_name, cited) VALUES ('sess-dup', 'cited_once_mem', 1)"
+    )
+    conn.commit()
+    conn.close()
+
+    # 1. Direct recording with session_id and no linked_entities updates cited_once_mem once.
+    rec = goal_outcomes.record_goal_outcome(
+        db_path,
+        goal_id="g-dup-1",
+        title="Session goal succeeded",
+        status="succeeded",
+        score=1.0,
+        session_id="sess-dup",
+        domain="ops",
+    )
+    assert rec["success"] is True
+    assert rec["q_entities_updated"] == 1
+    q1 = mu.load_q_map(db_path, ["cited_once_mem"], domain="ops")
+    assert q1["cited_once_mem"]["update_count"] == 1
+    assert q1["cited_once_mem"]["q_value"] == pytest.approx(0.3, abs=1e-6)
+
+    # 2. Subsequent session sync and reconcile MUST see the shared event key and apply 0 extra updates.
+    sync_rep = mu.sync_q_from_session_outcomes(db_path, dry_run=False)
+    assert sync_rep["events_applied"] == 0
+    assert sync_rep["skipped_existing"] == 1
+
+    empty_checks = tmp_path / "empty_checks"
+    empty_checks.mkdir()
+    reconcile_rep = goal_outcomes.reconcile_goal_outcomes(
+        db_path,
+        outcome_checks_dir=empty_checks,
+        durable_db_path=tmp_path / "absent.db",
+        dry_run=False,
+    )
+    assert reconcile_rep["success"] is True
+    assert reconcile_rep["session_q_events_applied"] == 0
+
+    q2 = mu.load_q_map(db_path, ["cited_once_mem"], domain="ops")
+    assert q2["cited_once_mem"]["update_count"] == 1
+    assert q2["cited_once_mem"]["q_value"] == pytest.approx(0.3, abs=1e-6)
+
+
+def test_session_sync_supports_statusline_action_outcomes_id_schema_and_isolates_reconcile_errors(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Finding #9: statusline schema (id column, no action_id) works via COUNT(*); sync errors don't abort reconcile."""
+    monkeypatch.setenv(mu.MEMRL_PHASE_B_ENV, "1")
+    db_path = tmp_path / "statusline_schema.db"
+    conn = sqlite3.connect(str(db_path))
+    # Exact statusline schema: `id` primary key (NO `action_id` column).
+    conn.executescript(
+        """
+        CREATE TABLE retrieval_utility (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            entity_name TEXT NOT NULL,
+            cited INTEGER NOT NULL
+        );
+        CREATE TABLE action_outcomes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            action_type TEXT,
+            success_score REAL NOT NULL
+        );
+        INSERT INTO retrieval_utility (session_id, entity_name, cited) VALUES ('sl-1', 'statusline_mem', 1);
+        INSERT INTO action_outcomes (session_id, action_type, success_score) VALUES ('sl-1', 'bash', 1.0);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    sync_res = mu.sync_q_from_session_outcomes(db_path, dry_run=False)
+    assert sync_res["success"] is True
+    assert sync_res["events_applied"] == 1
+    q_sl = mu.load_q_map(db_path, ["statusline_mem"])
+    assert q_sl["statusline_mem"]["q_value"] == pytest.approx(0.3, abs=1e-6)
+
+    # Reconciliation isolates optional session sync failures and still records new goal outcomes.
+    checks_dir = tmp_path / "checks"
+    checks_dir.mkdir()
+    (checks_dir / "notices.jsonl").write_text(
+        json.dumps({"id": "disk-health", "kind": "passed", "at": 1766900000, "message": "all green"}) + "\n",
+        encoding="utf-8",
+    )
+
+    def _boom(*args, **kwargs):
+        raise sqlite3.OperationalError("simulated sync failure")
+
+    monkeypatch.setattr(mu, "sync_q_from_session_outcomes", _boom)
+    rec = goal_outcomes.reconcile_goal_outcomes(
+        db_path, outcome_checks_dir=checks_dir, durable_db_path=tmp_path / "absent.db", dry_run=False
+    )
+    assert rec["success"] is True
+    assert rec["outcomes_recorded"] == 1
+    assert "session_q_error" in rec
+
+
+def test_session_sync_pages_past_applied_and_unsettled_rows_across_consecutive_runs(
+    tmp_path: Path,
+) -> None:
+    """Finding #10: LIMIT applies AFTER filtering unsettled and already-applied citations."""
+    db_path = tmp_path / "paging_sync.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE retrieval_utility (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            entity_name TEXT NOT NULL,
+            cited INTEGER NOT NULL
+        );
+        CREATE TABLE action_outcomes (
+            action_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            success_score REAL NOT NULL
+        );
+        """
+    )
+    # Seed 6 unsettled citations FIRST (would completely fill a limit=5 window if not filtered before LIMIT).
+    for i in range(6):
+        conn.execute(
+            "INSERT INTO retrieval_utility (session_id, entity_name, cited) VALUES (?, ?, 1)",
+            (f"unsettled-{i}", f"unsettled_ent_{i}"),
+        )
+    # Seed 12 settled citations after them.
+    for i in range(12):
+        sid = f"settled-{i}"
+        conn.execute(
+            "INSERT INTO retrieval_utility (session_id, entity_name, cited) VALUES (?, ?, 1)",
+            (sid, f"settled_ent_{i}"),
+        )
+        conn.execute(
+            "INSERT INTO action_outcomes (session_id, success_score) VALUES (?, 1.0)",
+            (sid,),
+        )
+    conn.commit()
+    conn.close()
+
+    r1 = mu.sync_q_from_session_outcomes(db_path, dry_run=False, limit=5)
+    r2 = mu.sync_q_from_session_outcomes(db_path, dry_run=False, limit=5)
+    r3 = mu.sync_q_from_session_outcomes(db_path, dry_run=False, limit=5)
+    r4 = mu.sync_q_from_session_outcomes(db_path, dry_run=False, limit=5)
+
+    assert r1["events_applied"] == 5
+    assert r2["events_applied"] == 5
+    assert r3["events_applied"] == 2
+    assert r4["events_applied"] == 0
+    assert r4["skipped_existing"] == 12
+
+    all_q = mu.load_q_map(db_path, [f"settled_ent_{i}" for i in range(12)])
+    assert len(all_q) == 12
+    assert all(rec["update_count"] == 1 for rec in all_q.values())
+
+
 def test_memrl_multi_epoch_simulation_beats_passive_similarity_on_distractors(tmp_path: Path) -> None:
     """Empirical multi-epoch check: MemRL (lambda=0.5) escapes high-similarity distractors that trap lambda=0."""
     db_path = tmp_path / "sim_eval.db"
-
-    # 8 recurring operational intents; each has a high-similarity distractor (wrong/stale fix, r=0)
-    # and a slightly lower-similarity verified fix (r=1).
     tasks = [
         {
             "id": f"task_{i}",
@@ -322,16 +731,14 @@ def test_memrl_multi_epoch_simulation_beats_passive_similarity_on_distractors(tm
                     score=1.0 if succeeded else 0.0,
                     linked_entities=[chosen],
                     domain="ops",
+                    use_memrl=True,
                 )
             last_epoch_hits = epoch_hits
         return last_epoch_hits / len(tasks), len(solved_ever) / len(tasks)
 
     sr_sim, csr_sim = run_policy(0.0, tmp_path / "sim_only.db")
     sr_memrl, csr_memrl = run_policy(0.5, db_path)
-
-    # Pure similarity (lambda=0) stays trapped on the 0.90-sim distractor forever (0% SR).
     assert sr_sim == 0.0 and csr_sim == 0.0
-    # MemRL (lambda=0.5) demotes the distractor after epoch 0 failure and solves 100% by epoch 1+.
     assert sr_memrl == 1.0 and csr_memrl == 1.0
 
 
@@ -355,7 +762,6 @@ def test_sync_q_from_session_outcomes_uses_only_cited_and_is_idempotent(tmp_path
         );
         """
     )
-    # Session A failed (0.0) after citing bad_hint; uncited_mem must NOT be penalized.
     conn.execute(
         "INSERT INTO retrieval_utility (session_id, entity_name, cited, utility_score) VALUES ('sess-fail', 'bad_hint', 1, 0.4)"
     )
@@ -363,8 +769,6 @@ def test_sync_q_from_session_outcomes_uses_only_cited_and_is_idempotent(tmp_path
         "INSERT INTO retrieval_utility (session_id, entity_name, cited, utility_score) VALUES ('sess-fail', 'uncited_mem', 0, 0.05)"
     )
     conn.execute("INSERT INTO action_outcomes (session_id, success_score) VALUES ('sess-fail', 0.0)")
-
-    # Session B succeeded (1.0) after citing good_hint; CFGI-named entity must be skipped.
     conn.execute(
         "INSERT INTO retrieval_utility (session_id, entity_name, cited, utility_score) VALUES ('sess-win', 'good_hint', 1, 0.8)"
     )
@@ -375,12 +779,10 @@ def test_sync_q_from_session_outcomes_uses_only_cited_and_is_idempotent(tmp_path
     conn.commit()
     conn.close()
 
-    # Dry-run reads cleanly without creating tables or writing.
     dry = mu.sync_q_from_session_outcomes(db_path, dry_run=True)
     assert dry["success"] is True and dry["dry_run"] is True
     assert dry["candidates"] == 2 and dry["events_applied"] == 0
 
-    # First apply updates exactly the 2 cited non-CFGI entities.
     first = mu.sync_q_from_session_outcomes(db_path, dry_run=False)
     assert first["success"] is True
     assert first["events_applied"] == 2
@@ -392,7 +794,6 @@ def test_sync_q_from_session_outcomes_uses_only_cited_and_is_idempotent(tmp_path
     assert "uncited_mem" not in q_map
     assert "cfgi_internal_note" not in q_map
 
-    # Second apply is strictly idempotent (0 new updates, Q values unchanged).
     second = mu.sync_q_from_session_outcomes(db_path, dry_run=False)
     assert second["events_applied"] == 0
     assert second["skipped_existing"] == 2
@@ -400,7 +801,6 @@ def test_sync_q_from_session_outcomes_uses_only_cited_and_is_idempotent(tmp_path
     assert q_map2["bad_hint"]["update_count"] == 1
     assert q_map2["good_hint"]["update_count"] == 1
 
-    # Also test record_goal_outcome automatic fallback to session cited entities when linked_entities omitted.
     rec = goal_outcomes.record_goal_outcome(
         db_path,
         goal_id="g-sess-win",
@@ -409,9 +809,9 @@ def test_sync_q_from_session_outcomes_uses_only_cited_and_is_idempotent(tmp_path
         score=1.0,
         session_id="sess-win",
         domain="ops",
+        use_memrl=True,
     )
     assert rec["success"] is True and rec["q_entities_updated"] == 1
     q_after_goal = mu.load_q_map(db_path, ["good_hint"], domain="ops")
     assert q_after_goal["good_hint"]["domain"] == "ops"
     assert q_after_goal["good_hint"]["q_value"] == pytest.approx(0.3, abs=1e-6)
-

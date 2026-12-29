@@ -15,11 +15,17 @@ impossible-by-design fixes), ranked on the 5-level strength hierarchy:
 
 Safety invariants:
 - Scans open SQLite read-only (`mode=ro`) and never mutate the database.
-- Never executes code stored in SQLite; tracks only declarative metadata and
-  checked-in repo file paths in the additive `graduated_checks` table.
-- Marking a check `status='verified'` fails closed unless a non-empty
-  `falsification_proof` (command + red-before-green evidence) is supplied and
-  (when `verify_path_exists=True`) `check_path` resolves to a real file.
+- Suppression parity: archived, superseded, and quarantined entities are excluded
+  whenever those columns exist (including partial legacy schemas).
+- UUID / session-named failure lessons (`reasoning_lesson:<sid>:<idx>`) are
+  clustered by normalized observation content across distinct source sessions so
+  cross-session repeats surface while repeated bullets from one session do not.
+- Never executes code or interpolates text/paths stored in SQLite.
+- Marking a check `status='verified'` fails closed unless:
+    1. `check_path` resolves inside `repo_root` to an approved deterministic check,
+    2. structured `measured_proof` supplies non-zero `red_exit_code`, zero
+       `green_exit_code`, and a concrete `fault_injected` description (>= 12 chars),
+    3. when `verify_green=True` (default), executing the approved check exits 0.
 """
 
 from __future__ import annotations
@@ -30,11 +36,12 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 STRENGTH_LEVELS: dict[int, str] = {
     1: "impossible_by_design",
@@ -45,6 +52,28 @@ STRENGTH_LEVELS: dict[int, str] = {
 }
 
 VALID_STATUSES: frozenset[str] = frozenset({"proposed", "verified", "retired"})
+
+# Allowlisted deterministic checks checked into enhanced-memory-mcp.
+# Paths are relative to repo_root; runner is strictly "pytest" or "script"
+# with zero lesson text or database paths interpolated into argv.
+APPROVED_CHECKS: dict[str, dict[str, str]] = {
+    "tests/test_static_hygiene_checks.py": {
+        "runner": "pytest",
+        "description": "AST static hygiene checks (syntax, JSON, shell=True, bare python3, retired paths)",
+    },
+    "tests/test_check_graduation.py": {
+        "runner": "pytest",
+        "description": "Rule-5 check graduation scanner and verification gate tests",
+    },
+    "tests/test_feature_map.py": {
+        "runner": "pytest",
+        "description": "FEATURE_MAP structural and user-proof tests",
+    },
+    "ops/verify_feature_map.py": {
+        "runner": "script",
+        "description": "FEATURE_MAP structural integrity verifier",
+    },
+}
 
 _DDL_GRADUATED_CHECKS: tuple[str, ...] = (
     """
@@ -68,8 +97,8 @@ _DDL_GRADUATED_CHECKS: tuple[str, ...] = (
 )
 
 _TOKEN_RE = re.compile(r"[a-z0-9_./:-]{3,}")
-_UUID_LESSON_NAME_RE = re.compile(
-    r"^reasoning_lesson:[0-9a-f]{6,}(?:-[0-9a-f]{4,}){2,}(?::\d+)?$",
+_SESSION_LESSON_NAME_RE = re.compile(
+    r"^reasoning_lesson:([A-Za-z0-9_-]{4,})(?::\d+)?$",
     re.IGNORECASE,
 )
 _HEX_SEG_RE = re.compile(r"^[0-9a-f]{4,}$")
@@ -124,6 +153,10 @@ def resolve_default_db_path() -> Path:
         if val:
             return Path(os.path.expandvars(os.path.expanduser(val))) / "memory.db"
     return Path.home() / ".claude" / "enhanced_memories" / "memory.db"
+
+
+def resolve_default_repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent
 
 
 def _connect_ro(db_path: Path) -> sqlite3.Connection:
@@ -229,14 +262,15 @@ def recommend_strength(domain: str, signature_key: str, text: str) -> tuple[int,
     )
 
 
-def _normalize_cluster_key(text: str) -> str:
-    """Build a deterministic normalized cluster key from entity name/topic tokens.
+def _extract_lesson_session_id(name: str) -> str | None:
+    m = _SESSION_LESSON_NAME_RE.match((name or "").strip())
+    return m.group(1).lower() if m else None
 
-    Returns empty string for opaque session-UUID lesson names (`reasoning_lesson:<uuid>:1`)
-    so bullets from a single session are never miscounted as cross-session repeats.
-    """
+
+def _normalize_cluster_key(text: str) -> str:
+    """Build a deterministic normalized cluster key from descriptive topic or lesson tokens."""
     raw = (text or "").strip()
-    if _UUID_LESSON_NAME_RE.match(raw):
+    if _SESSION_LESSON_NAME_RE.match(raw):
         return ""
     cleaned = re.sub(r"20\d{2}[-_]\d{2}[-_]\d{2}", " ", raw.lower())
     cleaned = re.sub(r"[^a-z0-9]+", " ", cleaned)
@@ -247,7 +281,7 @@ def _normalize_cluster_key(text: str) -> str:
     ]
     if not toks:
         return ""
-    return ":".join(toks[:3])
+    return ":".join(toks[:4])
 
 
 def _canonical_entity_name(text: str) -> str:
@@ -262,6 +296,46 @@ def _load_verified_signatures(conn: sqlite3.Connection) -> set[str]:
         "SELECT signature_key FROM graduated_checks WHERE status = 'verified'"
     ).fetchall()
     return {str(r[0]) for r in rows}
+
+
+def _suppressed_entity_ids(conn: sqlite3.Connection, ent_cols: set[str]) -> set[int]:
+    """Return IDs of archived, superseded, or quarantined entities using static SQL per column."""
+    suppressed: set[int] = set()
+    if "archived_at" in ent_cols:
+        suppressed.update(
+            int(r[0])
+            for r in conn.execute("SELECT id FROM entities WHERE archived_at IS NOT NULL").fetchall()
+        )
+    if "superseded_by" in ent_cols:
+        suppressed.update(
+            int(r[0])
+            for r in conn.execute("SELECT id FROM entities WHERE superseded_by IS NOT NULL").fetchall()
+        )
+    if "tier" in ent_cols:
+        suppressed.update(
+            int(r[0])
+            for r in conn.execute("SELECT id FROM entities WHERE tier = 'quarantine'").fetchall()
+        )
+    return suppressed
+
+
+def _load_observations_by_entity(conn: sqlite3.Connection, entity_ids: list[int]) -> dict[int, list[str]]:
+    """Load observation strings for given entity IDs using static parameterized SQL."""
+    out: dict[int, list[str]] = defaultdict(list)
+    if not entity_ids or not _table_exists(conn, "observations"):
+        return out
+    obs_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(observations)").fetchall()}
+    if not {"entity_id", "content"}.issubset(obs_cols):
+        return out
+    for eid in entity_ids:
+        rows = conn.execute(
+            "SELECT content FROM observations WHERE entity_id = ? ORDER BY id ASC",
+            (int(eid),),
+        ).fetchall()
+        for (content,) in rows:
+            if content:
+                out[int(eid)].append(str(content))
+    return out
 
 
 def scan_graduation_candidates(
@@ -333,30 +407,23 @@ def scan_graduation_candidates(
                         "recommended_strength_label": lbl,
                         "recommended_action": action,
                         "falsification_requirement": (
-                            "Introduce or replay the exact failure trigger and confirm the new check fails red before passing green."
+                            "Run an approved deterministic check red (exit != 0) on the injected fault "
+                            "and green (exit == 0) after fixing before registering status='verified'."
                         ),
                         "already_verified": sig in verified_sigs,
                     }
                 )
 
-        # Group repeated failure lessons and feedback rules (`>= min_lesson_repeats` occasions).
+        # Group repeated failure lessons and feedback rules (`>= min_lesson_repeats` distinct occasions/sessions).
         lesson_clusters_scanned = 0
         if _table_exists(conn, "entities"):
             ent_cols = {
                 str(r[1]) for r in conn.execute("PRAGMA table_info(entities)").fetchall()
             }
-            if "archived_at" in ent_cols:
-                ent_rows = conn.execute(
-                    """
-                    SELECT id, name, entity_type
-                    FROM entities
-                    WHERE archived_at IS NULL
-                      AND (entity_type = 'reasoning_lesson/failure' OR entity_type = 'auto_memory/feedback')
-                    ORDER BY id DESC
-                    """
-                ).fetchall()
-            else:
-                ent_rows = conn.execute(
+            suppressed = _suppressed_entity_ids(conn, ent_cols)
+            ent_rows = [
+                (int(eid), str(ename or ""), str(etype))
+                for eid, ename, etype in conn.execute(
                     """
                     SELECT id, name, entity_type
                     FROM entities
@@ -364,20 +431,38 @@ def scan_graduation_candidates(
                     ORDER BY id DESC
                     """
                 ).fetchall()
+                if int(eid) not in suppressed
+            ]
 
-            grouped: dict[tuple[str, str], list[tuple[int, str]]] = defaultdict(list)
-            seen_canonical: dict[tuple[str, str], set[str]] = defaultdict(set)
-            for eid, ename, etype in ent_rows:
-                name_s = str(ename or "")
-                ckey = _normalize_cluster_key(name_s)
-                if not ckey:
+            # Load observations for session-named failure lessons so identical failures
+            # recorded across distinct sessions cluster by normalized lesson content.
+            session_lesson_ids = [
+                eid
+                for eid, ename, etype in ent_rows
+                if etype == "reasoning_lesson/failure" and _extract_lesson_session_id(ename) is not None
+            ]
+            obs_map = _load_observations_by_entity(conn, session_lesson_ids)
+
+            grouped: dict[tuple[str, str], list[tuple[int, str, str]]] = defaultdict(list)
+            seen_occasion: dict[tuple[str, str], set[str]] = defaultdict(set)
+            for eid, name_s, et_s in ent_rows:
+                lesson_sid = _extract_lesson_session_id(name_s) if et_s == "reasoning_lesson/failure" else None
+                if lesson_sid is not None:
+                    obs_text = " ".join(obs_map.get(eid, []))
+                    ckey = _normalize_cluster_key(obs_text)
+                    if not ckey:
+                        continue
+                    # Count distinct source sessions: repeated bullets in one session share `lesson_sid`.
+                    occasion_key = f"session:{lesson_sid}"
+                else:
+                    ckey = _normalize_cluster_key(name_s)
+                    if not ckey:
+                        continue
+                    occasion_key = f"name:{_canonical_entity_name(name_s)}"
+                if occasion_key in seen_occasion[(et_s, ckey)]:
                     continue
-                et_s = str(etype)
-                canon = _canonical_entity_name(name_s)
-                if canon in seen_canonical[(et_s, ckey)]:
-                    continue
-                seen_canonical[(et_s, ckey)].add(canon)
-                grouped[(et_s, ckey)].append((int(eid), name_s))
+                seen_occasion[(et_s, ckey)].add(occasion_key)
+                grouped[(et_s, ckey)].append((eid, name_s, occasion_key))
 
             lesson_clusters_scanned = len(grouped)
             for (etype, ckey), members in grouped.items():
@@ -387,7 +472,12 @@ def scan_graduation_candidates(
                 if not include_verified and sig in verified_sigs:
                     continue
                 sample_names = [m[1] for m in members[:5]]
-                lvl, lbl, action = recommend_strength(etype, ckey, " ".join(sample_names))
+                sample_obs = " ".join(
+                    " ".join(obs_map.get(m[0], [])) for m in members[:3]
+                )
+                lvl, lbl, action = recommend_strength(
+                    etype, ckey, f"{' '.join(sample_names)} {sample_obs}"
+                )
                 priority = round(len(members) * (1.5 if etype == "auto_memory/feedback" else 1.1), 2)
                 candidates.append(
                     {
@@ -395,7 +485,7 @@ def scan_graduation_candidates(
                         "source_kind": etype,
                         "source_refs": [f"entities:{m[0]}:{m[1]}" for m in members[:10]],
                         "domain": etype,
-                        "title": f"Repeated {etype} cluster ({ckey}, {len(members)} occasions)",
+                        "title": f"Repeated {etype} cluster ({ckey}, {len(members)} distinct occasions)",
                         "support_count": len(members),
                         "recovery_rate": None,
                         "confidence": None,
@@ -404,13 +494,16 @@ def scan_graduation_candidates(
                         "recommended_strength_label": lbl,
                         "recommended_action": action,
                         "falsification_requirement": (
-                            "Replay at least one of the recorded failure occasions and verify the check fails red before passing green."
+                            "Run an approved deterministic check red (exit != 0) on the injected fault "
+                            "and green (exit == 0) after fixing before registering status='verified'."
                         ),
                         "already_verified": sig in verified_sigs,
                     }
                 )
 
-        candidates.sort(key=lambda c: (-float(c["priority_score"]), int(c["recommended_strength_level"]), c["signature_key"]))
+        candidates.sort(
+            key=lambda c: (-float(c["priority_score"]), int(c["recommended_strength_level"]), c["signature_key"])
+        )
         bounded = candidates[: max(1, int(limit))]
         graduated_total = (
             int(conn.execute("SELECT COUNT(*) FROM graduated_checks").fetchone()[0])
@@ -436,6 +529,100 @@ def scan_graduation_candidates(
         conn.close()
 
 
+def _resolve_approved_check(
+    check_path: str,
+    repo_root: Path,
+    approved_checks: Mapping[str, Mapping[str, str]],
+) -> tuple[str, Path, str]:
+    """Resolve `check_path` against `repo_root` and require membership in `approved_checks`."""
+    raw = (check_path or "").strip()
+    if not raw:
+        raise ValueError("check_path must be non-empty")
+    p = Path(raw).expanduser()
+    resolved = (p if p.is_absolute() else (repo_root / p)).resolve()
+    try:
+        rel = str(resolved.relative_to(repo_root.resolve())).replace("\\", "/")
+    except ValueError as exc:
+        raise ValueError(
+            f"Refusing check_path outside repo_root ({repo_root}): {check_path}"
+        ) from exc
+    if rel not in approved_checks:
+        raise ValueError(
+            f"Refusing unapproved check_path {rel!r}; approved checks: {sorted(approved_checks)}"
+        )
+    if not resolved.is_file():
+        raise FileNotFoundError(
+            f"Refusing status='verified': approved check does not exist on disk: {resolved}"
+        )
+    runner = str(approved_checks[rel].get("runner") or "pytest")
+    if runner not in ("pytest", "script"):
+        raise ValueError(f"Unsupported check runner {runner!r} for {rel}")
+    return rel, resolved, runner
+
+
+def run_approved_check(
+    check_rel: str,
+    *,
+    repo_root: Path | None = None,
+    approved_checks: Mapping[str, Mapping[str, str]] | None = None,
+    timeout_s: int = 30,
+) -> dict[str, Any]:
+    """Execute one allowlisted deterministic check with fixed argv (zero DB/lesson input)."""
+    root = (repo_root or resolve_default_repo_root()).resolve()
+    registry = approved_checks if approved_checks is not None else APPROVED_CHECKS
+    rel, abs_path, runner = _resolve_approved_check(check_rel, root, registry)
+    if runner == "pytest":
+        argv = [sys.executable, "-m", "pytest", "-q", str(abs_path)]
+    else:
+        argv = [sys.executable, str(abs_path)]
+    proc = subprocess.run(
+        argv,
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        shell=False,
+        check=False,
+        timeout=int(timeout_s),
+    )
+    return {
+        "check_path": rel,
+        "runner": runner,
+        "exit_code": int(proc.returncode),
+        "passed": proc.returncode == 0,
+        "output_tail": (proc.stdout or proc.stderr or "").strip()[-240:],
+    }
+
+
+def _validate_measured_proof(measured_proof: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Require structured red-before-green evidence; reject prose-only or always-passing proofs."""
+    if not isinstance(measured_proof, Mapping):
+        raise ValueError(
+            "Refusing status='verified' without structured measured_proof "
+            "({'fault_injected': ..., 'red_exit_code': <non-zero>, 'green_exit_code': 0})"
+        )
+    fault = str(measured_proof.get("fault_injected") or "").strip()
+    if len(fault) < 12:
+        raise ValueError(
+            "Refusing status='verified': measured_proof['fault_injected'] must describe "
+            "the concrete injected fault (>= 12 chars)"
+        )
+    red_rc = measured_proof.get("red_exit_code")
+    green_rc = measured_proof.get("green_exit_code")
+    if isinstance(red_rc, bool) or not isinstance(red_rc, int) or red_rc == 0:
+        raise ValueError(
+            f"Refusing status='verified': check must fail red (non-zero int red_exit_code), got {red_rc!r}"
+        )
+    if isinstance(green_rc, bool) or not isinstance(green_rc, int) or green_rc != 0:
+        raise ValueError(
+            f"Refusing status='verified': check must pass green (green_exit_code == 0), got {green_rc!r}"
+        )
+    return {
+        "fault_injected": fault,
+        "red_exit_code": red_rc,
+        "green_exit_code": green_rc,
+    }
+
+
 def register_graduated_check(
     db_path: str | Path,
     *,
@@ -445,18 +632,23 @@ def register_graduated_check(
     strength_level: int,
     check_path: str,
     falsification_proof: str = "",
+    measured_proof: Mapping[str, Any] | None = None,
     status: str = "proposed",
     prose_retired: bool = False,
     notes: str = "",
-    verify_path_exists: bool = True,
+    repo_root: str | Path | None = None,
+    approved_checks: Mapping[str, Mapping[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Record a deterministic check that replaces or backs a recurring prose memory.
 
     Fail-closed invariants:
     - `strength_level` must be in `{1, 2, 3, 4, 5}`.
     - `status` must be in `{'proposed', 'verified', 'retired'}`.
-    - `status='verified'` REQUIRES a non-empty `falsification_proof` (>= 12 chars)
-      AND (when `verify_path_exists=True`) `check_path` must exist as a file on disk.
+    - `status='verified'` REQUIRES:
+        1. `check_path` inside `repo_root` and present in `approved_checks`,
+        2. structured `measured_proof` with non-zero `red_exit_code`, zero `green_exit_code`,
+           and concrete `fault_injected` (>= 12 chars) — plain prose strings are rejected,
+        3. live green execution (`exit_code == 0`) via `run_approved_check`.
     - `prose_retired=True` is refused unless `status='verified'`.
     """
     sig = (signature_key or "").strip()
@@ -474,18 +666,31 @@ def register_graduated_check(
     cpath = (check_path or "").strip()
     if not cpath:
         raise ValueError("check_path must be non-empty")
-    fproof = (falsification_proof or "").strip()
+
+    root = (Path(repo_root).expanduser() if repo_root is not None else resolve_default_repo_root()).resolve()
+    registry = approved_checks if approved_checks is not None else APPROVED_CHECKS
+    stored_proof = (falsification_proof or "").strip()
+    green_run: dict[str, Any] | None = None
 
     if st == "verified":
-        if len(fproof) < 12:
-            raise ValueError(
-                "Refusing status='verified' without concrete falsification_proof "
-                "(describe the intentional break and failing run before the green run)"
+        rel_path, _, _ = _resolve_approved_check(cpath, root, registry)
+        cpath = rel_path
+        validated = _validate_measured_proof(measured_proof)
+        green_run = run_approved_check(rel_path, repo_root=root, approved_checks=registry)
+        if not green_run["passed"]:
+            raise RuntimeError(
+                f"Refusing status='verified': live run of {rel_path} exited {green_run['exit_code']}"
             )
-        if verify_path_exists and not Path(cpath).expanduser().is_file():
-            raise FileNotFoundError(
-                f"Refusing status='verified': check_path does not exist on disk: {cpath}"
-            )
+        proof_payload: dict[str, Any] = {
+            **validated,
+            "check_path": rel_path,
+            "live_green_verified": True,
+            "live_green_exit_code": green_run["exit_code"],
+        }
+        if stored_proof:
+            proof_payload["summary"] = stored_proof
+        stored_proof = json.dumps(proof_payload, sort_keys=True)
+
     if prose_retired and st != "verified":
         raise ValueError("Refusing prose_retired=True before check status is 'verified'")
 
@@ -523,7 +728,7 @@ def register_graduated_check(
                 lvl,
                 STRENGTH_LEVELS[lvl],
                 cpath,
-                fproof,
+                stored_proof,
                 int(bool(prose_retired)),
                 st,
                 (notes or "").strip(),
@@ -544,6 +749,7 @@ def register_graduated_check(
         "check_path": cpath,
         "status": st,
         "prose_retired": bool(prose_retired),
+        "live_green_verified": bool(green_run and green_run["passed"]),
         "updated_at": now,
     }
 

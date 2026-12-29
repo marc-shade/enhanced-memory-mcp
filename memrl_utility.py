@@ -11,41 +11,45 @@ Learning on Episodic Memory" (arXiv:2601.03192v2):
   2. Runtime Monte Carlo Q-update (Eq. 4, default `alpha = 0.3`):
        reward = 2 * score - 1  in [-1.0, 1.0]
        Q_new  = Q_old + alpha * (reward - Q_old)
-     Triggered from settled downstream `goal_outcomes` (idempotent on
-     `external_key` so retries never double-count). Mapping `[0, 1] -> [-1, 1]`
-     ensures failed memories drop strictly below unvisited `Q_init = 0.0`, while
-     near-miss failure reflections that help later tasks succeed climb toward +1.
-  3. Two-Phase Retrieval (Eq. 6-7, default OFF via
-     `ENHANCED_MEMORY_MEMRL_PHASE_B=0`):
+     Strictly opt-in (default OFF via `ENHANCED_MEMORY_MEMRL_PHASE_B=0`).
+     Uses shared canonical event keys (`goal:<outcome_id>:<entity_name>`) stored
+     atomically in `memrl_applied_events` so neither external-key retries nor
+     session-outcome reconciliation can double-reward the same goal outcome.
+  3. Two-Phase Retrieval (Eq. 6-7, default OFF):
      - Phase A (Semantic Trust-Region Gate): filters dense candidates below
-       `sim_threshold` (`delta`) so high-Q out-of-distribution memories cannot
-       hijack unrelated queries.
+       `sim_threshold` (`delta`) ONLY when value weighting is active
+       (`lambda > 0` and at least one candidate has usable learned Q signal).
+       At `lambda == 0` or cold start (no learned Q), Phase A is bypassed so
+       original RRF selection is preserved identically.
      - Phase B (Value-Aware Selection): blends z-score normalized similarity
        and Q-value:
          score = (1 - lambda) * zscore(sim) + lambda * zscore(Q)
-       default `lambda = 0.5`. At cold start (all `Q == 0.0`) or `lambda = 0`,
-       ordering matches pure similarity ranking deterministically.
+       default `lambda = 0.5`.
 
 Security & Boundaries:
 - Parameterized SQL only (`json_each(?)`, zero string-interpolated queries).
-- Read-only SQLite access on retrieval (`mode=ro`, fails open to empty Q-map if
-  the table has not been created yet).
-- Runs strictly post-ACL, post-scope, and post-quarantine (Phase A candidates
-  come from already-gated retrieval paths).
+- Individual DDL statements in `ensure_memrl_schema` (never `executescript`, so
+  caller transactions are never implicitly committed).
+- Read-only SQLite access on retrieval (`mode=ro`); missing file/table returns
+  `{}` cleanly, while actual SQLite errors or malformed stored numerics raise so
+  callers can log and fail open to plain RRF without running Phase A on `{}`.
+- Runs strictly post-ACL, post-scope, and post-quarantine.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import logging
 import math
 import os
 import re
 import sqlite3
-import sys
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 from urllib.parse import quote
+
+logger = logging.getLogger("enhanced-memory")
 
 MEMRL_PHASE_B_ENV = "ENHANCED_MEMORY_MEMRL_PHASE_B"
 MEMRL_LAMBDA_ENV = "ENHANCED_MEMORY_MEMRL_LAMBDA"
@@ -62,34 +66,47 @@ GLOBAL_DOMAIN = "global"
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _CFGI_RE = re.compile(r"(?<![a-z0-9])cfgi(?![a-z0-9])", re.IGNORECASE)
 
-MEMRL_UTILITY_SCHEMA = """
-CREATE TABLE IF NOT EXISTS entity_q_utility (
-    entity_name     TEXT NOT NULL,
-    domain          TEXT NOT NULL DEFAULT 'global',
-    q_value         REAL NOT NULL DEFAULT 0.0,
-    update_count    INTEGER NOT NULL DEFAULT 0,
-    success_count   INTEGER NOT NULL DEFAULT 0,
-    failure_count   INTEGER NOT NULL DEFAULT 0,
-    last_reward     REAL,
-    last_outcome_id INTEGER,
-    updated_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (entity_name, domain)
-);
-CREATE INDEX IF NOT EXISTS idx_entity_q_domain
-    ON entity_q_utility(domain, q_value DESC);
-CREATE TABLE IF NOT EXISTS memrl_applied_events (
-    event_key   TEXT PRIMARY KEY,
-    entity_name TEXT NOT NULL,
-    source      TEXT NOT NULL,
-    reward      REAL NOT NULL,
-    applied_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-"""
+MEMRL_UTILITY_DDL_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS entity_q_utility (
+        entity_name     TEXT NOT NULL,
+        domain          TEXT NOT NULL DEFAULT 'global',
+        q_value         REAL NOT NULL DEFAULT 0.0,
+        update_count    INTEGER NOT NULL DEFAULT 0,
+        success_count   INTEGER NOT NULL DEFAULT 0,
+        failure_count   INTEGER NOT NULL DEFAULT 0,
+        last_reward     REAL,
+        last_outcome_id INTEGER,
+        updated_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (entity_name, domain)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_entity_q_domain
+        ON entity_q_utility(domain, q_value DESC)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS memrl_applied_events (
+        event_key   TEXT PRIMARY KEY,
+        entity_name TEXT NOT NULL,
+        source      TEXT NOT NULL,
+        reward      REAL NOT NULL,
+        applied_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+)
+
+
+def is_memrl_enabled(override: Optional[bool] = None) -> bool:
+    """Return True only when MemRL is explicitly opted in (override or env flag)."""
+    if override is not None:
+        return bool(override)
+    return os.environ.get(MEMRL_PHASE_B_ENV, "0").strip().lower() in _TRUE_VALUES
 
 
 def phase_b_enabled() -> bool:
     """Return True only when ENHANCED_MEMORY_MEMRL_PHASE_B is explicitly enabled."""
-    return os.environ.get(MEMRL_PHASE_B_ENV, "0").strip().lower() in _TRUE_VALUES
+    return is_memrl_enabled(None)
 
 
 def configured_lambda(override: Optional[float] = None) -> float:
@@ -97,6 +114,8 @@ def configured_lambda(override: Optional[float] = None) -> float:
     raw = override if override is not None else os.environ.get(MEMRL_LAMBDA_ENV)
     if raw is None or str(raw).strip() == "":
         return DEFAULT_LAMBDA
+    if isinstance(raw, bool):
+        raise ValueError(f"invalid memrl lambda: {raw!r}")
     try:
         val = float(raw)
     except (TypeError, ValueError) as exc:
@@ -111,6 +130,8 @@ def configured_alpha(override: Optional[float] = None) -> float:
     raw = override if override is not None else os.environ.get(MEMRL_ALPHA_ENV)
     if raw is None or str(raw).strip() == "":
         return DEFAULT_ALPHA
+    if isinstance(raw, bool):
+        raise ValueError(f"invalid memrl alpha: {raw!r}")
     try:
         val = float(raw)
     except (TypeError, ValueError) as exc:
@@ -125,6 +146,8 @@ def configured_sim_gate(override: Optional[float] = None) -> float:
     raw = override if override is not None else os.environ.get(MEMRL_SIM_GATE_ENV)
     if raw is None or str(raw).strip() == "":
         return DEFAULT_SIM_GATE
+    if isinstance(raw, bool):
+        raise ValueError(f"invalid memrl sim_gate: {raw!r}")
     try:
         val = float(raw)
     except (TypeError, ValueError) as exc:
@@ -135,8 +158,15 @@ def configured_sim_gate(override: Optional[float] = None) -> float:
 
 
 def ensure_memrl_schema(conn: sqlite3.Connection) -> None:
-    """Idempotently create the entity_q_utility table and index."""
-    conn.executescript(MEMRL_UTILITY_SCHEMA)
+    """Idempotently create MemRL tables using individual statements (never executescript)."""
+    for stmt in MEMRL_UTILITY_DDL_STATEMENTS:
+        conn.execute(stmt)
+
+
+def goal_entity_event_key(outcome_id: int, entity_name: str) -> str:
+    """Canonical event identity shared by direct goal recording and session-outcome sync."""
+    clean_name = str(entity_name or "").strip()[:200]
+    return f"goal:{int(outcome_id)}:{clean_name}"
 
 
 def score_to_reward(score: float) -> float:
@@ -187,25 +217,37 @@ def zscore_normalize(values: Sequence[float]) -> list[float]:
     return [(v - mean) / std for v in floats]
 
 
-def adaptive_similarity_threshold(
-    similarities: Sequence[float],
-    *,
-    quantile: float = 0.80,
-    floor: float = DEFAULT_SIM_GATE,
-) -> float:
-    """Compute MemRL Appendix E.2 top-(1-quantile) similarity threshold bounded by floor."""
-    if not (0.0 <= quantile <= 1.0):
-        raise ValueError(f"quantile must be in [0.0, 1.0], got {quantile!r}")
-    clean = sorted(float(v) for v in similarities if isinstance(v, (int, float)) and math.isfinite(float(v)))
-    if not clean:
-        return float(floor)
-    idx = min(len(clean) - 1, max(0, int(math.floor(quantile * (len(clean) - 1)))))
-    return max(float(floor), clean[idx])
-
-
 def _normalize_domain(domain: Optional[str]) -> str:
     d = str(domain or "").strip().lower()[:64]
     return d if d else GLOBAL_DOMAIN
+
+
+def _parse_finite_float(val: Any, label: str) -> float:
+    if isinstance(val, bool) or val is None:
+        raise ValueError(f"malformed {label}: {val!r}")
+    try:
+        out = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"malformed {label}: {val!r}") from exc
+    if not math.isfinite(out):
+        raise ValueError(f"non-finite {label}: {val!r}")
+    return out
+
+
+def _parse_nonneg_int(val: Any, label: str) -> int:
+    if isinstance(val, bool):
+        raise ValueError(f"malformed {label}: {val!r}")
+    if val is None:
+        return 0
+    if isinstance(val, float) and (not math.isfinite(val) or not val.is_integer()):
+        raise ValueError(f"malformed {label}: {val!r}")
+    try:
+        out = int(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"malformed {label}: {val!r}") from exc
+    if out < 0:
+        raise ValueError(f"negative {label}: {val!r}")
+    return out
 
 
 def apply_outcome_q_updates(
@@ -216,32 +258,59 @@ def apply_outcome_q_updates(
     domain: Optional[str] = None,
     outcome_id: Optional[int] = None,
     alpha: Optional[float] = None,
+    event_key_prefix: Optional[str] = None,
+    event_source: str = "goal_outcome",
+    ensure_schema: bool = True,
 ) -> dict[str, Any]:
-    """Update Q-values for all linked entities inside the caller's SQLite transaction.
+    """Update Q-values for linked entities inside the caller's SQLite transaction.
 
-    Updates both the specific domain row (when `domain` is provided and differs
-    from 'global') and the 'global' fallback row so cross-domain retrieval
-    inherits learned utility cleanly.
+    Validates `alpha` and `score` before touching the schema, uses individual
+    DDL statements (no implicit commit), and records canonical event keys in
+    `memrl_applied_events` atomically with the Q update so replays and later
+    session sync cannot double-reward an entity for the same goal outcome.
     """
-    ensure_memrl_schema(conn)
     eff_alpha = configured_alpha(alpha)
     reward = score_to_reward(score)
     names = sorted({str(n).strip()[:200] for n in (entity_names or ()) if str(n).strip()})
     if not names:
         return {
             "entities_updated": 0,
+            "skipped_existing": 0,
             "rows_written": 0,
             "reward": round(reward, 6),
             "alpha": eff_alpha,
         }
+
+    if ensure_schema:
+        ensure_memrl_schema(conn)
 
     dom = _normalize_domain(domain)
     domains_to_update = [GLOBAL_DOMAIN] if dom == GLOBAL_DOMAIN else [dom, GLOBAL_DOMAIN]
     succ_inc = 1 if reward > 0.0 else 0
     fail_inc = 1 if reward < 0.0 else 0
 
+    entities_updated = 0
+    skipped_existing = 0
     rows_written = 0
     for name in names:
+        ekey: Optional[str] = None
+        if outcome_id is not None:
+            ekey = goal_entity_event_key(int(outcome_id), name)
+        elif event_key_prefix:
+            ekey = f"{event_key_prefix}:{name}"
+
+        if ekey is not None:
+            ev_cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO memrl_applied_events (event_key, entity_name, source, reward)
+                VALUES (?, ?, ?, ?)
+                """,
+                (ekey, name, str(event_source or "goal_outcome"), round(reward, 6)),
+            )
+            if ev_cur.rowcount == 0:
+                skipped_existing += 1
+                continue
+
         for target_domain in domains_to_update:
             row = conn.execute(
                 """
@@ -254,10 +323,10 @@ def apply_outcome_q_updates(
             if row is None:
                 q_old, cnt, succ, fail = DEFAULT_Q_INIT, 0, 0, 0
             else:
-                q_old = max(Q_MIN, min(Q_MAX, float(row[0])))
-                cnt = int(row[1] or 0)
-                succ = int(row[2] or 0)
-                fail = int(row[3] or 0)
+                q_old = max(Q_MIN, min(Q_MAX, _parse_finite_float(row[0], "q_value")))
+                cnt = _parse_nonneg_int(row[1], "update_count")
+                succ = _parse_nonneg_int(row[2], "success_count")
+                fail = _parse_nonneg_int(row[3], "failure_count")
 
             q_new = round(update_q_value(q_old, reward, eff_alpha), 6)
             conn.execute(
@@ -287,9 +356,11 @@ def apply_outcome_q_updates(
                 ),
             )
             rows_written += 1
+        entities_updated += 1
 
     return {
-        "entities_updated": len(names),
+        "entities_updated": entities_updated,
+        "skipped_existing": skipped_existing,
         "rows_written": rows_written,
         "reward": round(reward, 6),
         "alpha": eff_alpha,
@@ -308,7 +379,9 @@ def load_q_map(
 ) -> dict[str, dict[str, Any]]:
     """Read learned Q-values for `entity_names` read-only, preferring `domain` over 'global'.
 
-    Fails open to `{}` if the database file or `entity_q_utility` table does not exist.
+    Returns `{}` when the database file or `entity_q_utility` table does not exist
+    (clean cold-start). Raises `sqlite3.Error` or `ValueError` on database errors
+    or malformed stored numeric values so callers can log and fall back to plain RRF.
     """
     names = sorted({str(n).strip() for n in (entity_names or ()) if str(n).strip()})
     if not names:
@@ -336,21 +409,24 @@ def load_q_map(
             """,
             (json.dumps(names), dom, GLOBAL_DOMAIN),
         ).fetchall()
-    except sqlite3.Error:
-        return {}
     finally:
         if conn is not None:
             conn.close()
 
     by_name: dict[str, dict[str, Any]] = {}
     for ename, rdom, qv, cnt, succ, fail, last_r in rows:
+        q_float = _parse_finite_float(qv, f"entity_q_utility.q_value({ename})")
         rec = {
             "domain": str(rdom),
-            "q_value": max(Q_MIN, min(Q_MAX, float(qv))),
-            "update_count": int(cnt or 0),
-            "success_count": int(succ or 0),
-            "failure_count": int(fail or 0),
-            "last_reward": float(last_r) if last_r is not None else None,
+            "q_value": max(Q_MIN, min(Q_MAX, q_float)),
+            "update_count": _parse_nonneg_int(cnt, f"entity_q_utility.update_count({ename})"),
+            "success_count": _parse_nonneg_int(succ, f"entity_q_utility.success_count({ename})"),
+            "failure_count": _parse_nonneg_int(fail, f"entity_q_utility.failure_count({ename})"),
+            "last_reward": (
+                _parse_finite_float(last_r, f"entity_q_utility.last_reward({ename})")
+                if last_r is not None
+                else None
+            ),
         }
         existing = by_name.get(ename)
         if existing is None:
@@ -358,6 +434,25 @@ def load_q_map(
         elif rdom == dom and existing["domain"] != dom and rec["update_count"] >= 1:
             by_name[ename] = rec
     return by_name
+
+
+def _candidate_q_signal(
+    item: Mapping[str, Any],
+    q_map: Mapping[str, Mapping[str, Any]],
+    min_updates_for_q: int,
+) -> tuple[float, int]:
+    name = str(item.get("name") or "")
+    q_info = q_map.get(name)
+    if not isinstance(q_info, Mapping):
+        return DEFAULT_Q_INIT, 0
+    updates = _parse_nonneg_int(q_info.get("update_count", 0), f"q_map.update_count({name})")
+    if updates >= min_updates_for_q:
+        q_val = max(
+            Q_MIN,
+            min(Q_MAX, _parse_finite_float(q_info.get("q_value", DEFAULT_Q_INIT), f"q_map.q_value({name})")),
+        )
+        return q_val, updates
+    return DEFAULT_Q_INIT, updates
 
 
 def phase_b_rerank(
@@ -371,10 +466,10 @@ def phase_b_rerank(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Run MemRL Two-Phase filtering (Phase A gate) and value-aware selection (Phase B).
 
-    Each candidate dict must have `name` and a numeric similarity key (`rrf_score`
-    or `similarity_score`). If a candidate provides a finite dense cosine score
-    (`dense_score` or `detail.score`), Phase A rejects it when
-    `sim_threshold is not None and dense_score < sim_threshold`.
+    When `lambda == 0.0` or no candidate in `candidates` has usable learned Q
+    (`update_count >= min_updates_for_q`), Phase A is bypassed completely so the
+    original RRF selection and order are preserved identically (even if a top-k
+    candidate has `dense_score < sim_threshold`).
 
     Returns `(reranked_items[:limit], metadata)`.
     """
@@ -387,11 +482,41 @@ def phase_b_rerank(
     else:
         eff_gate = None
 
+    # Validate candidate Q entries up front and detect whether usable learned Q signal exists.
+    parsed_q: list[tuple[float, int]] = [
+        _candidate_q_signal(raw, q_map, min_updates_for_q) for raw in candidates
+    ]
+    q_backed_total = sum(1 for _, updates in parsed_q if updates >= min_updates_for_q)
+
+    bypass_reason: Optional[str] = None
+    if eff_lam == 0.0:
+        bypass_reason = "lambda_zero"
+    elif q_backed_total == 0:
+        bypass_reason = "no_q_signal"
+
+    if bypass_reason is not None:
+        plain: list[dict[str, Any]] = []
+        for raw, (q_val, updates) in zip(candidates[:eff_limit], parsed_q[:eff_limit]):
+            item = dict(raw)
+            item["q_value"] = round(q_val, 6)
+            item["q_updates"] = updates
+            plain.append(item)
+        meta = {
+            "lambda": eff_lam,
+            "sim_threshold": eff_gate,
+            "phase_a_in": len(candidates),
+            "phase_a_admitted": len(candidates),
+            "phase_a_filtered_out": 0,
+            "phase_a_bypassed": True,
+            "phase_a_bypass_reason": bypass_reason,
+            "q_backed_candidates": q_backed_total,
+        }
+        return plain, meta
+
     admitted: list[tuple[int, dict[str, Any], float, float, int]] = []
     filtered_out = 0
-    for idx, raw in enumerate(candidates):
+    for idx, (raw, (q_val, updates)) in enumerate(zip(candidates, parsed_q)):
         item = dict(raw)
-        name = str(item.get("name") or "")
         sim_val = item.get("rrf_score", item.get("similarity_score", 0.0))
         sim = float(sim_val) if isinstance(sim_val, (int, float)) and math.isfinite(float(sim_val)) else 0.0
 
@@ -408,12 +533,6 @@ def phase_b_rerank(
             filtered_out += 1
             continue
 
-        q_info = q_map.get(name)
-        updates = int(q_info.get("update_count", 0)) if isinstance(q_info, Mapping) else 0
-        if isinstance(q_info, Mapping) and updates >= min_updates_for_q:
-            q_val = max(Q_MIN, min(Q_MAX, float(q_info.get("q_value", DEFAULT_Q_INIT))))
-        else:
-            q_val = DEFAULT_Q_INIT
         admitted.append((idx, item, sim, q_val, updates))
 
     meta = {
@@ -422,6 +541,7 @@ def phase_b_rerank(
         "phase_a_in": len(candidates),
         "phase_a_admitted": len(admitted),
         "phase_a_filtered_out": filtered_out,
+        "phase_a_bypassed": False,
         "q_backed_candidates": sum(1 for _, _, _, _, u in admitted if u >= min_updates_for_q),
     }
     if not admitted or eff_limit == 0:
@@ -437,8 +557,7 @@ def phase_b_rerank(
         item["q_updates"] = updates
         item["memrl_score"] = round(combined, 6)
         # In 2-item pools at lambda=0.5, z-scores cancel to an exact 0.0 tie;
-        # prefer higher Q when value weighting is active, falling back to sim
-        # (so cold-start equal-Q and lambda=0 preserve pure similarity order).
+        # prefer higher Q when value weighting is active, falling back to sim.
         tie_primary = q_val if eff_lam > 0.0 else sim
         scored.append((combined, tie_primary, sim, orig_idx, item))
 
@@ -545,6 +664,23 @@ def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
     )
 
 
+def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
+    if not _table_exists(conn, table_name):
+        return set()
+    # Allowlist table names to keep PRAGMA strictly safe (static identifier set).
+    allowed = {
+        "retrieval_utility": "PRAGMA table_info(retrieval_utility)",
+        "action_outcomes": "PRAGMA table_info(action_outcomes)",
+        "goal_outcomes": "PRAGMA table_info(goal_outcomes)",
+        "memrl_applied_events": "PRAGMA table_info(memrl_applied_events)",
+        "entity_q_utility": "PRAGMA table_info(entity_q_utility)",
+    }
+    sql = allowed.get(table_name)
+    if not sql:
+        return set()
+    return {str(r[1]) for r in conn.execute(sql).fetchall()}
+
+
 def cited_entities_for_session(
     conn: sqlite3.Connection,
     session_id: Optional[str],
@@ -553,7 +689,10 @@ def cited_entities_for_session(
 ) -> list[str]:
     """Return distinct cited entity names injected in `session_id` (from `retrieval_utility`)."""
     sid = str(session_id or "").strip()
-    if not sid or not _table_exists(conn, "retrieval_utility"):
+    if not sid:
+        return []
+    ru_cols = _table_columns(conn, "retrieval_utility")
+    if not {"id", "session_id", "entity_name", "cited"}.issubset(ru_cols):
         return []
     rows = conn.execute(
         """
@@ -578,11 +717,18 @@ def sync_q_from_session_outcomes(
 ) -> dict[str, Any]:
     """Close the MemRL loop from cited `retrieval_utility` rows joined to real session outcomes.
 
-    Only updates entities with `retrieval_utility.cited = 1` (memories actually
-    used in the session) that have settled downstream outcomes (preferring
-    `goal_outcomes.score` when present for that `session_id`, otherwise mean
-    `action_outcomes.success_score` with at least `min_actions` executions).
-    Idempotent via `memrl_applied_events` (`event_key = 'ru:<id>'`).
+    Only updates entities with `retrieval_utility.cited = 1` that have settled
+    downstream outcomes (preferring `goal_outcomes.score` when present for that
+    `session_id`, otherwise mean `action_outcomes.success_score` with at least
+    `min_actions` rows via `COUNT(*)` so statusline schemas with `id` instead of
+    `action_id` work seamlessly).
+
+    - Uses canonical event keys (`goal:<outcome_id>:<entity_name>` for goal-backed
+      sessions, `ru:<id>` for action-only sessions) shared with `record_goal_outcome`.
+    - Keyset-pages through `retrieval_utility` and filters already-applied and
+      unsettled citations BEFORE filling `limit`, preventing batch starvation.
+    - Applies the batch atomically inside a single transaction (no per-row
+      `executescript` implicit commits).
     """
     p = Path(db_path).expanduser()
     eff_alpha = configured_alpha(alpha)
@@ -607,10 +753,8 @@ def sync_q_from_session_outcomes(
         conn.execute("PRAGMA busy_timeout = 30000")
 
     try:
-        if not dry_run:
-            ensure_memrl_schema(conn)
-
-        if not _table_exists(conn, "retrieval_utility"):
+        ru_cols = _table_columns(conn, "retrieval_utility")
+        if not {"id", "session_id", "entity_name", "cited"}.issubset(ru_cols):
             return {
                 "success": True,
                 "dry_run": bool(dry_run),
@@ -618,11 +762,13 @@ def sync_q_from_session_outcomes(
                 "events_applied": 0,
                 "skipped_existing": 0,
                 "entities_touched": 0,
-                "note": "retrieval_utility table absent",
+                "note": "retrieval_utility table absent or missing required columns",
             }
 
-        has_actions = _table_exists(conn, "action_outcomes")
-        has_goals = _table_exists(conn, "goal_outcomes")
+        action_cols = _table_columns(conn, "action_outcomes")
+        goal_cols = _table_columns(conn, "goal_outcomes")
+        has_actions = {"session_id", "success_score"}.issubset(action_cols)
+        has_goals = {"session_id", "score", "domain", "outcome_id"}.issubset(goal_cols)
         if not has_actions and not has_goals:
             return {
                 "success": True,
@@ -631,7 +777,7 @@ def sync_q_from_session_outcomes(
                 "events_applied": 0,
                 "skipped_existing": 0,
                 "entities_touched": 0,
-                "note": "no action_outcomes or goal_outcomes table",
+                "note": "no compatible action_outcomes or goal_outcomes table",
             }
 
         applied_keys: set[str] = set()
@@ -657,46 +803,68 @@ def sync_q_from_session_outcomes(
         if has_actions:
             for sid, avg_sc, cnt in conn.execute(
                 """
-                SELECT session_id, AVG(success_score), COUNT(action_id)
+                SELECT session_id, AVG(success_score), COUNT(*)
                 FROM action_outcomes
                 WHERE session_id IS NOT NULL AND session_id != '' AND success_score IS NOT NULL
                 GROUP BY session_id
-                HAVING COUNT(action_id) >= ?
+                HAVING COUNT(*) >= ?
                 """,
                 (min_act,),
             ).fetchall():
                 action_by_session[str(sid)] = (max(0.0, min(1.0, float(avg_sc))), int(cnt))
 
-        ru_rows = conn.execute(
-            """
-            SELECT id, session_id, entity_name
-            FROM retrieval_utility
-            WHERE cited = 1
-              AND session_id IS NOT NULL AND session_id != ''
-              AND entity_name IS NOT NULL AND entity_name != ''
-            ORDER BY id ASC
-            LIMIT ?
-            """,
-            (lim,),
-        ).fetchall()
-
+        # Keyset-page through retrieval_utility, excluding already-applied and
+        # unsettled rows BEFORE filling `limit` so later citations are never starved.
         pending: list[tuple[str, str, float, Optional[str], Optional[int], str]] = []
+        seen_pending_keys: set[str] = set()
         skipped_existing = 0
-        for ru_id, sid_raw, ename_raw in ru_rows:
-            ename = str(ename_raw).strip()
-            sid = str(sid_raw).strip()
-            if not ename or _CFGI_RE.search(ename):
-                continue
-            ekey = f"ru:{int(ru_id)}"
-            if ekey in applied_keys:
-                skipped_existing += 1
-                continue
-            if sid in goal_by_session:
-                sc, dom, oid = goal_by_session[sid]
-                pending.append((ekey, ename, sc, dom, oid, "goal_outcome"))
-            elif sid in action_by_session:
-                sc, _cnt = action_by_session[sid]
-                pending.append((ekey, ename, sc, None, None, "action_outcomes"))
+        skipped_unsettled = 0
+        last_ru_id = 0
+        page_size = max(lim, 500)
+
+        while len(pending) < lim:
+            ru_rows = conn.execute(
+                """
+                SELECT id, session_id, entity_name
+                FROM retrieval_utility
+                WHERE cited = 1
+                  AND id > ?
+                  AND session_id IS NOT NULL AND session_id != ''
+                  AND entity_name IS NOT NULL AND entity_name != ''
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (last_ru_id, page_size),
+            ).fetchall()
+            if not ru_rows:
+                break
+
+            for ru_id, sid_raw, ename_raw in ru_rows:
+                last_ru_id = int(ru_id)
+                ename = str(ename_raw).strip()[:200]
+                sid = str(sid_raw).strip()
+                if not ename or _CFGI_RE.search(ename):
+                    continue
+                if sid in goal_by_session:
+                    sc, dom, oid = goal_by_session[sid]
+                    ekey = goal_entity_event_key(oid, ename)
+                    src = "goal_outcome"
+                elif sid in action_by_session:
+                    sc, _cnt = action_by_session[sid]
+                    dom, oid = None, None
+                    ekey = f"ru:{last_ru_id}"
+                    src = "action_outcomes"
+                else:
+                    skipped_unsettled += 1
+                    continue
+
+                if ekey in applied_keys or ekey in seen_pending_keys:
+                    skipped_existing += 1
+                    continue
+                seen_pending_keys.add(ekey)
+                pending.append((ekey, ename, sc, dom, oid, src))
+                if len(pending) >= lim:
+                    break
 
         if dry_run:
             return {
@@ -705,6 +873,7 @@ def sync_q_from_session_outcomes(
                 "candidates": len(pending),
                 "events_applied": 0,
                 "skipped_existing": skipped_existing,
+                "skipped_unsettled": skipped_unsettled,
                 "entities_touched": len({row[1] for row in pending}),
                 "sample": [
                     {
@@ -718,26 +887,61 @@ def sync_q_from_session_outcomes(
                 ],
             }
 
+        if not pending:
+            return {
+                "success": True,
+                "dry_run": False,
+                "candidates": 0,
+                "events_applied": 0,
+                "skipped_existing": skipped_existing,
+                "skipped_unsettled": skipped_unsettled,
+                "entities_touched": 0,
+                "alpha": eff_alpha,
+            }
+
+        # Ensure schema once before entering the batch transaction (no per-row executescript).
+        ensure_memrl_schema(conn)
+
         applied = 0
         touched: set[str] = set()
         for ekey, ename, sc, dom, oid, src in pending:
-            upd = apply_outcome_q_updates(
-                conn,
-                entity_names=[ename],
-                score=sc,
-                domain=dom,
-                outcome_id=oid,
-                alpha=eff_alpha,
-            )
-            conn.execute(
-                """
-                INSERT INTO memrl_applied_events (event_key, entity_name, source, reward)
-                VALUES (?, ?, ?, ?)
-                """,
-                (ekey, ename, src, float(upd["reward"])),
-            )
-            applied += 1
-            touched.add(ename)
+            if oid is not None:
+                upd = apply_outcome_q_updates(
+                    conn,
+                    entity_names=[ename],
+                    score=sc,
+                    domain=dom,
+                    outcome_id=oid,
+                    alpha=eff_alpha,
+                    event_source=src,
+                    ensure_schema=False,
+                )
+            else:
+                # Action-outcome citation keyed by `ru:<id>`.
+                ev_cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO memrl_applied_events (event_key, entity_name, source, reward)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (ekey, ename, src, round(score_to_reward(sc), 6)),
+                )
+                if ev_cur.rowcount == 0:
+                    skipped_existing += 1
+                    continue
+                upd = apply_outcome_q_updates(
+                    conn,
+                    entity_names=[ename],
+                    score=sc,
+                    domain=None,
+                    outcome_id=None,
+                    alpha=eff_alpha,
+                    ensure_schema=False,
+                )
+            if int(upd.get("entities_updated") or 0) > 0:
+                applied += 1
+                touched.add(ename)
+            else:
+                skipped_existing += int(upd.get("skipped_existing") or 0)
 
         conn.commit()
         return {
@@ -746,9 +950,14 @@ def sync_q_from_session_outcomes(
             "candidates": len(pending),
             "events_applied": applied,
             "skipped_existing": skipped_existing,
+            "skipped_unsettled": skipped_unsettled,
             "entities_touched": len(touched),
             "alpha": eff_alpha,
         }
+    except Exception:
+        if not dry_run:
+            conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -775,7 +984,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_sync.add_argument("--db", default=None, help="Path to SQLite memory.db")
     p_sync.add_argument("--dry-run", action="store_true", help="Inspect pending updates read-only without writing")
     p_sync.add_argument("--min-actions", type=int, default=1, help="Minimum session action_outcomes rows required")
-    p_sync.add_argument("--limit", type=int, default=500, help="Max retrieval_utility rows to scan")
+    p_sync.add_argument("--limit", type=int, default=500, help="Max eligible cited rows to apply")
 
     args = ap.parse_args(argv)
     dbp = Path(args.db).expanduser() if args.db else _default_db_path()

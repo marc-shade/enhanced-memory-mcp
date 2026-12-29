@@ -50,31 +50,92 @@ def scan_shipping_python_hygiene(root: Path) -> dict[str, list[str]]:
             findings["syntax_error"].append(f"{rel}:{exc.lineno}:{exc.msg}")
             continue
 
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            for kw in node.keywords:
-                if (
-                    kw.arg == "shell"
-                    and isinstance(kw.value, ast.Constant)
-                    and kw.value.value is True
-                ):
-                    findings["shell_true"].append(f"{rel}:{node.lineno}")
-            fn = node.func
-            fname = (
-                fn.attr
-                if isinstance(fn, ast.Attribute)
-                else (fn.id if isinstance(fn, ast.Name) else "")
-            )
-            if fname in ("run", "Popen", "check_output", "check_call") and node.args:
-                arg0 = node.args[0]
-                if (
-                    isinstance(arg0, (ast.List, ast.Tuple))
-                    and arg0.elts
-                    and isinstance(arg0.elts[0], ast.Constant)
-                    and arg0.elts[0].value == "python3"
-                ):
-                    findings["bare_python3_subproc"].append(f"{rel}:{node.lineno}")
+        def _is_bare_python3_seq(expr: ast.AST, env: dict[str, bool]) -> bool:
+            if (
+                isinstance(expr, (ast.List, ast.Tuple))
+                and bool(expr.elts)
+                and isinstance(expr.elts[0], ast.Constant)
+                and expr.elts[0].value == "python3"
+            ):
+                return True
+            if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+                return _is_bare_python3_seq(expr.left, env)
+            if isinstance(expr, ast.Name):
+                return env.get(expr.id, False)
+            return False
+
+        def _inspect_expr(expr: ast.AST, env: dict[str, bool]) -> None:
+            for node in ast.walk(expr):
+                if not isinstance(node, ast.Call):
+                    continue
+                for kw in node.keywords:
+                    if (
+                        kw.arg == "shell"
+                        and isinstance(kw.value, ast.Constant)
+                        and kw.value.value is True
+                    ):
+                        loc = f"{rel}:{node.lineno}"
+                        if loc not in findings["shell_true"]:
+                            findings["shell_true"].append(loc)
+                fn = node.func
+                fname = (
+                    fn.attr
+                    if isinstance(fn, ast.Attribute)
+                    else (fn.id if isinstance(fn, ast.Name) else "")
+                )
+                if fname in ("run", "Popen", "check_output", "check_call") and node.args:
+                    if _is_bare_python3_seq(node.args[0], env):
+                        loc = f"{rel}:{node.lineno}"
+                        if loc not in findings["bare_python3_subproc"]:
+                            findings["bare_python3_subproc"].append(loc)
+
+        def _scan_scope(stmts: list[ast.stmt], inherited: dict[str, bool]) -> None:
+            local_bare = dict(inherited)
+            for stmt in stmts:
+                if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                    _inspect_expr(stmt.value, local_bare)
+                    local_bare[stmt.targets[0].id] = _is_bare_python3_seq(stmt.value, local_bare)
+                    continue
+                if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+                    _inspect_expr(stmt.value, local_bare)
+                    local_bare[stmt.target.id] = _is_bare_python3_seq(stmt.value, local_bare)
+                    continue
+                if isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
+                    _inspect_expr(stmt.value, local_bare)
+                    # Preserves existing bare-python3 status on `cmd += [...]`.
+                    continue
+
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    for dec in stmt.decorator_list:
+                        _inspect_expr(dec, local_bare)
+                    _scan_scope(stmt.body, local_bare)
+                    continue
+                if isinstance(stmt, ast.ClassDef):
+                    for dec in stmt.decorator_list:
+                        _inspect_expr(dec, local_bare)
+                    _scan_scope(stmt.body, local_bare)
+                    continue
+
+                has_child_block = False
+                for header_attr in ("test", "iter", "subject"):
+                    hdr = getattr(stmt, header_attr, None)
+                    if isinstance(hdr, ast.AST):
+                        _inspect_expr(hdr, local_bare)
+                for with_item in getattr(stmt, "items", []) or []:
+                    if isinstance(with_item, ast.withitem):
+                        _inspect_expr(with_item.context_expr, local_bare)
+                for child_attr in ("body", "orelse", "finalbody"):
+                    child_stmts = getattr(stmt, child_attr, None)
+                    if isinstance(child_stmts, list) and child_stmts and isinstance(child_stmts[0], ast.stmt):
+                        has_child_block = True
+                        _scan_scope(child_stmts, local_bare)
+                for handler in getattr(stmt, "handlers", []) or []:
+                    has_child_block = True
+                    _scan_scope(handler.body, local_bare)
+                if not has_child_block:
+                    _inspect_expr(stmt, local_bare)
+
+        _scan_scope(tree.body, {})
     return findings
 
 
@@ -114,6 +175,21 @@ def test_static_hygiene_scanner_falsification_catches_every_injected_fault(
         "import subprocess\nsubprocess.run(['python3', 'script.py'], shell=False)\n",
         encoding="utf-8",
     )
+    (tmp_path / "bad_py3_cmdvar.py").write_text(
+        "import subprocess\n"
+        "def run_step(dry=False):\n"
+        "    cmd = ['python3', 'ops/dream_distill.py', '--days', '2'] + (['--dry-run'] if dry else [])\n"
+        "    return subprocess.run(cmd, shell=False, capture_output=True)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "bad_py3_popen.py").write_text(
+        "import subprocess\n"
+        "def run_popen():\n"
+        "    cmd = ['python3', 'neural_controller/rlm_distiller.py']\n"
+        "    cmd.append('--apply')\n"
+        "    return subprocess.Popen(cmd)\n",
+        encoding="utf-8",
+    )
     (tmp_path / "bad_path.py").write_text(
         "DATA = '/Volumes/SSDRAID0/agentic-system/memory.db'\n",
         encoding="utf-8",
@@ -126,7 +202,10 @@ def test_static_hygiene_scanner_falsification_catches_every_injected_fault(
 
     bad = scan_shipping_python_hygiene(tmp_path)
     assert len(bad["shell_true"]) == 1 and bad["shell_true"][0].startswith("bad_shell.py:")
-    assert len(bad["bare_python3_subproc"]) == 1 and bad["bare_python3_subproc"][0].startswith("bad_py3.py:")
+    assert any(loc.startswith("bad_py3.py:") for loc in bad["bare_python3_subproc"])
+    assert any(loc.startswith("bad_py3_cmdvar.py:") for loc in bad["bare_python3_subproc"])
+    assert any(loc.startswith("bad_py3_popen.py:") for loc in bad["bare_python3_subproc"])
+    assert len(bad["bare_python3_subproc"]) == 3
     assert bad["retired_ssdraid0_path"] == ["bad_path.py"]
     assert len(bad["syntax_error"]) == 1 and bad["syntax_error"][0].startswith("bad_syntax.py:")
     assert len(bad["invalid_json"]) == 1 and bad["invalid_json"][0].startswith("bad_cfg.json:")

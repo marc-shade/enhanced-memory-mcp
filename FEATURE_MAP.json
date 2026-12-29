@@ -55,19 +55,16 @@
       ],
       "backing_files": [
         "semantic_vector_tools.py",
-        "hybrid_recall_tools.py",
-        "memrl_utility.py",
-        "goal_outcomes.py"
+        "hybrid_recall_tools.py"
       ],
       "invariants": [
         "Explicit degraded status when either dense or lexical leg is unavailable",
-        "Superseded and expired entities excluded unless include_superseded=True",
-        "Opt-in MemRL Phase-A semantic gate and Phase-B Q-utility reranking defaults OFF (ENHANCED_MEMORY_MEMRL_PHASE_B=0) and runs post-ACL"
+        "Superseded and expired entities excluded unless include_superseded=True"
       ],
       "one_way_doors": [
         "Mutating live Qdrant collections during automated tests"
       ],
-      "proof_id": "storage_and_fts_roundtrip"
+      "proof_id": "hybrid_recall_rrf_ranking"
     },
     {
       "id": "write_hygiene_and_scoping",
@@ -87,7 +84,7 @@
       "one_way_doors": [
         "Disabling secret scrubbing on production writes"
       ],
-      "proof_id": "storage_and_fts_roundtrip"
+      "proof_id": "write_hygiene_secret_redaction"
     },
     {
       "id": "living_wiki_pages",
@@ -132,7 +129,7 @@
       "one_way_doors": [
         "Bypassing ACL or scope filters in neural reranking"
       ],
-      "proof_id": "storage_and_fts_roundtrip"
+      "proof_id": "layer1_neural_controller_rerank"
     },
     {
       "id": "layer2_rlm_distiller_deep_scan",
@@ -153,7 +150,7 @@
       "one_way_doors": [
         "Publishing private session actions to cluster visibility without distinct_sessions >= 2"
       ],
-      "proof_id": "check_graduation_falsification_gate"
+      "proof_id": "layer2_distiller_and_deep_scan"
     },
     {
       "id": "layer3_sdft_consolidation_fail_closed",
@@ -171,7 +168,7 @@
       "one_way_doors": [
         "Promoting an unverified adapter into live serving"
       ],
-      "proof_id": "layer3_gates_check"
+      "proof_id": "layer3_eval_gates_4gate_check"
     },
     {
       "id": "codegraph_symbol_index",
@@ -213,6 +210,28 @@
         "Retiring a written rule before its replacement code check has failed red on the real bug"
       ],
       "proof_id": "check_graduation_falsification_gate"
+    },
+    {
+      "id": "memrl_q_utility",
+      "user_goal": "Learn opt-in per-memory Q-utility from settled goal and session outcomes and rerank fused hybrid candidates with Phase-A/Phase-B selection.",
+      "entry_tools": [
+        "hybrid_recall",
+        "record_goal_outcome"
+      ],
+      "backing_files": [
+        "memrl_utility.py",
+        "goal_outcomes.py",
+        "hybrid_recall_tools.py"
+      ],
+      "invariants": [
+        "Default OFF when ENHANCED_MEMORY_MEMRL_PHASE_B is unset (no MemRL tables or extra response fields created)",
+        "Optional MemRL config/DB failures fail open to plain limited RRF results and preserve primary goal writes via savepoint",
+        "Phase-A similarity gate is bypassed when lambda == 0 or no candidate has learned Q signal"
+      ],
+      "one_way_doors": [
+        "Enabling MemRL writes unconditionally without explicit operator opt-in"
+      ],
+      "proof_id": "memrl_q_utility_phase_ab"
     }
   ]
 }

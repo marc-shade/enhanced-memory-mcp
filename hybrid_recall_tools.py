@@ -125,47 +125,62 @@ async def hybrid_search(
     ) and db_path is not None
 
     fused_all = rrf_fuse(rankings, k=k)
-    pool_cut = max(eff_limit * 3, 10) if eff_memrl else eff_limit
-    fused = fused_all[:pool_cut]
-    results = []
-    for name, sc in fused:
-        detail = {
-            **lex_detail.get(name, {}),
-            **{dk: dv for dk, dv in den_detail.get(name, {}).items() if dv is not None},
-        }
-        item: dict[str, Any] = {
-            "name": name,
-            "entity_type": detail.get("entity_type"),
-            "rrf_score": round(sc, 6),
-            "lexical_rank": lex_rank.get(name),
-            "dense_rank": den_rank.get(name),
-        }
-        if eff_memrl and "score" in detail and detail["score"] is not None:
-            item["dense_score"] = detail["score"]
-        if include_detail:
-            item["detail"] = detail
-        results.append(item)
 
+    def _build_items(pairs: list[tuple[str, float]], *, include_dense_score: bool) -> list[dict[str, Any]]:
+        built: list[dict[str, Any]] = []
+        for name, sc in pairs:
+            detail = {
+                **lex_detail.get(name, {}),
+                **{dk: dv for dk, dv in den_detail.get(name, {}).items() if dv is not None},
+            }
+            item: dict[str, Any] = {
+                "name": name,
+                "entity_type": detail.get("entity_type"),
+                "rrf_score": round(sc, 6),
+                "lexical_rank": lex_rank.get(name),
+                "dense_rank": den_rank.get(name),
+            }
+            if include_dense_score and "score" in detail and detail["score"] is not None:
+                item["dense_score"] = detail["score"]
+            if include_detail:
+                item["detail"] = detail
+            built.append(item)
+        return built
+
+    # Always preserve the original limited RRF response as the fail-open fallback.
+    plain_results = _build_items(fused_all[:eff_limit], include_dense_score=False)
+    results = plain_results
     fusion_label = f"rrf(k={k})"
     memrl_meta: Optional[dict[str, Any]] = None
     if eff_memrl:
-        eff_lam = memrl_utility.configured_lambda(memrl_lambda)
-        eff_gate = (
-            memrl_utility.configured_sim_gate()
-            if sim_threshold is None
-            else sim_threshold
-        )
-        q_map = memrl_utility.load_q_map(
-            db_path, [r["name"] for r in results], domain=domain
-        )
-        results, memrl_meta = memrl_utility.phase_b_rerank(
-            results,
-            q_map,
-            limit=eff_limit,
-            lam=eff_lam,
-            sim_threshold=eff_gate,
-        )
-        fusion_label = f"rrf(k={k})+memrl(lambda={eff_lam:g})"
+        pool_cut = max(eff_limit * 3, 10)
+        memrl_pool = _build_items(fused_all[:pool_cut], include_dense_score=True)
+        try:
+            eff_lam = memrl_utility.configured_lambda(memrl_lambda)
+            eff_gate = (
+                memrl_utility.configured_sim_gate()
+                if sim_threshold is None
+                else sim_threshold
+            )
+            q_map = memrl_utility.load_q_map(
+                db_path, [r["name"] for r in memrl_pool], domain=domain
+            )
+            reranked, memrl_meta = memrl_utility.phase_b_rerank(
+                memrl_pool,
+                q_map,
+                limit=eff_limit,
+                lam=eff_lam,
+                sim_threshold=eff_gate,
+            )
+            results = reranked
+            fusion_label = f"rrf(k={k})+memrl(lambda={eff_lam:g})"
+        except Exception as exc:
+            logger.warning(
+                "MemRL optional ranking failed; returning plain RRF results: %s", exc
+            )
+            results = plain_results
+            fusion_label = f"rrf(k={k})"
+            memrl_meta = None
 
     out: dict[str, Any] = {
         "query": query,
