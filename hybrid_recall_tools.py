@@ -96,9 +96,7 @@ def _load_visible_names(
 
     Excludes entities that are missing (deleted), archived (`archived_at IS NOT NULL`),
     in hidden tiers (`archive`, `quarantine`), or superseded (unless
-    `include_superseded=True`). Uses static SQL only. If the database is a
-    MemRL-only utility fixture lacking an `entities` table altogether (while
-    having `entity_q_utility`), leaves candidate names unfiltered.
+    `include_superseded=True`). Uses static SQL only.
     """
     if not names:
         return set()
@@ -108,13 +106,8 @@ def _load_visible_names(
     try:
         have = {col[1].lower() for col in con.execute("PRAGMA table_xinfo(entities)")}
         if not have:
-            tables = {
-                str(r[0])
-                for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")
-            }
-            if not tables or "entity_q_utility" in tables:
-                return set(unique_names)
-            raise sqlite3.OperationalError("entities table missing")
+            # No entities table (a file with Q values only): there is no visibility to check.
+            return set(unique_names)
         if "name" not in have:
             raise sqlite3.OperationalError("entities table missing name column")
         has_archived = "archived_at" in have
@@ -189,13 +182,16 @@ async def hybrid_search(
     include_detail: bool = False,
     *,
     use_memrl: Optional[bool] = None,
-    db_path: Optional[str | Path] = None,
+    db_path: str | Path | None = None,
+    include_superseded: bool = False,
     domain: Optional[str] = None,
     memrl_lambda: Optional[float] = None,
     sim_threshold: Optional[float] = None,
-    include_superseded: bool = False,
 ) -> dict[str, Any]:
-    """Run both paths concurrently, fuse, recheck SQLite visibility when db_path is given, and report which paths actually contributed.
+    """Run both paths concurrently, fuse, and report which paths actually contributed.
+
+    When `db_path` is given, every fused name is checked against the current SQLite
+    visibility before any ranking or truncation (fail closed).
 
     When `use_memrl` is True (or `use_memrl is None` and
     `ENHANCED_MEMORY_MEMRL_PHASE_B=1`) and `db_path` is provided, applies

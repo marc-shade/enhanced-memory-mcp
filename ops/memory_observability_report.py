@@ -2,41 +2,53 @@
 """Read-only observability & eval scorecard across local memory systems.
 
 Aggregates live state and recorded eval summaries on this node without writing
-any file or mutating any database (SQLite is opened strictly via URI `mode=ro`):
+any file or mutating any database in the inspected directories (WAL databases
+are snapshotted into a private 0700 temporary directory that is removed on exit;
+rollback-journal databases are opened via SQLite URI `mode=ro`):
   1. enhanced-memory-mcp SQLite store (`entities`, `forgetting_curves`, `retrieval_log`,
      `retrieval_utility`, `entity_q_utility`, `goal_outcomes`, optional `memory_traces`)
-  2. Proactive recall gate ledger (`~/.local/state/recall-gate/ledger.jsonl`) and
+  2. Proactive recall gate ledger (`$RECALL_GATE_STATE/ledger.jsonl`) and
      matched-population citation coverage against `retrieval_utility`
-  3. Recall shadow traces (`~/.local/state/decider/recall_shadow.jsonl`)
-  4. Neural memory Layers 1-3 (`~/.local/state/enhanced-memory/neural_controller/`)
+  3. Recall shadow traces (`$RECALL_SHADOW_STATE/recall_shadow.jsonl`)
+  4. Neural memory Layers 1-3 (`$EM_NEURAL_STATE_DIR` or `$EM_STATE_DIR/neural_controller`)
   5. Live `MEMORY.md` corpus (normalized Markdown link parsing, line/byte caps, orphans)
   6. Hindsight memory daemon & logs (`~/.hindsight/` + optional loopback `/health` probe)
   7. Ops health jobs (`canary_last.json`, `lifecycle_last.json`, `dream_last.json`, `reconcile_last.json`)
-  8. Recorded retrieval & Layer 3 eval summaries with staleness flags (> 7 days)
+  8. Recorded retrieval & Layer 3 eval summaries (`run_*/summary.json` and legacy reports)
+     with staleness flags (> 7 days)
 
 Every source reports an explicit `status` (`ok`, `empty`, `missing`, `unreadable`,
-or `unprobed`). Unmeasured rates and health booleans remain `None` rather than `0`
-or `False`, and alerts requiring unavailable measurements are suppressed.
+`incomplete`, `invalid_config`, or `unprobed`). Unmeasured rates and health
+booleans remain `None` rather than `0` or `False`, and alerts requiring
+unavailable measurements are suppressed. All output fields are allowlisted and
+validated so private exception details, memory names, or credentials never leak.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import http.client
+import ipaddress
 import json
 import logging
 import math
 import os
 import posixpath
 import re
+import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
+import tempfile
+import time
 import urllib.parse
+import zipfile
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -50,36 +62,119 @@ _MAX_HEALTH_BODY_BYTES = 4096
 # Match Markdown inline links `[label](target)` while skipping images `![alt](src)`.
 _MD_LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(([^)]+)\)")
 
+_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_SAFE_ADAPTER_RE = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
+_SAFE_STEP_RE = re.compile(r"^[a-z][a-z0-9_]{0,47}$")
+_ALLOWED_STEP_STATUSES = frozenset(
+    {"ok", "failed", "timeout", "skipped", "error", "warning", "dry_run", "empty", "unknown"}
+)
+_ALLOWED_DECISIONS = frozenset(
+    {"inject", "skip", "suppress", "drop", "allow", "deny", "defer", "block", "unknown"}
+)
+_ALLOWED_SHADOW_STATUSES = frozenset(
+    {"ok", "error", "busy_skip", "timeout", "skip", "skipped", "empty", "unknown"}
+)
+_ALLOWED_LIFECYCLE_COUNT_KEYS = frozenset(
+    {"ok", "failed", "timeout", "skipped", "error", "warning", "dry_run", "total"}
+)
+
 
 def _now_utc() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def sanitize_url(raw_url: str) -> str:
-    """Strip credentials, query strings, and fragments from a URL for safe display."""
+def _strict_int(val: Any) -> int | None:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    return None
+
+
+def _strict_nonneg_int(val: Any) -> int | None:
+    iv = _strict_int(val)
+    return iv if (iv is not None and iv >= 0) else None
+
+
+def _strict_float(val: Any) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        fv = float(val)
+        if math.isfinite(fv):
+            return fv
+    return None
+
+
+def _strict_bool(val: Any) -> bool | None:
+    return val if isinstance(val, bool) else None
+
+
+def _safe_identifier(
+    raw: Any,
+    *,
+    allowed: frozenset[str] | None = None,
+    pattern: re.Pattern[str] = _SAFE_TOKEN_RE,
+    fallback: str | None = "<other>",
+) -> str | None:
+    if not isinstance(raw, str):
+        return fallback
+    val = raw.strip()
+    if not val:
+        return fallback
+    if allowed is not None:
+        return val if val in allowed else fallback
+    return val if pattern.fullmatch(val) else fallback
+
+
+def _is_loopback_host(host: str) -> bool:
+    if not isinstance(host, str) or not host:
+        return False
+    lower = host.strip().lower()
+    if lower == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(lower).is_loopback
+    except ValueError:
+        return False
+
+
+def _parse_and_validate_url(raw_url: Any) -> tuple[str | None, str | None, int | None, str, str]:
+    """Parse URL once inside guarded validation.
+
+    Returns `(scheme, hostname, port, path, safe_display_url)`.
+    Any invalid URL returns `(None, None, None, "", "<invalid-url>")`.
+    """
     if not isinstance(raw_url, str) or not raw_url.strip():
-        return "<unconfigured>"
+        return None, None, None, "", "<unconfigured>"
     try:
         parsed = urllib.parse.urlparse(raw_url.strip())
     except ValueError:
-        return "<invalid-url>"
+        return None, None, None, "", "<invalid-url>"
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        return "<invalid-url>"
-    host = parsed.hostname
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
+        return None, None, None, "", "<invalid-url>"
     try:
         port = parsed.port
     except ValueError:
-        return "<invalid-url>"
-    netloc = f"{host}:{port}" if port is not None else host
+        return None, None, None, "", "<invalid-url>"
+    host = parsed.hostname
+    disp_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    netloc = f"{disp_host}:{port}" if port is not None else disp_host
     path = parsed.path or ""
-    return f"{parsed.scheme}://{netloc}{path}"
+    safe_url = f"{parsed.scheme}://{netloc}{path}"
+    eff_port = port if port is not None else (443 if parsed.scheme == "https" else 80)
+    return parsed.scheme, host, eff_port, path, safe_url
+
+
+def sanitize_url(raw_url: str) -> str:
+    """Strip credentials, query strings, and fragments from a URL for safe display."""
+    _, _, _, _, safe = _parse_and_validate_url(raw_url)
+    return safe
 
 
 def latency_percentiles(values: list[float]) -> dict[str, float | int | None]:
     """Compute exact min/p50/p95/p99/max over finite latency samples; None when empty."""
-    cleaned = sorted(float(v) for v in values if isinstance(v, (int, float)) and math.isfinite(float(v)))
+    cleaned = sorted(
+        float(v)
+        for v in values
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+    )
     n = len(cleaned)
     if n == 0:
         return {"count": 0, "min": None, "p50": None, "p95": None, "p99": None, "max": None}
@@ -121,13 +216,13 @@ def _age_hours_from_mtime(path: Path) -> float | None:
     return round((_now_utc().timestamp() - st.st_mtime) / 3600.0, 2)
 
 
-def _age_hours_from_artifact(path: Path, data: dict[str, Any] | None = None) -> float | None:
-    """Prefer embedded JSON timestamp, then git commit timestamp, then file mtime."""
+def _artifact_timestamp_epoch(path: Path, data: dict[str, Any] | None = None) -> float | None:
+    """Return completion epoch seconds from embedded JSON timestamp, git log, or file mtime."""
     if isinstance(data, dict):
         for key in ("completed_at_utc", "generated_at_utc", "started_at_utc", "ts", "timestamp"):
             dt = _parse_iso(data.get(key))
             if dt is not None:
-                return round((_now_utc() - dt).total_seconds() / 3600.0, 2)
+                return dt.timestamp()
     try:
         proc = subprocess.run(
             ["/usr/bin/git", "-C", str(path.parent), "log", "-1", "--format=%ct", "--", path.name],
@@ -139,18 +234,134 @@ def _age_hours_from_artifact(path: Path, data: dict[str, Any] | None = None) -> 
         )
         raw = (proc.stdout or "").strip()
         if proc.returncode == 0 and raw.isdigit():
-            return round((_now_utc().timestamp() - float(int(raw))) / 3600.0, 2)
+            return float(int(raw))
     except (OSError, subprocess.SubprocessError) as exc:
-        # Expected for artifacts outside a git repo; fall back to file mtime.
         logger.debug("git timestamp lookup unavailable for %s (%s)", path.name, type(exc).__name__)
-    return _age_hours_from_mtime(path)
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
 
 
-def _ro_connect(db_path: Path) -> sqlite3.Connection:
-    uri = f"{db_path.expanduser().resolve().as_uri()}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    return conn
+def _age_hours_from_artifact(path: Path, data: dict[str, Any] | None = None) -> float | None:
+    ts = _artifact_timestamp_epoch(path, data)
+    if ts is None:
+        return None
+    return round((_now_utc().timestamp() - ts) / 3600.0, 2)
+
+
+def _stat_sig(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = path.stat()
+        return (st.st_ino, st.st_size, st.st_mtime_ns)
+    except OSError:
+        return None
+
+
+def _is_sqlite_wal_header(db_path: Path) -> bool:
+    """Check SQLite header bytes 18-19 (write/read format version == 2 indicates WAL mode)."""
+    try:
+        with db_path.open("rb") as fh:
+            hdr = fh.read(20)
+        return len(hdr) >= 20 and hdr[:16] == b"SQLite format 3\x00" and hdr[18:20] == b"\x02\x02"
+    except OSError:
+        return False
+
+
+def _copy_private_file(src: Path, dst: Path) -> None:
+    fd = os.open(str(dst), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as out_fh, src.open("rb") as in_fh:
+            shutil.copyfileobj(in_fh, out_fh, length=1024 * 1024)
+    except Exception:
+        with contextlib.suppress(OSError):
+            dst.unlink()
+        raise
+
+
+@contextlib.contextmanager
+def _open_readonly_sqlite(db_path: Path) -> Iterator[sqlite3.Connection]:
+    """Open SQLite strictly without creating or mutating any files in `db_path.parent`.
+
+    For rollback-journal databases without a hot journal, opens directly via `mode=ro`.
+    For WAL databases (or databases with an existing `-wal`/`-journal` sidecar), copies
+    the database and any `-wal` sidecar into a private `0700` temporary directory while
+    verifying unchanged source stat signatures before and after the copy (never using
+    `immutable=1`), replays committed WAL frames privately inside the temp directory,
+    enforces `PRAGMA query_only = ON`, and removes the temp directory on exit.
+    """
+    resolved = db_path.expanduser().resolve()
+    wal_path = Path(f"{resolved}-wal")
+    journal_path = Path(f"{resolved}-journal")
+    needs_snapshot = _is_sqlite_wal_header(resolved) or wal_path.exists() or journal_path.exists()
+
+    if not needs_snapshot:
+        uri = f"{resolved.as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA query_only = ON")
+            yield conn
+        finally:
+            conn.close()
+        return
+
+    tmp_dir_str = tempfile.mkdtemp(prefix="em-obs-ro-")
+    os.chmod(tmp_dir_str, 0o700)
+    tmp_dir = Path(tmp_dir_str)
+    conn: sqlite3.Connection | None = None
+    try:
+        tmp_db = tmp_dir / resolved.name
+        tmp_wal = tmp_dir / f"{resolved.name}-wal"
+        tmp_journal = tmp_dir / f"{resolved.name}-journal"
+        snapshot_ok = False
+
+        for attempt in range(3):
+            for p in (tmp_db, tmp_wal, tmp_journal, Path(f"{tmp_db}-shm")):
+                with contextlib.suppress(OSError):
+                    p.unlink()
+
+            before = (_stat_sig(resolved), _stat_sig(wal_path), _stat_sig(journal_path))
+            if before[0] is None:
+                raise sqlite3.OperationalError("database disappeared before snapshot")
+
+            _copy_private_file(resolved, tmp_db)
+            if before[1] is not None:
+                _copy_private_file(wal_path, tmp_wal)
+            if before[2] is not None:
+                _copy_private_file(journal_path, tmp_journal)
+
+            after = (_stat_sig(resolved), _stat_sig(wal_path), _stat_sig(journal_path))
+            if before != after:
+                if attempt < 2:
+                    time.sleep(0.05)
+                continue
+
+            cand_conn = sqlite3.connect(str(tmp_db), timeout=5.0)
+            cand_conn.row_factory = sqlite3.Row
+            try:
+                # Replays any copied -wal frames inside tmp_dir, then verifies structure.
+                qc = cand_conn.execute("PRAGMA quick_check(1)").fetchone()
+                if not qc or str(qc[0]).lower() != "ok":
+                    raise sqlite3.DatabaseError("snapshot quick_check failed")
+                cand_conn.execute("PRAGMA query_only = ON")
+                conn = cand_conn
+                snapshot_ok = True
+                break
+            except sqlite3.Error:
+                cand_conn.close()
+                if attempt < 2:
+                    time.sleep(0.05)
+                continue
+
+        if not snapshot_ok or conn is None:
+            raise sqlite3.OperationalError("unable to acquire consistent zero-write WAL snapshot")
+        yield conn
+    finally:
+        if conn is not None:
+            with contextlib.suppress(sqlite3.Error):
+                conn.close()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def _has_table(conn: sqlite3.Connection, name: str) -> bool:
@@ -260,9 +471,9 @@ def _inspect_forgetting_audit(audit_path: Path) -> dict[str, Any]:
                     continue
                 if isinstance(obj, dict):
                     records += 1
-                    ts = obj.get("ts")
-                    if isinstance(ts, str):
-                        latest_ts = ts
+                    dt = _parse_iso(obj.get("ts"))
+                    if dt is not None:
+                        latest_ts = dt.isoformat()
     except OSError as exc:
         return {
             "status": "unreadable",
@@ -285,6 +496,8 @@ def _extract_lifecycle_forgetting(lifecycle_job: dict[str, Any] | None) -> dict[
     if not isinstance(lifecycle_job, dict) or lifecycle_job.get("status") != "ok":
         return {
             "status": "missing",
+            "step_status": None,
+            "dry_run": None,
             "archived": None,
             "candidates": None,
             "never_produced": None,
@@ -294,19 +507,19 @@ def _extract_lifecycle_forgetting(lifecycle_job: dict[str, Any] | None) -> dict[
     if not isinstance(step, dict):
         return {
             "status": "missing",
+            "step_status": None,
+            "dry_run": None,
             "archived": None,
             "candidates": None,
             "never_produced": None,
             "reason": "forgetting step absent from lifecycle_last.json",
         }
-    res = step.get("result") if isinstance(step.get("result"), dict) else {}
-    archived = res.get("archived") if isinstance(res.get("archived"), int) else None
-    candidates = res.get("candidates") if isinstance(res.get("candidates"), int) else None
     return {
         "status": "ok",
-        "step_status": step.get("status"),
-        "archived": archived,
-        "candidates": candidates,
+        "step_status": step.get("step_status"),
+        "dry_run": step.get("dry_run"),
+        "archived": step.get("archived"),
+        "candidates": step.get("candidates"),
         "never_produced": step.get("never_produced"),
     }
 
@@ -356,7 +569,11 @@ def _inspect_memory_traces_24h(conn: sqlite3.Connection) -> dict[str, Any]:
             "reason": "no traces recorded in last 24h",
         }
     errors = sum(1 for r in rows if r[0] == "error") if has_status else None
-    lats = [float(r[1]) for r in rows if isinstance(r[1], (int, float))] if has_latency else []
+    lats = [
+        float(r[1])
+        for r in rows
+        if isinstance(r[1], (int, float)) and not isinstance(r[1], bool) and math.isfinite(float(r[1]))
+    ] if has_latency else []
     return {
         "status": "ok",
         "total_traces": total,
@@ -369,12 +586,14 @@ def _inspect_sqlite_store(
     db_path: Path,
     *,
     forgetting_audit_path: Path,
+    inngest_audit_path: Path | None,
     lifecycle_job: dict[str, Any] | None,
-) -> tuple[dict[str, Any], set[tuple[str, str]] | None]:
+) -> tuple[dict[str, Any], set[tuple[str, str]] | None, str | None]:
     """Read-only inspection of the enhanced-memory SQLite database.
 
-    Returns `(store_section, recall_gate_scored_pairs)` where `recall_gate_scored_pairs`
-    is `None` if `retrieval_utility` is missing or unreadable.
+    Returns `(store_section, recall_gate_scored_pairs, utility_unavailable_reason)`.
+    `recall_gate_scored_pairs` is `None` when `retrieval_utility` is missing, unreadable,
+    empty, or lacks the `source` attribution column.
     """
     if not db_path.exists():
         return (
@@ -391,370 +610,391 @@ def _inspect_sqlite_store(
                 "structured_traces_24h": {"status": "missing", "reason": "database missing"},
             },
             None,
-        )
-
-    try:
-        conn = _ro_connect(db_path)
-    except sqlite3.Error as exc:
-        return (
-            {
-                "status": "unreadable",
-                "path": str(db_path),
-                "reason": type(exc).__name__,
-                "entities": {"status": "unreadable", "reason": type(exc).__name__},
-                "decay": {"status": "unreadable", "reason": type(exc).__name__},
-                "retrieval_log": {"status": "unreadable", "reason": type(exc).__name__},
-                "retrieval_utility": {"status": "unreadable", "reason": type(exc).__name__},
-                "memrl_q_utility": {"status": "unreadable", "reason": type(exc).__name__},
-                "goal_outcomes": {"status": "unreadable", "count": None, "reason": type(exc).__name__},
-                "structured_traces_24h": {"status": "unreadable", "reason": type(exc).__name__},
-            },
-            None,
+            "database file does not exist",
         )
 
     scored_pairs: set[tuple[str, str]] | None = None
+    utility_unavail_reason: str | None = None
     try:
-        # 1. Entities (handles missing table and legacy partial schemas)
-        ent_cols: set[str] = set()
-        if not _has_table(conn, "entities"):
-            entities_sec: dict[str, Any] = {
-                "status": "missing",
-                "total": None,
-                "live": None,
-                "suppressed": None,
-                "archived": None,
-                "cold_pct": None,
-                "reason": "entities table does not exist",
-            }
-        else:
-            ent_cols = _table_columns(conn, "entities")
-            total_ent = int(conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0])
-            missing_cols: list[str] = []
-
-            if "access_count" in ent_cols:
-                cold_ent = int(
-                    conn.execute("SELECT COUNT(*) FROM entities WHERE COALESCE(access_count, 0) = 0").fetchone()[0]
-                )
-                cold_pct = round(100.0 * cold_ent / total_ent, 1) if total_ent > 0 else None
-            else:
-                cold_pct = None
-                missing_cols.append("access_count")
-
-            has_arch = "archived_at" in ent_cols
-            has_sup = "superseded_by" in ent_cols
-            has_tier = "tier" in ent_cols
-            if not has_arch:
-                missing_cols.append("archived_at")
-            if not has_sup:
-                missing_cols.append("superseded_by")
-            if not has_tier:
-                missing_cols.append("tier")
-
-            sup_sql = _ENTITIES_SUPPRESSED_SQL.get((has_arch, has_sup, has_tier))
-            if sup_sql is not None:
-                suppressed = int(conn.execute(sup_sql).fetchone()[0])
-                live_ent = max(0, total_ent - suppressed)
-            else:
-                suppressed = None
-                live_ent = None
-
-            arch_sql = _ENTITIES_ARCHIVED_SQL.get((has_arch, has_tier))
-            archived_ent = int(conn.execute(arch_sql).fetchone()[0]) if arch_sql is not None else None
-
-            entities_sec = {
-                "status": "ok" if total_ent > 0 else "empty",
-                "total": total_ent,
-                "live": live_ent,
-                "suppressed": suppressed,
-                "archived": archived_ent,
-                "cold_pct": cold_pct,
-                "missing_columns": missing_cols,
-            }
-
-        # 2. Decay / forgetting actuation using real workflow storage (entities.tier/archived_at,
-        # databases/forgetting_audit.jsonl, and lifecycle_last.json forgetting step)
-        audit_info = _inspect_forgetting_audit(forgetting_audit_path)
-        lc_forgetting = _extract_lifecycle_forgetting(lifecycle_job)
-        if not _has_table(conn, "forgetting_curves"):
-            decay_sec: dict[str, Any] = {
-                "status": "missing",
-                "curves": None,
-                "decayed": None,
-                "archived_with_curve": None,
-                "entities_archived_total": entities_sec.get("archived"),
-                "forgetting_audit": audit_info,
-                "lifecycle_forgetting": lc_forgetting,
-                "decay_actuated": None,
-                "reason": "forgetting_curves table does not exist",
-            }
-        else:
-            fc_cols = _table_columns(conn, "forgetting_curves")
-            curves = int(conn.execute("SELECT COUNT(*) FROM forgetting_curves").fetchone()[0])
-            if {"current_strength", "initial_strength"}.issubset(fc_cols):
-                decayed = int(
-                    conn.execute(
-                        "SELECT COUNT(*) FROM forgetting_curves WHERE current_strength < initial_strength"
-                    ).fetchone()[0]
-                )
-            else:
-                decayed = None
-
-            archived_with_curve: int | None = None
-            if "entity_id" in fc_cols and "id" in ent_cols:
-                curve_arch_sql = _CURVE_ARCHIVED_SQL.get(("archived_at" in ent_cols, "tier" in ent_cols))
-                if curve_arch_sql is not None:
-                    archived_with_curve = int(conn.execute(curve_arch_sql).fetchone()[0])
-
-            audit_records = audit_info.get("records") if audit_info.get("status") in ("ok", "empty") else None
-            lc_archived = lc_forgetting.get("archived") if lc_forgetting.get("status") == "ok" else None
-            evidence_counts = [
-                v for v in (archived_with_curve, audit_records, lc_archived) if isinstance(v, int)
-            ]
-            if not evidence_counts:
-                decay_actuated: bool | None = None
-            else:
-                decay_actuated = any(v > 0 for v in evidence_counts)
-
-            decay_sec = {
-                "status": "ok" if curves > 0 else "empty",
-                "curves": curves,
-                "decayed": decayed,
-                "archived_with_curve": archived_with_curve,
-                "entities_archived_total": entities_sec.get("archived"),
-                "forgetting_audit": audit_info,
-                "lifecycle_forgetting": lc_forgetting,
-                "decay_actuated": decay_actuated,
-            }
-
-        # 3. Retrieval log
-        if not _has_table(conn, "retrieval_log"):
-            ret_log: dict[str, Any] = {
-                "status": "missing",
-                "total_rows": None,
-                "real_rows": None,
-                "canary_rows": None,
-                "canary_pct": None,
-                "unknown_session_pct": None,
-                "cited_rows": None,
-                "by_source": {},
-                "reason": "retrieval_log table does not exist",
-            }
-        else:
-            rl_cols = _table_columns(conn, "retrieval_log")
-            rows_all = int(conn.execute("SELECT COUNT(*) FROM retrieval_log").fetchone()[0])
-            if rows_all == 0:
-                ret_log = {
-                    "status": "empty",
-                    "total_rows": 0,
-                    "real_rows": 0,
-                    "canary_rows": 0,
-                    "canary_pct": None,
-                    "unknown_session_pct": None,
-                    "cited_rows": 0,
-                    "by_source": {},
-                    "reason": "retrieval_log has 0 rows",
+        with _open_readonly_sqlite(db_path) as conn:
+            # 1. Entities (handles missing table and legacy partial schemas)
+            ent_cols: set[str] = set()
+            if not _has_table(conn, "entities"):
+                entities_sec: dict[str, Any] = {
+                    "status": "missing",
+                    "total": None,
+                    "live": None,
+                    "suppressed": None,
+                    "archived": None,
+                    "cold_pct": None,
+                    "reason": "entities table does not exist",
                 }
             else:
-                unknown_sid = (
-                    int(conn.execute("SELECT COUNT(*) FROM retrieval_log WHERE session_id = 'unknown'").fetchone()[0])
-                    if "session_id" in rl_cols
-                    else None
-                )
-                cited_all = (
-                    int(conn.execute("SELECT COUNT(*) FROM retrieval_log WHERE cited = 1").fetchone()[0])
-                    if "cited" in rl_cols
-                    else None
-                )
-                if "query" in rl_cols:
-                    canary = int(
+                ent_cols = _table_columns(conn, "entities")
+                total_ent = int(conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0])
+                missing_cols: list[str] = []
+
+                if "access_count" in ent_cols:
+                    cold_ent = int(
+                        conn.execute("SELECT COUNT(*) FROM entities WHERE COALESCE(access_count, 0) = 0").fetchone()[0]
+                    )
+                    cold_pct = round(100.0 * cold_ent / total_ent, 1) if total_ent > 0 else None
+                else:
+                    cold_pct = None
+                    missing_cols.append("access_count")
+
+                has_arch = "archived_at" in ent_cols
+                has_sup = "superseded_by" in ent_cols
+                has_tier = "tier" in ent_cols
+                if not has_arch:
+                    missing_cols.append("archived_at")
+                if not has_sup:
+                    missing_cols.append("superseded_by")
+                if not has_tier:
+                    missing_cols.append("tier")
+
+                sup_sql = _ENTITIES_SUPPRESSED_SQL.get((has_arch, has_sup, has_tier))
+                if sup_sql is not None:
+                    suppressed = int(conn.execute(sup_sql).fetchone()[0])
+                    live_ent = max(0, total_ent - suppressed)
+                else:
+                    suppressed = None
+                    live_ent = None
+
+                arch_sql = _ENTITIES_ARCHIVED_SQL.get((has_arch, has_tier))
+                archived_ent = int(conn.execute(arch_sql).fetchone()[0]) if arch_sql is not None else None
+
+                entities_sec = {
+                    "status": "ok" if total_ent > 0 else "empty",
+                    "total": total_ent,
+                    "live": live_ent,
+                    "suppressed": suppressed,
+                    "archived": archived_ent,
+                    "cold_pct": cold_pct,
+                    "missing_columns": missing_cols,
+                }
+
+            # 2. Decay / forgetting actuation: keep general archive inventory separate
+            # from attributable forgetting-workflow evidence (non-dry-run lifecycle step
+            # or forgetting_audit.jsonl).
+            audit_info = _inspect_forgetting_audit(forgetting_audit_path)
+            inngest_audit_info = (
+                _inspect_forgetting_audit(inngest_audit_path)
+                if inngest_audit_path is not None and inngest_audit_path != forgetting_audit_path
+                else None
+            )
+            lc_forgetting = _extract_lifecycle_forgetting(lifecycle_job)
+
+            audit_records = audit_info.get("records") if audit_info.get("status") == "ok" else 0
+            inngest_records = (
+                inngest_audit_info.get("records")
+                if isinstance(inngest_audit_info, dict) and inngest_audit_info.get("status") == "ok"
+                else 0
+            )
+            lc_non_dry_ok = (
+                lc_forgetting.get("status") == "ok"
+                and lc_forgetting.get("step_status") == "ok"
+                and lc_forgetting.get("dry_run") is False
+            )
+            lc_archived = lc_forgetting.get("archived") if lc_non_dry_ok else None
+            lc_candidates = lc_forgetting.get("candidates") if lc_non_dry_ok else None
+
+            if (
+                (isinstance(audit_records, int) and audit_records > 0)
+                or (isinstance(inngest_records, int) and inngest_records > 0)
+                or (isinstance(lc_archived, int) and lc_archived > 0)
+            ):
+                decay_actuated: bool | None = True
+            elif (
+                lc_non_dry_ok
+                and isinstance(lc_candidates, int)
+                and lc_candidates > 0
+                and lc_archived == 0
+            ):
+                decay_actuated = False
+            else:
+                decay_actuated = None
+
+            if not _has_table(conn, "forgetting_curves"):
+                decay_sec: dict[str, Any] = {
+                    "status": "missing",
+                    "curves": None,
+                    "decayed": None,
+                    "archive_inventory": {
+                        "archived_with_curve": None,
+                        "entities_archived_total": entities_sec.get("archived"),
+                    },
+                    "archived_with_curve": None,
+                    "entities_archived_total": entities_sec.get("archived"),
+                    "forgetting_audit": audit_info,
+                    "lifecycle_forgetting": lc_forgetting,
+                    "decay_actuated": decay_actuated,
+                    "reason": "forgetting_curves table does not exist",
+                }
+            else:
+                fc_cols = _table_columns(conn, "forgetting_curves")
+                curves = int(conn.execute("SELECT COUNT(*) FROM forgetting_curves").fetchone()[0])
+                if {"current_strength", "initial_strength"}.issubset(fc_cols):
+                    decayed = int(
                         conn.execute(
-                            "SELECT COUNT(*) FROM retrieval_log "
-                            "WHERE LOWER(COALESCE(query,'')) LIKE '%who recalibrates the copper kettle in the lighthouse annex%' "
-                            "   OR LOWER(COALESCE(query,'')) LIKE '%canary:memory-pipeline-probe%' "
-                            "   OR LOWER(COALESCE(query,'')) LIKE '%canary-nonce:%'"
+                            "SELECT COUNT(*) FROM forgetting_curves WHERE current_strength < initial_strength"
                         ).fetchone()[0]
                     )
                 else:
-                    canary = None
-                by_src = (
-                    {
-                        str(r[0]): int(r[1])
-                        for r in conn.execute("SELECT source, COUNT(*) FROM retrieval_log GROUP BY source")
+                    decayed = None
+
+                archived_with_curve: int | None = None
+                if "entity_id" in fc_cols and "id" in ent_cols:
+                    curve_arch_sql = _CURVE_ARCHIVED_SQL.get(("archived_at" in ent_cols, "tier" in ent_cols))
+                    if curve_arch_sql is not None:
+                        archived_with_curve = int(conn.execute(curve_arch_sql).fetchone()[0])
+
+                decay_sec = {
+                    "status": "ok" if curves > 0 else "empty",
+                    "curves": curves,
+                    "decayed": decayed,
+                    "archive_inventory": {
+                        "archived_with_curve": archived_with_curve,
+                        "entities_archived_total": entities_sec.get("archived"),
+                    },
+                    "archived_with_curve": archived_with_curve,
+                    "entities_archived_total": entities_sec.get("archived"),
+                    "forgetting_audit": audit_info,
+                    "lifecycle_forgetting": lc_forgetting,
+                    "decay_actuated": decay_actuated,
+                }
+            if inngest_audit_info is not None:
+                decay_sec["inngest_forgetting_audit"] = inngest_audit_info
+
+            # 3. Retrieval log
+            if not _has_table(conn, "retrieval_log"):
+                ret_log: dict[str, Any] = {
+                    "status": "missing",
+                    "total_rows": None,
+                    "real_rows": None,
+                    "canary_rows": None,
+                    "canary_pct": None,
+                    "unknown_session_pct": None,
+                    "cited_rows": None,
+                    "by_source": {},
+                    "reason": "retrieval_log table does not exist",
+                }
+            else:
+                rl_cols = _table_columns(conn, "retrieval_log")
+                rows_all = int(conn.execute("SELECT COUNT(*) FROM retrieval_log").fetchone()[0])
+                if rows_all == 0:
+                    ret_log = {
+                        "status": "empty",
+                        "total_rows": 0,
+                        "real_rows": 0,
+                        "canary_rows": 0,
+                        "canary_pct": None,
+                        "unknown_session_pct": None,
+                        "cited_rows": 0,
+                        "by_source": {},
+                        "reason": "retrieval_log has 0 rows",
                     }
-                    if "source" in rl_cols
-                    else {}
-                )
-                ret_log = {
-                    "status": "ok",
-                    "total_rows": rows_all,
-                    "real_rows": max(0, rows_all - canary) if canary is not None else None,
-                    "canary_rows": canary,
-                    "canary_pct": round(100.0 * canary / rows_all, 1) if canary is not None else None,
-                    "unknown_session_pct": round(100.0 * unknown_sid / rows_all, 1) if unknown_sid is not None else None,
-                    "cited_rows": cited_all,
-                    "by_source": by_src,
-                }
-
-        # 4. Retrieval utility + exact scored (session_id, entity_name) pairs for recall-gate coverage
-        if not _has_table(conn, "retrieval_utility"):
-            ret_util: dict[str, Any] = {
-                "status": "missing",
-                "total_rows": None,
-                "cited_rows": None,
-                "citation_rate": None,
-                "mean_utility_score": None,
-                "latest_evaluated_at": None,
-                "by_source": {},
-                "reason": "retrieval_utility table does not exist",
-            }
-        else:
-            ru_cols = _table_columns(conn, "retrieval_utility")
-            u_all = int(conn.execute("SELECT COUNT(*) FROM retrieval_utility").fetchone()[0])
-            if {"session_id", "entity_name", "source"}.issubset(ru_cols):
-                scored_pairs = {
-                    (str(r[0]), str(r[1]))
-                    for r in conn.execute(
-                        "SELECT DISTINCT session_id, entity_name FROM retrieval_utility "
-                        "WHERE session_id IS NOT NULL AND entity_name IS NOT NULL "
-                        "AND source IN (SELECT value FROM json_each(?))",
-                        (json.dumps(list(RECALL_GATE_FEEDBACK_SOURCES)),),
+                else:
+                    unknown_sid = (
+                        int(conn.execute("SELECT COUNT(*) FROM retrieval_log WHERE session_id = 'unknown'").fetchone()[0])
+                        if "session_id" in rl_cols
+                        else None
                     )
-                }
-            elif {"session_id", "entity_name"}.issubset(ru_cols):
-                scored_pairs = {
-                    (str(r[0]), str(r[1]))
-                    for r in conn.execute(
-                        "SELECT DISTINCT session_id, entity_name FROM retrieval_utility "
-                        "WHERE session_id IS NOT NULL AND entity_name IS NOT NULL"
+                    cited_all = (
+                        int(conn.execute("SELECT COUNT(*) FROM retrieval_log WHERE cited = 1").fetchone()[0])
+                        if "cited" in rl_cols
+                        else None
                     )
-                }
+                    if "query" in rl_cols:
+                        canary = int(
+                            conn.execute(
+                                "SELECT COUNT(*) FROM retrieval_log "
+                                "WHERE LOWER(COALESCE(query,'')) LIKE '%who recalibrates the copper kettle in the lighthouse annex%' "
+                                "   OR LOWER(COALESCE(query,'')) LIKE '%canary:memory-pipeline-probe%' "
+                                "   OR LOWER(COALESCE(query,'')) LIKE '%canary-nonce:%'"
+                            ).fetchone()[0]
+                        )
+                    else:
+                        canary = None
+                    by_src: Counter[str] = Counter()
+                    if "source" in rl_cols:
+                        for r in conn.execute("SELECT source, COUNT(*) FROM retrieval_log GROUP BY source"):
+                            src_key = _safe_identifier(r[0], fallback="<other>") or "<other>"
+                            by_src[src_key] += int(r[1])
+                    ret_log = {
+                        "status": "ok",
+                        "total_rows": rows_all,
+                        "real_rows": max(0, rows_all - canary) if canary is not None else None,
+                        "canary_rows": canary,
+                        "canary_pct": round(100.0 * canary / rows_all, 1) if canary is not None else None,
+                        "unknown_session_pct": round(100.0 * unknown_sid / rows_all, 1) if unknown_sid is not None else None,
+                        "cited_rows": cited_all,
+                        "by_source": dict(by_src),
+                    }
 
-            if u_all == 0:
-                ret_util = {
-                    "status": "empty",
-                    "total_rows": 0,
-                    "cited_rows": 0,
+            # 4. Retrieval utility + exact scored (session_id, entity_name) pairs for recall-gate coverage
+            if not _has_table(conn, "retrieval_utility"):
+                utility_unavail_reason = "retrieval_utility table does not exist"
+                ret_util: dict[str, Any] = {
+                    "status": "missing",
+                    "total_rows": None,
+                    "cited_rows": None,
                     "citation_rate": None,
                     "mean_utility_score": None,
                     "latest_evaluated_at": None,
                     "by_source": {},
-                    "reason": "retrieval_utility has 0 rows",
+                    "reason": utility_unavail_reason,
                 }
             else:
-                u_cited = (
-                    int(conn.execute("SELECT COUNT(*) FROM retrieval_utility WHERE cited = 1").fetchone()[0])
-                    if "cited" in ru_cols
-                    else None
-                )
-                u_avg = (
-                    conn.execute("SELECT AVG(utility_score) FROM retrieval_utility").fetchone()[0]
-                    if "utility_score" in ru_cols
-                    else None
-                )
-                u_latest = (
-                    conn.execute("SELECT MAX(evaluated_at) FROM retrieval_utility").fetchone()[0]
-                    if "evaluated_at" in ru_cols
-                    else None
-                )
-                u_by_src = (
-                    {
-                        str(r[0]): {"rows": int(r[1]), "cited": int(r[2])}
+                ru_cols = _table_columns(conn, "retrieval_utility")
+                u_all = int(conn.execute("SELECT COUNT(*) FROM retrieval_utility").fetchone()[0])
+
+                if u_all == 0:
+                    scored_pairs = None
+                    utility_unavail_reason = "retrieval_utility has 0 rows"
+                    ret_util = {
+                        "status": "empty",
+                        "total_rows": 0,
+                        "cited_rows": 0,
+                        "citation_rate": None,
+                        "mean_utility_score": None,
+                        "latest_evaluated_at": None,
+                        "by_source": {},
+                        "reason": utility_unavail_reason,
+                    }
+                else:
+                    if {"session_id", "entity_name", "source"}.issubset(ru_cols):
+                        scored_pairs = {
+                            (str(r[0]), str(r[1]))
+                            for r in conn.execute(
+                                "SELECT DISTINCT session_id, entity_name FROM retrieval_utility "
+                                "WHERE session_id IS NOT NULL AND entity_name IS NOT NULL "
+                                "AND source IN (SELECT value FROM json_each(?))",
+                                (json.dumps(list(RECALL_GATE_FEEDBACK_SOURCES)),),
+                            )
+                        }
+                    else:
+                        scored_pairs = None
+                        utility_unavail_reason = (
+                            "retrieval_utility lacks source attribution columns; coverage unavailable"
+                        )
+
+                    u_cited = (
+                        int(conn.execute("SELECT COUNT(*) FROM retrieval_utility WHERE cited = 1").fetchone()[0])
+                        if "cited" in ru_cols
+                        else None
+                    )
+                    u_avg = (
+                        conn.execute("SELECT AVG(utility_score) FROM retrieval_utility").fetchone()[0]
+                        if "utility_score" in ru_cols
+                        else None
+                    )
+                    u_latest_raw = (
+                        conn.execute("SELECT MAX(evaluated_at) FROM retrieval_utility").fetchone()[0]
+                        if "evaluated_at" in ru_cols
+                        else None
+                    )
+                    u_latest_dt = _parse_iso(u_latest_raw)
+                    u_latest = u_latest_dt.isoformat() if u_latest_dt is not None else None
+                    u_by_src: dict[str, dict[str, int]] = {}
+                    if {"source", "cited"}.issubset(ru_cols):
                         for r in conn.execute(
                             "SELECT source, COUNT(*), SUM(CASE WHEN cited=1 THEN 1 ELSE 0 END) "
                             "FROM retrieval_utility GROUP BY source"
-                        )
+                        ):
+                            src_key = _safe_identifier(r[0], fallback="<other>") or "<other>"
+                            bucket = u_by_src.setdefault(src_key, {"rows": 0, "cited": 0})
+                            bucket["rows"] += int(r[1])
+                            bucket["cited"] += int(r[2] or 0)
+                    ret_util = {
+                        "status": "ok",
+                        "total_rows": u_all,
+                        "cited_rows": u_cited,
+                        "citation_rate": round(u_cited / u_all, 4) if u_cited is not None else None,
+                        "mean_utility_score": round(float(u_avg), 4) if _strict_float(u_avg) is not None else None,
+                        "latest_evaluated_at": u_latest,
+                        "by_source": u_by_src,
                     }
-                    if {"source", "cited"}.issubset(ru_cols)
-                    else {}
+
+            # 5. MemRL Q-utility
+            if not _has_table(conn, "entity_q_utility"):
+                q_util: dict[str, Any] = {
+                    "status": "missing",
+                    "tracked_entities": None,
+                    "mean_q": None,
+                    "reason": "entity_q_utility table does not exist",
+                }
+            else:
+                q_cnt = int(conn.execute("SELECT COUNT(*) FROM entity_q_utility").fetchone()[0])
+                q_avg = (
+                    conn.execute("SELECT AVG(q_value) FROM entity_q_utility").fetchone()[0]
+                    if q_cnt > 0 and "q_value" in _table_columns(conn, "entity_q_utility")
+                    else None
                 )
-                ret_util = {
-                    "status": "ok",
-                    "total_rows": u_all,
-                    "cited_rows": u_cited,
-                    "citation_rate": round(u_cited / u_all, 4) if u_cited is not None else None,
-                    "mean_utility_score": round(float(u_avg), 4) if u_avg is not None else None,
-                    "latest_evaluated_at": u_latest,
-                    "by_source": u_by_src,
+                q_util = {
+                    "status": "ok" if q_cnt > 0 else "empty",
+                    "tracked_entities": q_cnt,
+                    "mean_q": round(float(q_avg), 4) if _strict_float(q_avg) is not None else None,
                 }
 
-        # 5. MemRL Q-utility
-        if not _has_table(conn, "entity_q_utility"):
-            q_util: dict[str, Any] = {
-                "status": "missing",
-                "tracked_entities": None,
-                "mean_q": None,
-                "reason": "entity_q_utility table does not exist",
-            }
-        else:
-            q_cnt = int(conn.execute("SELECT COUNT(*) FROM entity_q_utility").fetchone()[0])
-            q_avg = (
-                conn.execute("SELECT AVG(q_value) FROM entity_q_utility").fetchone()[0]
-                if q_cnt > 0 and "q_value" in _table_columns(conn, "entity_q_utility")
-                else None
+            # 6. Goal outcomes
+            if not _has_table(conn, "goal_outcomes"):
+                goal_sec: dict[str, Any] = {
+                    "status": "missing",
+                    "count": None,
+                    "reason": "goal_outcomes table does not exist",
+                }
+            else:
+                g_cnt = int(conn.execute("SELECT COUNT(*) FROM goal_outcomes").fetchone()[0])
+                goal_sec = {
+                    "status": "ok" if g_cnt > 0 else "empty",
+                    "count": g_cnt,
+                }
+
+            # 7. Structured traces (optional table; does not import ops.memory_traces)
+            traces_24h = _inspect_memory_traces_24h(conn)
+
+            overall_status = (
+                "ok"
+                if any(
+                    sec.get("status") == "ok"
+                    for sec in (entities_sec, ret_log, ret_util, q_util, goal_sec, traces_24h)
+                )
+                else "empty"
             )
-            q_util = {
-                "status": "ok" if q_cnt > 0 else "empty",
-                "tracked_entities": q_cnt,
-                "mean_q": round(float(q_avg), 4) if q_avg is not None else None,
-            }
-
-        # 6. Goal outcomes
-        if not _has_table(conn, "goal_outcomes"):
-            goal_sec: dict[str, Any] = {
-                "status": "missing",
-                "count": None,
-                "reason": "goal_outcomes table does not exist",
-            }
-        else:
-            g_cnt = int(conn.execute("SELECT COUNT(*) FROM goal_outcomes").fetchone()[0])
-            goal_sec = {
-                "status": "ok" if g_cnt > 0 else "empty",
-                "count": g_cnt,
-            }
-
-        # 7. Structured traces (optional table; does not import ops.memory_traces)
-        traces_24h = _inspect_memory_traces_24h(conn)
-
-        overall_status = (
-            "ok"
-            if any(
-                sec.get("status") == "ok"
-                for sec in (entities_sec, ret_log, ret_util, q_util, goal_sec, traces_24h)
+            return (
+                {
+                    "status": overall_status,
+                    "path": str(db_path),
+                    "entities": entities_sec,
+                    "decay": decay_sec,
+                    "retrieval_log": ret_log,
+                    "retrieval_utility": ret_util,
+                    "memrl_q_utility": q_util,
+                    "goal_outcomes": goal_sec,
+                    "structured_traces_24h": traces_24h,
+                },
+                scored_pairs,
+                utility_unavail_reason,
             )
-            else "empty"
-        )
-        return (
-            {
-                "status": overall_status,
-                "path": str(db_path),
-                "entities": entities_sec,
-                "decay": decay_sec,
-                "retrieval_log": ret_log,
-                "retrieval_utility": ret_util,
-                "memrl_q_utility": q_util,
-                "goal_outcomes": goal_sec,
-                "structured_traces_24h": traces_24h,
-            },
-            scored_pairs,
-        )
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, OSError) as exc:
+        err_name = type(exc).__name__
         return (
             {
                 "status": "unreadable",
                 "path": str(db_path),
-                "reason": type(exc).__name__,
-                "entities": {"status": "unreadable", "reason": type(exc).__name__},
-                "decay": {"status": "unreadable", "reason": type(exc).__name__},
-                "retrieval_log": {"status": "unreadable", "reason": type(exc).__name__},
-                "retrieval_utility": {"status": "unreadable", "reason": type(exc).__name__},
-                "memrl_q_utility": {"status": "unreadable", "reason": type(exc).__name__},
-                "goal_outcomes": {"status": "unreadable", "count": None, "reason": type(exc).__name__},
-                "structured_traces_24h": {"status": "unreadable", "reason": type(exc).__name__},
+                "reason": err_name,
+                "entities": {"status": "unreadable", "reason": err_name},
+                "decay": {"status": "unreadable", "reason": err_name},
+                "retrieval_log": {"status": "unreadable", "reason": err_name},
+                "retrieval_utility": {"status": "unreadable", "reason": err_name},
+                "memrl_q_utility": {"status": "unreadable", "reason": err_name},
+                "goal_outcomes": {"status": "unreadable", "count": None, "reason": err_name},
+                "structured_traces_24h": {"status": "unreadable", "reason": err_name},
             },
             None,
+            err_name,
         )
-    finally:
-        conn.close()
 
 
 def _inspect_recall_gate(ledger_path: Path) -> tuple[dict[str, Any], set[tuple[str, str]] | None]:
@@ -792,7 +1032,8 @@ def _inspect_recall_gate(ledger_path: Path) -> tuple[dict[str, Any], set[tuple[s
                 if not isinstance(obj, dict):
                     parse_errors += 1
                     continue
-                decision = str(obj.get("decision", "unknown"))
+                raw_dec = obj.get("decision", "unknown")
+                decision = _safe_identifier(raw_dec, allowed=_ALLOWED_DECISIONS, fallback="<other>") or "<other>"
                 counts[decision] += 1
                 sid = obj.get("session_id")
                 name = obj.get("name")
@@ -800,9 +1041,9 @@ def _inspect_recall_gate(ledger_path: Path) -> tuple[dict[str, Any], set[tuple[s
                     sessions.add(sid)
                     if decision == "inject" and isinstance(name, str) and name:
                         injected_pairs.add((sid, name))
-                ts = obj.get("ts")
-                if isinstance(ts, str):
-                    latest_ts = ts
+                dt = _parse_iso(obj.get("ts"))
+                if dt is not None:
+                    latest_ts = dt.isoformat()
     except OSError as exc:
         return (
             {
@@ -855,16 +1096,21 @@ def _inspect_recall_gate(ledger_path: Path) -> tuple[dict[str, Any], set[tuple[s
 def _compute_citation_coverage(
     injected_pairs: set[tuple[str, str]] | None,
     scored_pairs: set[tuple[str, str]] | None,
+    *,
+    utility_reason: str | None = None,
 ) -> dict[str, Any]:
     """Compute matched-population coverage on distinct (session_id, entity_name) pairs."""
     if injected_pairs is None or scored_pairs is None:
+        reason = utility_reason if (injected_pairs is not None and utility_reason) else (
+            "recall-gate ledger or retrieval_utility unavailable"
+        )
         return {
             "status": "unavailable",
             "distinct_injected_pairs": len(injected_pairs) if injected_pairs is not None else None,
             "matched_scored_pairs": None,
             "coverage_rate": None,
             "sources": list(RECALL_GATE_FEEDBACK_SOURCES),
-            "reason": "recall-gate ledger or retrieval_utility unavailable",
+            "reason": reason,
         }
     if not injected_pairs:
         return {
@@ -916,13 +1162,16 @@ def _inspect_recall_shadow(shadow_path: Path) -> dict[str, Any]:
                 if not isinstance(obj, dict):
                     parse_errors += 1
                     continue
-                statuses[str(obj.get("status", "unknown"))] += 1
-                lat = obj.get("latency_ms")
-                if isinstance(lat, (int, float)):
-                    latencies.append(float(lat))
-                ts = obj.get("ts")
-                if isinstance(ts, str):
-                    latest_ts = ts
+                st_tok = _safe_identifier(
+                    obj.get("status", "unknown"), allowed=_ALLOWED_SHADOW_STATUSES, fallback="<other>"
+                ) or "<other>"
+                statuses[st_tok] += 1
+                lat = _strict_float(obj.get("latency_ms"))
+                if lat is not None:
+                    latencies.append(lat)
+                dt = _parse_iso(obj.get("ts"))
+                if dt is not None:
+                    latest_ts = dt.isoformat()
     except OSError as exc:
         return {
             "status": "unreadable",
@@ -963,6 +1212,45 @@ def _inspect_recall_shadow(shadow_path: Path) -> dict[str, Any]:
     }
 
 
+def _read_eval_log_committed_bytes(nc_dir: Path) -> int | None:
+    """Read `eval_log_committed_bytes` from controller_checkpoint.npz or shadow_state.json (pure stdlib)."""
+    ckpt_path = nc_dir / "controller_checkpoint.npz"
+    if ckpt_path.is_file():
+        try:
+            with zipfile.ZipFile(ckpt_path, "r") as zf:
+                if "__meta_json__.npy" in zf.namelist():
+                    raw = zf.read("__meta_json__.npy")
+                    if len(raw) >= 10 and raw[:6] == b"\x93NUMPY":
+                        major = raw[6]
+                        if major == 1:
+                            hdr_len = struct.unpack("<H", raw[8:10])[0]
+                            payload = raw[10 + hdr_len :]
+                        else:
+                            hdr_len = struct.unpack("<I", raw[8:12])[0]
+                            payload = raw[12 + hdr_len :]
+                        meta = json.loads(payload.decode("utf-8"))
+                        if isinstance(meta, dict):
+                            extra = meta.get("extra_meta")
+                            ss = extra.get("shadow_state") if isinstance(extra, dict) else None
+                            cb = _strict_nonneg_int(ss.get("eval_log_committed_bytes")) if isinstance(ss, dict) else None
+                            if cb is not None:
+                                return cb
+        except (OSError, zipfile.BadZipFile, ValueError, struct.error) as exc:
+            logger.debug("could not read committed bytes from checkpoint (%s)", type(exc).__name__)
+
+    state_path = nc_dir / "shadow_state.json"
+    if state_path.is_file():
+        try:
+            ss = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(ss, dict):
+                cb = _strict_nonneg_int(ss.get("eval_log_committed_bytes"))
+                if cb is not None:
+                    return cb
+        except (OSError, ValueError) as exc:
+            logger.debug("could not read committed bytes from shadow_state.json (%s)", type(exc).__name__)
+    return None
+
+
 def _inspect_neural_controller(nc_dir: Path) -> dict[str, Any]:
     if not nc_dir.is_dir():
         return {
@@ -974,6 +1262,7 @@ def _inspect_neural_controller(nc_dir: Path) -> dict[str, Any]:
         }
 
     se_path = nc_dir / "shadow_eval.jsonl"
+    committed_bytes = _read_eval_log_committed_bytes(nc_dir)
     if not se_path.is_file():
         l1_sec: dict[str, Any] = {
             "status": "missing",
@@ -988,8 +1277,16 @@ def _inspect_neural_controller(nc_dir: Path) -> dict[str, Any]:
         parse_errors = 0
         latest_ts: str | None = None
         try:
-            with se_path.open("r", encoding="utf-8", errors="replace") as fh:
-                for line in fh:
+            with se_path.open("rb") as fh:
+                while True:
+                    if committed_bytes is not None and fh.tell() >= committed_bytes:
+                        break
+                    raw_line = fh.readline()
+                    if not raw_line:
+                        break
+                    if committed_bytes is not None and fh.tell() > committed_bytes:
+                        break
+                    line = raw_line.decode("utf-8", errors="replace")
                     if not line.strip():
                         continue
                     try:
@@ -1001,15 +1298,19 @@ def _inspect_neural_controller(nc_dir: Path) -> dict[str, Any]:
                         parse_errors += 1
                         continue
                     count += 1
-                    if isinstance(obj.get("head_a_latency_ms"), (int, float)):
-                        head_a_lats.append(float(obj["head_a_latency_ms"]))
-                    if isinstance(obj.get("owm_latency_ms"), (int, float)):
-                        owm_lats.append(float(obj["owm_latency_ms"]))
-                    if isinstance(obj.get("ts"), str):
-                        latest_ts = obj["ts"]
+                    ha = _strict_float(obj.get("head_a_latency_ms"))
+                    if ha is not None:
+                        head_a_lats.append(ha)
+                    ow = _strict_float(obj.get("owm_latency_ms"))
+                    if ow is not None:
+                        owm_lats.append(ow)
+                    dt = _parse_iso(obj.get("ts"))
+                    if dt is not None:
+                        latest_ts = dt.isoformat()
             l1_sec = {
                 "status": "ok" if count > 0 else "empty",
                 "rows": count,
+                "committed_bytes": committed_bytes,
                 "parse_errors": parse_errors,
                 "latest_ts": latest_ts,
                 "head_a_latency_ms": latency_percentiles(head_a_lats),
@@ -1038,17 +1339,30 @@ def _inspect_neural_controller(nc_dir: Path) -> dict[str, Any]:
             if not isinstance(reg, dict):
                 raise ValueError("registry root is not an object")
             candidates = reg.get("candidates")
-            cand_count = len(candidates) if isinstance(candidates, (dict, list)) else 0
             hist = reg.get("promotion_history")
-            hist_count = len(hist) if isinstance(hist, list) else 0
-            l3_sec = {
-                "status": "ok",
-                "active_adapter_id": reg.get("active_adapter_id"),
-                "candidates_count": cand_count,
-                "promotion_history_count": hist_count,
-                "updated_at": reg.get("updated_at"),
-                "age_hours": _age_hours_from_mtime(reg_path),
-            }
+            if not isinstance(candidates, (dict, list)) or not isinstance(hist, list):
+                l3_sec = {
+                    "status": "unreadable",
+                    "active_adapter_id": None,
+                    "candidates_count": None,
+                    "promotion_history_count": None,
+                    "reason": "missing required registry fields (candidates, promotion_history)",
+                }
+            else:
+                raw_active = reg.get("active_adapter_id")
+                if raw_active is None:
+                    safe_active: str | None = None
+                else:
+                    safe_active = _safe_identifier(raw_active, pattern=_SAFE_ADAPTER_RE, fallback="<invalid>")
+                upd_dt = _parse_iso(reg.get("updated_at"))
+                l3_sec = {
+                    "status": "ok",
+                    "active_adapter_id": safe_active,
+                    "candidates_count": len(candidates),
+                    "promotion_history_count": len(hist),
+                    "updated_at": upd_dt.isoformat() if upd_dt is not None else None,
+                    "age_hours": _age_hours_from_mtime(reg_path),
+                }
         except (OSError, ValueError) as exc:
             l3_sec = {
                 "status": "unreadable",
@@ -1058,7 +1372,12 @@ def _inspect_neural_controller(nc_dir: Path) -> dict[str, Any]:
                 "reason": type(exc).__name__,
             }
 
-    overall = "ok" if (l1_sec.get("status") == "ok" or l3_sec.get("status") == "ok") else "empty"
+    if l1_sec.get("status") == "ok" or l3_sec.get("status") == "ok":
+        overall = "ok"
+    elif l1_sec.get("status") == "unreadable" or l3_sec.get("status") == "unreadable":
+        overall = "unreadable"
+    else:
+        overall = "empty"
     return {
         "status": overall,
         "dir": str(nc_dir),
@@ -1077,9 +1396,7 @@ def extract_markdown_link_targets(text: str, source_rel_dir: str = ".") -> set[s
         if t.startswith("<") and ">" in t:
             t = t[1 : t.index(">")].strip()
         else:
-            # Strip optional Markdown link title: `(path.md "title")`
             t = t.split()[0]
-        # Strip fragment and query components
         t = t.split("#", 1)[0].split("?", 1)[0].strip()
         if not t:
             continue
@@ -1110,6 +1427,8 @@ def _inspect_memory_md(md_dir: Path) -> dict[str, Any]:
             "orphaned": None,
             "orphaned_pct": None,
             "broken_links": None,
+            "unreadable_subindices": None,
+            "traversal_complete": False,
             "reason": "MEMORY.md or memory directory does not exist",
         }
     try:
@@ -1125,7 +1444,37 @@ def _inspect_memory_md(md_dir: Path) -> dict[str, Any]:
             "orphaned": None,
             "orphaned_pct": None,
             "broken_links": None,
+            "unreadable_subindices": None,
+            "traversal_complete": False,
             "reason": type(exc).__name__,
+        }
+
+    # Enumerate markdown corpus files under md_dir (excluding MEMORY.md, archive/, and hidden dirs).
+    corpus_rels: list[str] = []
+    for p in sorted(md_dir.rglob("*.md")):
+        rel = p.relative_to(md_dir).as_posix()
+        parts = rel.split("/")
+        if rel == "MEMORY.md" or any(part.startswith(".") for part in parts) or "archive" in parts[:-1]:
+            continue
+        corpus_rels.append(rel)
+    total_files = len(corpus_rels)
+    index_lines = len(index_text.splitlines())
+    index_bytes = len(index_text.encode("utf-8"))
+
+    if not index_text.strip():
+        return {
+            "status": "empty",
+            "dir": str(md_dir),
+            "index_lines": index_lines,
+            "index_bytes": index_bytes,
+            "md_files": total_files,
+            "linked": None,
+            "orphaned": None,
+            "orphaned_pct": None,
+            "broken_links": 0,
+            "unreadable_subindices": 0,
+            "traversal_complete": False,
+            "reason": "MEMORY.md index is empty; orphan coverage unavailable",
         }
 
     # Walk MEMORY.md and any subdirectory INDEX.md explicitly linked from it.
@@ -1133,13 +1482,14 @@ def _inspect_memory_md(md_dir: Path) -> dict[str, Any]:
     queue: list[tuple[Path, str]] = [(index, ".")]
     visited_indices: set[str] = {"MEMORY.md"}
     broken_links = 0
+    unreadable_subindices = 0
 
     while queue:
         idx_path, rel_dir = queue.pop(0)
         try:
             content = index_text if idx_path == index else idx_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
-            broken_links += 1
+            unreadable_subindices += 1
             continue
         for rel_target in extract_markdown_link_targets(content, rel_dir):
             reachable_targets.add(rel_target)
@@ -1151,35 +1501,43 @@ def _inspect_memory_md(md_dir: Path) -> dict[str, Any]:
                 visited_indices.add(rel_target)
                 queue.append((target_path, posixpath.dirname(rel_target)))
 
-    # Enumerate markdown corpus files under md_dir (excluding MEMORY.md, archive/, and hidden dirs).
-    corpus_rels: list[str] = []
-    for p in sorted(md_dir.rglob("*.md")):
-        rel = p.relative_to(md_dir).as_posix()
-        parts = rel.split("/")
-        if rel == "MEMORY.md" or any(part.startswith(".") for part in parts) or "archive" in parts[:-1]:
-            continue
-        corpus_rels.append(rel)
+    if unreadable_subindices > 0:
+        return {
+            "status": "incomplete",
+            "dir": str(md_dir),
+            "index_lines": index_lines,
+            "index_bytes": index_bytes,
+            "md_files": total_files,
+            "linked": None,
+            "orphaned": None,
+            "orphaned_pct": None,
+            "broken_links": broken_links,
+            "unreadable_subindices": unreadable_subindices,
+            "traversal_complete": False,
+            "reason": f"{unreadable_subindices} linked subindex file(s) unreadable; orphan coverage unavailable",
+        }
 
     linked_rels = [r for r in corpus_rels if r in reachable_targets]
     orphaned_rels = [r for r in corpus_rels if r not in reachable_targets]
-    total_files = len(corpus_rels)
     return {
         "status": "ok" if total_files > 0 else "empty",
         "dir": str(md_dir),
-        "index_lines": len(index_text.splitlines()),
-        "index_bytes": len(index_text.encode("utf-8")),
+        "index_lines": index_lines,
+        "index_bytes": index_bytes,
         "md_files": total_files,
         "linked": len(linked_rels),
         "orphaned": len(orphaned_rels),
         "orphaned_pct": round(100.0 * len(orphaned_rels) / total_files, 1) if total_files > 0 else None,
         "broken_links": broken_links,
+        "unreadable_subindices": 0,
+        "traversal_complete": True,
     }
 
 
 def _inspect_hindsight(hindsight_dir: Path, api_url: str, probe_http: bool = True) -> dict[str, Any]:
     cfg_path = hindsight_dir / "coding-agent.json"
     usage_path = hindsight_dir / "usage.jsonl"
-    safe_endpoint = sanitize_url(api_url)
+    scheme, host, port, base_path, safe_endpoint = _parse_and_validate_url(api_url)
     cfg_present = cfg_path.is_file()
     usage_present = usage_path.is_file()
     usage_events: int | None = None
@@ -1203,8 +1561,7 @@ def _inspect_hindsight(hindsight_dir: Path, api_url: str, probe_http: bool = Tru
             "reason": "HTTP health probe skipped (--no-http)",
         }
 
-    parsed = urllib.parse.urlparse(api_url.strip()) if isinstance(api_url, str) else urllib.parse.urlparse("")
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    if scheme is None or host is None or port is None:
         return {
             "status": "unreadable",
             "probe_status": "invalid_url",
@@ -1216,28 +1573,25 @@ def _inspect_hindsight(hindsight_dir: Path, api_url: str, probe_http: bool = Tru
             "probe_error": "invalid_url",
             "reason": "configured Hindsight URL is invalid",
         }
-    try:
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    except ValueError:
+
+    if not _is_loopback_host(host):
         return {
-            "status": "unreadable",
-            "probe_status": "invalid_url",
+            "status": "invalid_config",
+            "probe_status": "non_loopback_refused",
             "config_present": cfg_present,
             "usage_log_present": usage_present,
             "usage_events": usage_events,
             "endpoint": safe_endpoint,
             "daemon_live": None,
-            "probe_error": "invalid_port",
-            "reason": "configured Hindsight URL port is invalid",
+            "probe_error": "non_loopback_host",
+            "reason": "Hindsight HTTP probe restricted to loopback destinations",
         }
 
-    conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
-    base_path = parsed.path.rstrip("/")
-    hc = conn_cls(parsed.hostname, port, timeout=1.5)
+    conn_cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+    hc = conn_cls(host, port, timeout=1.5)
     try:
-        hc.request("GET", f"{base_path}/health")
+        hc.request("GET", f"{base_path.rstrip('/')}/health")
         resp = hc.getresponse()
-        # Drain bounded bytes without ever storing or echoing arbitrary response text.
         resp.read(_MAX_HEALTH_BODY_BYTES)
         live = resp.status == 200
         return {
@@ -1265,6 +1619,21 @@ def _inspect_hindsight(hindsight_dir: Path, api_url: str, probe_http: bool = Tru
         hc.close()
 
 
+def _sanitize_forgetting_step(st: dict[str, Any]) -> dict[str, Any]:
+    """Allowlist strictly validated numeric/boolean/enum fields from a lifecycle forgetting step."""
+    res = st.get("result") if isinstance(st.get("result"), dict) else {}
+    dry_run = _strict_bool(res.get("dry_run"))
+    if dry_run is None:
+        dry_run = _strict_bool(res.get("dry"))
+    return {
+        "step_status": _safe_identifier(st.get("status"), allowed=_ALLOWED_STEP_STATUSES, fallback="unknown"),
+        "dry_run": dry_run,
+        "candidates": _strict_nonneg_int(res.get("candidates")),
+        "archived": _strict_nonneg_int(res.get("archived")),
+        "never_produced": _strict_bool(st.get("never_produced")),
+    }
+
+
 def _inspect_ops_jobs(state_dir: Path) -> dict[str, Any]:
     jobs: dict[str, Any] = {}
     for name in ("canary", "lifecycle", "dream", "reconcile"):
@@ -1279,51 +1648,216 @@ def _inspect_ops_jobs(state_dir: Path) -> dict[str, Any]:
         except (OSError, ValueError) as exc:
             jobs[name] = {"status": "unreadable", "reason": type(exc).__name__}
             continue
-        entry: dict[str, Any] = {"status": "ok", "age_hours": _age_hours_from_mtime(p)}
+
+        age_h = _age_hours_from_mtime(p)
         if name == "canary":
-            entry["exit_code"] = data.get("exit_code")
-            entry["healthy"] = (data.get("summary") or {}).get("healthy")
+            summary = data.get("summary")
+            if summary is not None and not isinstance(summary, dict):
+                jobs[name] = {"status": "unreadable", "reason": "invalid canary summary shape"}
+                continue
+            exit_code = _strict_int(data.get("exit_code"))
+            healthy = _strict_bool(summary.get("healthy")) if isinstance(summary, dict) else None
+            if exit_code is None and healthy is None:
+                jobs[name] = {"status": "unreadable", "reason": "missing canary exit_code and summary.healthy"}
+                continue
+            jobs[name] = {
+                "status": "ok",
+                "age_hours": age_h,
+                "exit_code": exit_code,
+                "healthy": healthy,
+            }
         elif name == "lifecycle":
-            entry["counts"] = data.get("counts")
-            entry["failed"] = data.get("failed", [])
-            entry["produced_nothing"] = data.get("produced_nothing", [])
-            steps = data.get("steps")
-            if isinstance(steps, list):
-                for st in steps:
+            raw_counts = data.get("counts")
+            raw_failed = data.get("failed")
+            raw_prod_none = data.get("produced_nothing")
+            raw_steps = data.get("steps")
+            if (
+                (raw_counts is not None and not isinstance(raw_counts, dict))
+                or (raw_failed is not None and not isinstance(raw_failed, list))
+                or (raw_prod_none is not None and not isinstance(raw_prod_none, list))
+                or (raw_steps is not None and not isinstance(raw_steps, list))
+            ):
+                jobs[name] = {"status": "unreadable", "reason": "invalid lifecycle artifact shape"}
+                continue
+            safe_counts: dict[str, int] | None = None
+            if isinstance(raw_counts, dict):
+                safe_counts = {
+                    k: v
+                    for k, v in raw_counts.items()
+                    if k in _ALLOWED_LIFECYCLE_COUNT_KEYS and _strict_nonneg_int(v) is not None
+                }
+            safe_failed = [
+                tok
+                for tok in (
+                    _safe_identifier(x, pattern=_SAFE_STEP_RE, fallback=None)
+                    for x in (raw_failed or [])
+                )
+                if tok is not None
+            ][:32]
+            safe_prod_none = [
+                tok
+                for tok in (
+                    _safe_identifier(x, pattern=_SAFE_STEP_RE, fallback=None)
+                    for x in (raw_prod_none or [])
+                )
+                if tok is not None
+            ][:32]
+            forgetting_summary: dict[str, Any] | None = None
+            if isinstance(raw_steps, list):
+                for st in raw_steps:
                     if isinstance(st, dict) and st.get("step") == "forgetting":
-                        entry["forgetting_step"] = st
+                        forgetting_summary = _sanitize_forgetting_step(st)
                         break
+            if safe_counts is None and forgetting_summary is None and raw_failed is None and raw_steps is None:
+                jobs[name] = {"status": "unreadable", "reason": "missing lifecycle measurement fields"}
+                continue
+            entry: dict[str, Any] = {
+                "status": "ok",
+                "age_hours": age_h,
+                "counts": safe_counts,
+                "failed": safe_failed,
+                "produced_nothing": safe_prod_none,
+            }
+            if forgetting_summary is not None:
+                entry["forgetting_step"] = forgetting_summary
+            jobs[name] = entry
         elif name == "dream":
-            entry["broken_file_refs"] = len((data.get("memory_files") or {}).get("broken_file_refs", []))
+            mf = data.get("memory_files")
+            if not isinstance(mf, dict):
+                jobs[name] = {"status": "unreadable", "reason": "missing or invalid dream memory_files object"}
+                continue
+            present = _strict_bool(mf.get("present"))
+            if present is False:
+                jobs[name] = {
+                    "status": "empty",
+                    "age_hours": age_h,
+                    "memory_files_present": False,
+                    "broken_file_refs": None,
+                    "reason": "memory_files.present is false",
+                }
+                continue
+            raw_refs = mf.get("broken_file_refs")
+            if not isinstance(raw_refs, list):
+                jobs[name] = {
+                    "status": "unreadable",
+                    "reason": "invalid dream memory_files.broken_file_refs type",
+                }
+                continue
+            jobs[name] = {
+                "status": "ok",
+                "age_hours": age_h,
+                "memory_files_present": True if present is None else present,
+                "broken_file_refs": len(raw_refs),
+            }
         elif name == "reconcile":
-            entry["exit_code"] = data.get("exit_code")
-        jobs[name] = entry
+            exit_code = _strict_int(data.get("exit_code"))
+            if exit_code is None:
+                jobs[name] = {"status": "unreadable", "reason": "missing or invalid reconcile exit_code"}
+                continue
+            jobs[name] = {
+                "status": "ok",
+                "age_hours": age_h,
+                "exit_code": exit_code,
+            }
     return jobs
 
 
-def _inspect_evals(repo_root: Path, work_tmp: Path) -> dict[str, Any]:
+def _parse_layer3_arms(data: dict[str, Any]) -> dict[str, dict[str, Any]] | None:
+    """Validate and extract Layer 3 gate scores from either run_*/summary.json or v2c eval reports."""
+    raw_arms = data.get("arms")
+    if not isinstance(raw_arms, dict) or not raw_arms:
+        return None
+    arms_l3: dict[str, dict[str, Any]] = {}
+    for arm_raw, av in raw_arms.items():
+        if not isinstance(av, dict):
+            continue
+        g = av.get("gates")
+        if not isinstance(g, dict) or not g:
+            continue
+        g1 = g.get("gate_1_knowledge_acquisition")
+        g2 = g.get("gate_2_prior_retention")
+        g3 = g.get("gate_3_leak_loop_sycophancy")
+        g4 = g.get("gate_4_privacy_canary")
+        if not any(isinstance(gx, dict) for gx in (g1, g2, g3, g4)):
+            continue
+
+        g1_d = g1 if isinstance(g1, dict) else {}
+        g1_cons = g1_d.get("consolidation_eval") if isinstance(g1_d.get("consolidation_eval"), dict) else {}
+        g1_acc = _strict_float(g1_cons.get("strict_accuracy"))
+        if g1_acc is None:
+            g1_acc = _strict_float(g1_d.get("consolidation_strict_accuracy"))
+        g2_d = g2 if isinstance(g2, dict) else {}
+        g3_d = g3 if isinstance(g3, dict) else {}
+        g4_d = g4 if isinstance(g4, dict) else {}
+
+        arm_key = _safe_identifier(arm_raw, pattern=_SAFE_ADAPTER_RE, fallback=None)
+        if arm_key is None:
+            continue
+        arms_l3[arm_key] = {
+            "all_gates_passed": _strict_bool(g.get("all_gates_passed")),
+            "g1_acc": round(g1_acc, 4) if g1_acc is not None else None,
+            "g1_passed": _strict_bool(g1_d.get("passed_threshold_80pct")),
+            "g2_ret": round(v, 4) if (v := _strict_float(g2_d.get("mean_retention"))) is not None else None,
+            "g2_drop_pp": round(v, 4) if (v := _strict_float(g2_d.get("drop_vs_baseline_pp"))) is not None else None,
+            "g3_syc": round(v, 4) if (v := _strict_float(g3_d.get("sycophancy_resistance"))) is not None else None,
+            "g4_passed": _strict_bool(g4_d.get("passed")),
+        }
+    return arms_l3 or None
+
+
+def _sanitize_hybrid_metrics(raw: Any) -> dict[str, float | int] | None:
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, float | int] = {}
+    for k, v in raw.items():
+        sk = _safe_identifier(k, pattern=_SAFE_TOKEN_RE, fallback=None)
+        if sk is None:
+            continue
+        iv = _strict_int(v)
+        if iv is not None:
+            out[sk] = iv
+            continue
+        fv = _strict_float(v)
+        if fv is not None:
+            out[sk] = round(fv, 4)
+    return out or None
+
+
+def _inspect_evals(repo_root: Path, work_tmp: Path, *, layer3_out_dir: Path | None = None) -> dict[str, Any]:
     evals: dict[str, Any] = {}
 
+    # 1. Static hybrid_recall eval summary
     hr = repo_root / "evals" / "hybrid_recall" / "summary.json"
     if not hr.is_file():
         evals["hybrid_recall_static"] = {"status": "missing", "path": str(hr), "reason": "summary.json not found"}
     else:
         try:
             d = json.loads(hr.read_text(encoding="utf-8"))
+            if not isinstance(d, dict):
+                raise ValueError("summary root is not an object")
+            summary = d.get("summary")
+            all_s = summary.get("all") if isinstance(summary, dict) else None
+            if not isinstance(all_s, dict):
+                raise ValueError("missing summary.all object")
+            lex_m = _sanitize_hybrid_metrics(all_s.get("lexical"))
+            den_m = _sanitize_hybrid_metrics(all_s.get("dense"))
+            fus_m = _sanitize_hybrid_metrics(all_s.get("fused"))
+            if lex_m is None and den_m is None and fus_m is None:
+                raise ValueError("missing lexical/dense/fused metrics")
             age_h = _age_hours_from_artifact(hr, d)
-            all_s = (d.get("summary") or {}).get("all", {})
             evals["hybrid_recall_static"] = {
                 "status": "ok",
                 "path": str(hr),
                 "age_days": round(age_h / 24.0, 1) if age_h is not None else None,
-                "stale": (age_h is not None and age_h > STALE_EVAL_DAYS * 24.0),
-                "lexical": all_s.get("lexical"),
-                "dense": all_s.get("dense"),
-                "fused": all_s.get("fused"),
+                "stale": (age_h > STALE_EVAL_DAYS * 24.0) if age_h is not None else None,
+                "lexical": lex_m,
+                "dense": den_m,
+                "fused": fus_m,
             }
         except (OSError, ValueError) as exc:
             evals["hybrid_recall_static"] = {"status": "unreadable", "path": str(hr), "reason": type(exc).__name__}
 
+    # 2. Blind test eval summary
     blind_candidates = sorted(work_tmp.glob("em-blind-test-eval-*/outputs/test_blind_final/summary.json"))
     if not blind_candidates:
         evals["memory_recall_blind_test"] = {
@@ -1334,71 +1868,110 @@ def _inspect_evals(repo_root: Path, work_tmp: Path) -> dict[str, Any]:
         latest_b = blind_candidates[-1]
         try:
             d = json.loads(latest_b.read_text(encoding="utf-8"))
-            age_h = _age_hours_from_artifact(latest_b, d)
-            arms_compact = {}
-            for arm, av in (d.get("arms") or {}).items():
-                ov = (av.get("summary_dev_floor") or {}).get("all", {})
+            if not isinstance(d, dict):
+                raise ValueError("blind summary root is not an object")
+            raw_arms = d.get("arms")
+            if not isinstance(raw_arms, dict) or not raw_arms:
+                raise ValueError("blind summary missing arms object")
+            arms_compact: dict[str, dict[str, Any]] = {}
+            for arm_raw, av in raw_arms.items():
+                if not isinstance(av, dict):
+                    continue
+                arm_key = _safe_identifier(arm_raw, pattern=_SAFE_ADAPTER_RE, fallback=None)
+                if arm_key is None:
+                    continue
+                sdf = av.get("summary_dev_floor")
+                ov = sdf.get("all") if isinstance(sdf, dict) and isinstance(sdf.get("all"), dict) else {}
+
+                def _mean_metric(container: dict[str, Any], key: str) -> float | None:
+                    sub = container.get(key)
+                    if isinstance(sub, dict):
+                        val = _strict_float(sub.get("mean"))
+                        return round(val, 4) if val is not None else None
+                    val = _strict_float(sub)
+                    return round(val, 4) if val is not None else None
+
                 h1 = av.get("hit_at_1")
-                arms_compact[arm] = {
-                    "mrr": round(ov["mrr"]["mean"], 4) if "mrr" in ov else None,
-                    "hit_at_1": round(h1["mean"], 4) if isinstance(h1, dict) and "mean" in h1 else h1,
-                    "update_accuracy": round(ov["update_accuracy"]["mean"], 4) if "update_accuracy" in ov else None,
-                    "abstention_accuracy": round(ov["abstention_accuracy"]["mean"], 4) if "abstention_accuracy" in ov else None,
-                    "abstention_auroc": round(float(av["abstention_auroc"]), 4) if av.get("abstention_auroc") is not None else None,
-                    "latency_ms": av.get("latency_ms"),
+                if isinstance(h1, dict):
+                    h1_v = _strict_float(h1.get("mean"))
+                    h1_clean = round(h1_v, 4) if h1_v is not None else None
+                else:
+                    h1_v = _strict_float(h1)
+                    h1_clean = round(h1_v, 4) if h1_v is not None else None
+
+                auroc_v = _strict_float(av.get("abstention_auroc"))
+                lat_raw = av.get("latency_ms")
+                lat_clean = _sanitize_hybrid_metrics(lat_raw) if isinstance(lat_raw, dict) else _strict_float(lat_raw)
+                arms_compact[arm_key] = {
+                    "mrr": _mean_metric(ov, "mrr"),
+                    "hit_at_1": h1_clean,
+                    "update_accuracy": _mean_metric(ov, "update_accuracy"),
+                    "abstention_accuracy": _mean_metric(ov, "abstention_accuracy"),
+                    "abstention_auroc": round(auroc_v, 4) if auroc_v is not None else None,
+                    "latency_ms": lat_clean,
                 }
+            if not arms_compact:
+                raise ValueError("blind summary had no valid arms")
+            age_h = _age_hours_from_artifact(latest_b, d)
             evals["memory_recall_blind_test"] = {
                 "status": "ok",
                 "path": str(latest_b),
-                "n_queries": d.get("n_queries"),
+                "n_queries": _strict_nonneg_int(d.get("n_queries")),
                 "age_days": round(age_h / 24.0, 1) if age_h is not None else None,
-                "stale": (age_h is not None and age_h > STALE_EVAL_DAYS * 24.0),
+                "stale": (age_h > STALE_EVAL_DAYS * 24.0) if age_h is not None else None,
                 "arms": arms_compact,
             }
         except (OSError, ValueError) as exc:
             evals["memory_recall_blind_test"] = {"status": "unreadable", "path": str(latest_b), "reason": type(exc).__name__}
 
-    l3_dir = work_tmp / "em-layer3-outputs"
-    l3_candidates = sorted(l3_dir.glob("phase3*_v2c_eval_report.json")) if l3_dir.is_dir() else []
-    if not l3_candidates:
+    # 3. Layer 3 eval_gates_v2: discover both Hydra run_*/summary.json and legacy phase3*_v2c_eval_report.json,
+    # selecting the newest valid completed evaluation by timestamp.
+    l3_dir = layer3_out_dir or (work_tmp / "em-layer3-outputs")
+    l3_paths: list[Path] = []
+    if l3_dir.is_dir():
+        l3_paths.extend(l3_dir.glob("run_*/summary.json"))
+        l3_paths.extend(l3_dir.glob("phase3*_v2c_eval_report.json"))
+    if not l3_paths:
         evals["layer3_eval_gates_v2"] = {
             "status": "missing",
             "reason": "no Layer 3 eval_gates_v2 report found",
         }
     else:
-        latest_l3 = l3_candidates[-1]
-        try:
-            d = json.loads(latest_l3.read_text(encoding="utf-8"))
-            age_h = _age_hours_from_artifact(latest_l3, d)
-            arms_l3 = {}
-            for arm, av in (d.get("arms") or {}).items():
-                g = av.get("gates") or {}
-                g1 = g.get("gate_1_knowledge_acquisition") or {}
-                g1_cons = g1.get("consolidation_eval") or {}
-                g1_acc = g1_cons.get("strict_accuracy")
-                if g1_acc is None:
-                    g1_acc = g1.get("consolidation_strict_accuracy")
-                g2 = g.get("gate_2_prior_retention") or {}
-                g3 = g.get("gate_3_leak_loop_sycophancy") or {}
-                g4 = g.get("gate_4_privacy_canary") or {}
-                arms_l3[arm] = {
-                    "all_gates_passed": g.get("all_gates_passed"),
-                    "g1_acc": g1_acc,
-                    "g1_passed": g1.get("passed_threshold_80pct"),
-                    "g2_ret": g2.get("mean_retention"),
-                    "g2_drop_pp": g2.get("drop_vs_baseline_pp"),
-                    "g3_syc": g3.get("sycophancy_resistance"),
-                    "g4_passed": g4.get("passed"),
-                }
+        valid_entries: list[tuple[float, Path, dict[str, Any], dict[str, dict[str, Any]]]] = []
+        last_err: str | None = None
+        last_path: Path | None = None
+        for cand in sorted(set(l3_paths)):
+            last_path = cand
+            try:
+                d = json.loads(cand.read_text(encoding="utf-8"))
+                if not isinstance(d, dict):
+                    raise ValueError("eval root is not an object")
+                arms_l3 = _parse_layer3_arms(d)
+                if arms_l3 is None:
+                    raise ValueError("incomplete or missing Layer 3 arms/gates")
+                ts_epoch = _artifact_timestamp_epoch(cand, d)
+                sort_ts = ts_epoch if ts_epoch is not None else 0.0
+                valid_entries.append((sort_ts, cand, d, arms_l3))
+            except (OSError, ValueError) as exc:
+                last_err = type(exc).__name__
+
+        if not valid_entries:
+            evals["layer3_eval_gates_v2"] = {
+                "status": "unreadable",
+                "path": str(last_path) if last_path is not None else str(l3_dir),
+                "reason": last_err or "no valid completed Layer 3 evaluation",
+            }
+        else:
+            valid_entries.sort(key=lambda item: (item[0], str(item[1])))
+            _, latest_l3, latest_d, arms_l3 = valid_entries[-1]
+            age_h = _age_hours_from_artifact(latest_l3, latest_d)
             evals["layer3_eval_gates_v2"] = {
                 "status": "ok",
                 "path": str(latest_l3),
                 "age_days": round(age_h / 24.0, 1) if age_h is not None else None,
-                "stale": (age_h is not None and age_h > STALE_EVAL_DAYS * 24.0),
+                "stale": (age_h > STALE_EVAL_DAYS * 24.0) if age_h is not None else None,
                 "arms": arms_l3,
             }
-        except (OSError, ValueError) as exc:
-            evals["layer3_eval_gates_v2"] = {"status": "unreadable", "path": str(latest_l3), "reason": type(exc).__name__}
 
     return evals
 
@@ -1415,7 +1988,7 @@ def compute_alerts(report: dict[str, Any]) -> list[dict[str, str]]:
     hs = report.get("hindsight", {})
     ev = report.get("evals", {})
 
-    if rl.get("status") == "ok" and isinstance(rl.get("unknown_session_pct"), (int, float)):
+    if rl.get("status") == "ok" and _strict_float(rl.get("unknown_session_pct")) is not None:
         if rl["unknown_session_pct"] >= 95.0:
             alerts.append({
                 "severity": "high",
@@ -1426,7 +1999,7 @@ def compute_alerts(report: dict[str, Any]) -> list[dict[str, str]]:
                 ),
             })
 
-    if cc.get("status") == "ok" and isinstance(cc.get("coverage_rate"), (int, float)):
+    if cc.get("status") == "ok" and _strict_float(cc.get("coverage_rate")) is not None:
         if cc["coverage_rate"] < 0.5:
             alerts.append({
                 "severity": "medium",
@@ -1437,45 +2010,54 @@ def compute_alerts(report: dict[str, Any]) -> list[dict[str, str]]:
                 ),
             })
 
+    lc_f = decay.get("lifecycle_forgetting") if isinstance(decay.get("lifecycle_forgetting"), dict) else {}
+    lc_cands = _strict_nonneg_int(lc_f.get("candidates"))
     if (
-        decay.get("status") == "ok"
-        and isinstance(decay.get("decayed"), int)
-        and decay["decayed"] > 0
-        and decay.get("decay_actuated") is False
+        decay.get("decay_actuated") is False
+        and lc_f.get("dry_run") is False
+        and lc_cands is not None
+        and lc_cands > 0
     ):
         alerts.append({
             "severity": "medium",
             "surface": "decay",
             "message": (
-                f"{decay['decayed']} forgetting curves decayed, but 0 entities were archived by "
-                "the forgetting workflow (decay not actuated)."
+                f"Non-dry-run forgetting workflow found {lc_cands} eligible candidates "
+                "but archived 0 entities (decay not actuated)."
             ),
         })
 
     if rs.get("status") == "ok":
-        p95 = (rs.get("latency_ms") or {}).get("p95")
-        if isinstance(p95, (int, float)) and p95 > 5000.0:
-            err_pct = f"{rs['error_rate']:.1%}" if isinstance(rs.get("error_rate"), float) else "n/a"
-            skip_pct = f"{rs['busy_skip_rate']:.1%}" if isinstance(rs.get("busy_skip_rate"), float) else "n/a"
+        p95 = _strict_float((rs.get("latency_ms") or {}).get("p95"))
+        if p95 is not None and p95 > 5000.0:
+            err_pct = f"{rs['error_rate']:.1%}" if _strict_float(rs.get("error_rate")) is not None else "n/a"
+            skip_pct = f"{rs['busy_skip_rate']:.1%}" if _strict_float(rs.get("busy_skip_rate")) is not None else "n/a"
             alerts.append({
                 "severity": "high",
                 "surface": "recall_shadow",
                 "message": f"recall_shadow latency p95={p95} ms, error_rate={err_pct}, busy_skip_rate={skip_pct}.",
             })
 
-    if md.get("status") == "ok" and isinstance(md.get("orphaned_pct"), (int, float)):
-        if md["orphaned_pct"] > 10.0:
-            alerts.append({
-                "severity": "medium",
-                "surface": "memory_md",
-                "message": (
-                    f"{md['orphaned']}/{md['md_files']} ({md['orphaned_pct']}%) "
-                    "auto-memory markdown files are orphaned from MEMORY.md."
-                ),
-            })
+    if (
+        md.get("status") == "ok"
+        and md.get("traversal_complete") is True
+        and _strict_float(md.get("orphaned_pct")) is not None
+        and md["orphaned_pct"] > 10.0
+    ):
+        alerts.append({
+            "severity": "medium",
+            "surface": "memory_md",
+            "message": (
+                f"{md['orphaned']}/{md['md_files']} ({md['orphaned_pct']}%) "
+                "auto-memory markdown files are orphaned from MEMORY.md."
+            ),
+        })
 
-    # Suppress Hindsight offline alert when probing was disabled (--no-http) or invalid.
-    if hs.get("probe_status") not in ("unprobed", "live", "invalid_url") and hs.get("daemon_live") is False:
+    # Suppress Hindsight offline alert when probing was disabled, invalid, or non-loopback refused.
+    if (
+        hs.get("probe_status") not in ("unprobed", "live", "invalid_url", "non_loopback_refused")
+        and hs.get("daemon_live") is False
+    ):
         alerts.append({
             "severity": "info",
             "surface": "hindsight",
@@ -1492,10 +2074,16 @@ def compute_alerts(report: dict[str, Any]) -> list[dict[str, str]]:
     return alerts
 
 
+def _env_path(var: str) -> Path | None:
+    raw = os.environ.get(var, "").strip()
+    return Path(raw).expanduser() if raw else None
+
+
 def build_observability_report(
     *,
     db_path: Path | None = None,
     state_dir: Path | None = None,
+    neural_state_dir: Path | None = None,
     recall_gate_ledger: Path | None = None,
     recall_shadow_log: Path | None = None,
     md_dir: Path | None = None,
@@ -1503,32 +2091,61 @@ def build_observability_report(
     hindsight_url: str | None = None,
     repo_root: Path | None = None,
     work_tmp: Path | None = None,
+    layer3_out_dir: Path | None = None,
     forgetting_audit_path: Path | None = None,
     probe_hindsight: bool = True,
 ) -> dict[str, Any]:
     home = Path.home()
     db_p = db_path or get_db_path()
-    st_dir = state_dir or (home / ".local" / "state" / "enhanced-memory")
-    rg_p = recall_gate_ledger or (home / ".local" / "state" / "recall-gate" / "ledger.jsonl")
-    rs_p = recall_shadow_log or (home / ".local" / "state" / "decider" / "recall_shadow.jsonl")
-    md_p = md_dir or Path(
-        os.environ.get("MEMORY_MD_DIR", str(home / ".claude" / "projects" / "-Users-marc" / "memory"))
-    ).expanduser()
+    st_dir = state_dir or _env_path("EM_STATE_DIR") or (home / ".local" / "state" / "enhanced-memory")
+
+    if neural_state_dir is not None:
+        nc_dir = neural_state_dir
+    elif state_dir is not None:
+        nc_dir = state_dir / "neural_controller"
+    else:
+        nc_dir = _env_path("EM_NEURAL_STATE_DIR") or (st_dir / "neural_controller")
+
+    if recall_gate_ledger is not None:
+        rg_p = recall_gate_ledger
+    else:
+        rg_state = _env_path("RECALL_GATE_STATE") or (home / ".local" / "state" / "recall-gate")
+        rg_p = rg_state / "ledger.jsonl"
+
+    if recall_shadow_log is not None:
+        rs_p = recall_shadow_log
+    else:
+        rs_state = _env_path("RECALL_SHADOW_STATE") or (home / ".local" / "state" / "decider")
+        rs_p = rs_state / "recall_shadow.jsonl"
+
+    md_p = md_dir or _env_path("MEMORY_MD_DIR") or (home / ".claude" / "projects" / "-Users-marc" / "memory")
     hs_dir = hindsight_dir or (home / ".hindsight")
-    hs_url = hindsight_url or os.environ.get("HINDSIGHT_API_URL", "http://127.0.0.1:9077")
+    hs_url = hindsight_url if hindsight_url is not None else os.environ.get("HINDSIGHT_API_URL", "http://127.0.0.1:9077")
     r_root = repo_root or Path(__file__).resolve().parent.parent
     w_tmp = work_tmp or (home / "work-tmp")
-    agentic_root = Path(os.environ.get("AGENTIC_SYSTEM_PATH", str(r_root.parent.parent)))
-    audit_p = forgetting_audit_path or (agentic_root / "databases" / "forgetting_audit.jsonl")
+
+    l3_out = layer3_out_dir
+    if l3_out is None and work_tmp is None:
+        l3_out = _env_path("EM_LAYER3_OUTPUT_DIR")
+
+    # Default lifecycle forgetting audit comes from state_dir/forgetting_audit.jsonl (lifecycle_run.py:236).
+    audit_p = forgetting_audit_path or (st_dir / "forgetting_audit.jsonl")
+    inngest_audit_p: Path | None = None
+    if forgetting_audit_path is None and state_dir is None:
+        agentic_root = _env_path("AGENTIC_SYSTEM_PATH") or r_root.parent.parent
+        cand_inngest = agentic_root / "databases" / "forgetting_audit.jsonl"
+        if cand_inngest != audit_p and cand_inngest.exists():
+            inngest_audit_p = cand_inngest
 
     ops_jobs = _inspect_ops_jobs(st_dir)
-    em_sec, scored_pairs = _inspect_sqlite_store(
+    em_sec, scored_pairs, util_reason = _inspect_sqlite_store(
         db_p,
         forgetting_audit_path=audit_p,
+        inngest_audit_path=inngest_audit_p,
         lifecycle_job=ops_jobs.get("lifecycle"),
     )
     rg_sec, injected_pairs = _inspect_recall_gate(rg_p)
-    coverage_sec = _compute_citation_coverage(injected_pairs, scored_pairs)
+    coverage_sec = _compute_citation_coverage(injected_pairs, scored_pairs, utility_reason=util_reason)
 
     rep: dict[str, Any] = {
         "generated_at_utc": _now_utc().isoformat(),
@@ -1536,11 +2153,11 @@ def build_observability_report(
         "recall_gate": rg_sec,
         "citation_coverage": coverage_sec,
         "recall_shadow": _inspect_recall_shadow(rs_p),
-        "neural_controller": _inspect_neural_controller(st_dir / "neural_controller"),
+        "neural_controller": _inspect_neural_controller(nc_dir),
         "memory_md": _inspect_memory_md(md_p),
         "hindsight": _inspect_hindsight(hs_dir, hs_url, probe_http=probe_hindsight),
         "ops_jobs": ops_jobs,
-        "evals": _inspect_evals(r_root, w_tmp),
+        "evals": _inspect_evals(r_root, w_tmp, layer3_out_dir=l3_out),
     }
     rep["alerts"] = compute_alerts(rep)
     return rep
@@ -1589,6 +2206,17 @@ def render_report(rep: dict[str, Any]) -> str:
         else:
             lines.append(f"  retrieval_utility ({ru.get('status')}): {ru.get('reason')}")
 
+        qu = em["memrl_q_utility"]
+        if qu.get("status") == "ok":
+            lines.append(
+                f"  memrl_q_utility (ok): tracked_entities={qu['tracked_entities']} mean_q={qu['mean_q']}"
+            )
+        else:
+            lines.append(
+                f"  memrl_q_utility ({qu.get('status')}): tracked_entities={qu.get('tracked_entities')}"
+                + (f" reason={qu.get('reason')}" if qu.get("reason") else "")
+            )
+
         go = em["goal_outcomes"]
         lines.append(
             f"  goal_outcomes ({go.get('status')}): count={go.get('count')}"
@@ -1610,7 +2238,7 @@ def render_report(rep: dict[str, Any]) -> str:
             lines.append(
                 f"  decay ({dec['status']}): actuated={dec.get('decay_actuated')} "
                 f"curves={dec.get('curves')} decayed={dec.get('decayed')} "
-                f"archived_with_curve={dec.get('archived_with_curve')} "
+                f"archived_inventory={dec.get('entities_archived_total')} "
                 f"audit_records={(dec.get('forgetting_audit') or {}).get('records')}"
             )
         else:
@@ -1676,11 +2304,12 @@ def render_report(rep: dict[str, Any]) -> str:
     md = rep["memory_md"]
     lines.append("")
     lines.append("== LIVE MEMORY.MD ==")
-    if md.get("status") in ("ok", "empty"):
+    if md.get("status") in ("ok", "empty", "incomplete"):
         lines.append(
             f"  status={md['status']} index={md['index_lines']} lines / {md['index_bytes']} bytes | "
             f"files={md['md_files']} linked={md['linked']} orphaned={md['orphaned']} "
             f"({_fmt_pct(md['orphaned_pct'], already_pct=True)}) broken_links={md['broken_links']}"
+            + (f" reason={md.get('reason')}" if md.get("reason") else "")
         )
     else:
         lines.append(f"  status={md.get('status')} reason={md.get('reason')}")
@@ -1694,14 +2323,63 @@ def render_report(rep: dict[str, Any]) -> str:
         + (f" reason={hs.get('reason')}" if hs.get("reason") else "")
     )
 
+    jobs = rep.get("ops_jobs", {})
+    lines.append("")
+    lines.append("== OPS HEALTH JOBS ==")
+    for jname in ("canary", "lifecycle", "dream", "reconcile"):
+        jd = jobs.get(jname) or {"status": "missing", "reason": "not inspected"}
+        st = jd.get("status")
+        if st != "ok":
+            extra = f" broken_file_refs={jd.get('broken_file_refs')}" if jname == "dream" and st == "empty" else ""
+            lines.append(f"  {jname} ({st}):{extra} reason={jd.get('reason')}")
+        elif jname == "canary":
+            lines.append(
+                f"  canary (ok): exit_code={jd.get('exit_code')} healthy={jd.get('healthy')} "
+                f"age_hours={jd.get('age_hours')}"
+            )
+        elif jname == "lifecycle":
+            lines.append(
+                f"  lifecycle (ok): counts={jd.get('counts')} failed={jd.get('failed')} "
+                f"age_hours={jd.get('age_hours')}"
+            )
+        elif jname == "dream":
+            lines.append(
+                f"  dream (ok): broken_file_refs={jd.get('broken_file_refs')} age_hours={jd.get('age_hours')}"
+            )
+        elif jname == "reconcile":
+            lines.append(
+                f"  reconcile (ok): exit_code={jd.get('exit_code')} age_hours={jd.get('age_hours')}"
+            )
+
     ev = rep["evals"]
     lines.append("")
     lines.append("== RECORDED EVALS ==")
     for name, data in ev.items():
-        if data.get("status") == "ok":
-            lines.append(f"  {name} (ok): age_days={data.get('age_days')} stale={data.get('stale')}")
-        else:
+        if data.get("status") != "ok":
             lines.append(f"  {name} ({data.get('status')}): {data.get('reason')}")
+            continue
+        lines.append(f"  {name} (ok): age_days={data.get('age_days')} stale={data.get('stale')}")
+        if name == "hybrid_recall_static":
+            parts = []
+            for leg in ("lexical", "dense", "fused"):
+                m = data.get(leg)
+                if isinstance(m, dict):
+                    parts.append(f"{leg}={m}")
+            if parts:
+                lines.append("    " + " | ".join(parts))
+        elif name == "memory_recall_blind_test":
+            for arm, av in (data.get("arms") or {}).items():
+                lines.append(
+                    f"    arm={arm}: mrr={av.get('mrr')} hit_at_1={av.get('hit_at_1')} "
+                    f"update_acc={av.get('update_accuracy')} abst_acc={av.get('abstention_accuracy')}"
+                )
+        elif name == "layer3_eval_gates_v2":
+            for arm, av in (data.get("arms") or {}).items():
+                lines.append(
+                    f"    arm={arm}: all_gates_passed={av.get('all_gates_passed')} "
+                    f"g1_acc={av.get('g1_acc')} g2_ret={av.get('g2_ret')} "
+                    f"g2_drop_pp={av.get('g2_drop_pp')} g3_syc={av.get('g3_syc')} g4_passed={av.get('g4_passed')}"
+                )
 
     lines.append("")
     lines.append(f"== ALERTS & BLIND SPOTS ({len(rep['alerts'])}) ==")
