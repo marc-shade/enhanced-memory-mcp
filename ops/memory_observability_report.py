@@ -65,18 +65,11 @@ _MD_LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(([^)]+)\)")
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _SAFE_ADAPTER_RE = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
 _SAFE_STEP_RE = re.compile(r"^[a-z][a-z0-9_]{0,47}$")
-_ALLOWED_STEP_STATUSES = frozenset(
-    {"ok", "failed", "timeout", "skipped", "error", "warning", "dry_run", "empty", "unknown"}
-)
-_ALLOWED_DECISIONS = frozenset(
-    {"inject", "skip", "suppress", "drop", "allow", "deny", "defer", "block", "unknown"}
-)
-_ALLOWED_SHADOW_STATUSES = frozenset(
-    {"ok", "error", "busy_skip", "timeout", "skip", "skipped", "empty", "unknown"}
-)
-_ALLOWED_LIFECYCLE_COUNT_KEYS = frozenset(
-    {"ok", "failed", "timeout", "skipped", "error", "warning", "dry_run", "total"}
-)
+# The words that the writers use: ops/lifecycle_run.py (classify, run_step), harness/recall_gate/recall_gate.py
+# (decide, "undelivered") and harness/decider/recall_shadow.py. A word that is not here is counted as "<other>".
+_ALLOWED_STEP_STATUSES = frozenset({"ok", "empty", "failed", "timeout", "skipped", "unknown"})
+_ALLOWED_DECISIONS = frozenset({"inject", "repeat", "not_a_prompt", "undelivered", "unknown"})
+_ALLOWED_SHADOW_STATUSES = frozenset({"ok", "error", "busy_skip", "no_candidates", "unknown"})
 
 
 def _now_utc() -> datetime:
@@ -1681,11 +1674,11 @@ def _inspect_ops_jobs(state_dir: Path) -> dict[str, Any]:
                 continue
             safe_counts: dict[str, int] | None = None
             if isinstance(raw_counts, dict):
-                safe_counts = {
-                    k: v
-                    for k, v in raw_counts.items()
-                    if k in _ALLOWED_LIFECYCLE_COUNT_KEYS and _strict_nonneg_int(v) is not None
-                }
+                by_status: Counter[str] = Counter()
+                for k, v in raw_counts.items():
+                    if _strict_nonneg_int(v) is not None:
+                        by_status[_safe_identifier(k, allowed=_ALLOWED_STEP_STATUSES, fallback="<other>") or "<other>"] += v
+                safe_counts = dict(by_status)
             safe_failed = [
                 tok
                 for tok in (
