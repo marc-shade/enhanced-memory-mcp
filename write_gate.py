@@ -41,7 +41,7 @@ import logging
 import os
 import re
 import sqlite3
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from simhash_dedup import hamming, simhash64
 

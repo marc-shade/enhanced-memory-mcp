@@ -22,7 +22,6 @@ import difflib
 import sys
 import hashlib
 import re  # noqa: F401  — used by search_nodes FTS tokenisation
-import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
