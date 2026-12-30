@@ -16,6 +16,10 @@ the file reconcile uses and every recall path already excludes; the earlier
 lesson's reinforcement count rises. Nothing is deleted. Every mark is appended
 to <state-dir>/lesson_dedup_audit.jsonl with the statement that undoes it.
 
+Qdrant is asked first, for all lessons. Then one write transaction looks at the lessons
+and marks them, so no other writer can hide the earlier lesson in between (each of the two
+would then hide the other), and nobody waits for Qdrant with the write lock held.
+
 Each lesson is checked once per cutoff (table lesson_dedup_seen records the
 cutoff a lesson was found unique at; lowering the cutoff re-checks it). A
 lesson with no vector yet is not recorded, so it is checked on a later run.
@@ -189,8 +193,13 @@ def run(
     now = datetime.now(timezone.utc).isoformat()
     try:
         todo = pending(conn, cap, min_sim)
+        neighbors = {eid: query(eid, min_sim, top_k) for eid, _ in todo}
+        if apply:
+            conn.execute("BEGIN IMMEDIATE")
+            # Look again with the lock: another writer may have hidden one of them.
+            todo = [lesson for lesson in pending(conn, cap, min_sim) if lesson[0] in neighbors]
         for eid, etype in todo:
-            hits = query(eid, min_sim, top_k)
+            hits = neighbors[eid]
             if hits is None:
                 out["no_vector"] += 1
                 continue

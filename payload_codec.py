@@ -75,6 +75,14 @@ def inflate(compressed: bytes) -> bytes:
         return gzip.decompress(compressed)
 
 
+def payload_texts(payload: Any) -> list[Any]:
+    """The observations of a decoded payload; an old row can hold a bare list or text."""
+    texts = payload.get("observations") if isinstance(payload, dict) else payload
+    if not texts:
+        return []
+    return texts if isinstance(texts, list) else [texts]
+
+
 def decode_payload(compressed: Any) -> Any:
     """Decode any historical shape. NULL or empty bytes decode to an empty entity."""
     if not compressed:

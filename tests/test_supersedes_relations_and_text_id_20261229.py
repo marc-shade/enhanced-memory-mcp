@@ -49,11 +49,13 @@ def _build_db(tmp_path: Path) -> tuple[Path, dict[str, int]]:
     ids = {r["name"]: r["id"] for r in created["results"]}
     con = sqlite3.connect(str(db_path))
     try:
+        con.execute("ALTER TABLE relations ADD COLUMN weight REAL DEFAULT 1.0")
+        con.execute("ALTER TABLE relations ADD COLUMN is_causal BOOLEAN DEFAULT 0")
         con.execute("ALTER TABLE relations ADD COLUMN context TEXT")
-        # 1. Explicit curated supersedes edge (context NULL)
-        con.execute(
-            "INSERT INTO relations (from_entity_id, to_entity_id, relation_type, context) VALUES (?, ?, 'supersedes', NULL)",
-            (ids["rule-v2-curated"], ids["rule-v1-curated"]),
+        con.commit()
+        # 1. Explicit curated replacement, by the code of the relation tool
+        assert "error" not in sf.replace_entry(
+            db_path, ids["rule-v2-curated"], ids["rule-v1-curated"]
         )
         # 2. Noisy graph_enrichment_nightly heuristic edge: must NOT suppress ref-fedora-live
         con.execute(
@@ -164,15 +166,9 @@ def test_lexical_search_nodes_excludes_curated_supersedes_without_stealing_limit
         ]
     )
     uids = {r["name"]: r["id"] for r in unique_res["results"]}
-    con = sqlite3.connect(str(db_path))
-    try:
-        con.execute(
-            "INSERT INTO relations (from_entity_id, to_entity_id, relation_type, context) VALUES (?, ?, 'supersedes', 'operator')",
-            (uids["xylophone-new-unique"], uids["xylophone-old-unique"]),
-        )
-        con.commit()
-    finally:
-        con.close()
+    assert "error" not in sf.replace_entry(
+        db_path, uids["xylophone-new-unique"], uids["xylophone-old-unique"]
+    )
     assert mdb.search_nodes("xylophone-old-unique", limit=5)["results"] == []
 
     # Noisy graph_enrichment_nightly target, dead-source target, and self-loop remain searchable.
@@ -384,6 +380,8 @@ def test_read_side_immunity_and_list_hidden_entities_audit(tmp_path: Path) -> No
     con = sqlite3.connect(str(db_path))
     try:
         for stmt in (
+            "ALTER TABLE relations ADD COLUMN weight REAL DEFAULT 1.0",
+            "ALTER TABLE relations ADD COLUMN is_causal BOOLEAN DEFAULT 0",
             "ALTER TABLE relations ADD COLUMN context TEXT",
             "ALTER TABLE entities ADD COLUMN valid_until TIMESTAMP",
             "ALTER TABLE entities ADD COLUMN trust_rank INTEGER DEFAULT 2",
@@ -392,13 +390,13 @@ def test_read_side_immunity_and_list_hidden_entities_audit(tmp_path: Path) -> No
                 con.execute(stmt)
             except sqlite3.OperationalError:
                 pass
-        # Exercise full production SQL path (all columns present), including legacy
-        # trust_rank=2 on an auto_memory/* row so auto_memory immunity is verified independently.
+        # Legacy trust_rank=2 on an auto_memory/* row, as in the live store.
         con.execute("UPDATE entities SET trust_rank = 2 WHERE id = ?", (ids["auto-protected-raw"],))
         con.execute("UPDATE entities SET trust_rank = 3 WHERE id = ?", (ids["user-protected-raw"],))
         con.execute("UPDATE entities SET trust_rank = 1 WHERE id = ?", (ids["lesson-low-rank"],))
         con.execute("UPDATE entities SET trust_rank = 2 WHERE id IN (?, ?, ?)", (ids["tool-protected-from-lesson"], ids["tool-src-live"], ids["tool-dst-superseded"]))
-        assert sf._schema_capabilities(con) == (True, True, True)
+        assert "context" in {c[1] for c in con.execute("PRAGMA table_info(relations)")}
+        assert {"valid_until", "trust_rank"} <= {c[1] for c in con.execute("PRAGMA table_info(entities)")}
         # Raw SQLite inserts bypassing add_entity_relationship:
         # Unauthorized edges that MUST NOT hide targets:
         con.execute(
@@ -413,10 +411,10 @@ def test_read_side_immunity_and_list_hidden_entities_audit(tmp_path: Path) -> No
             "INSERT INTO relations (from_entity_id, to_entity_id, relation_type, context) VALUES (?, ?, 'supersedes', 'manual')",
             (ids["lesson-low-rank"], ids["tool-protected-from-lesson"]),
         )
-        # Authorized edge that MUST hide tool-dst-superseded:
-        con.execute(
-            "INSERT INTO relations (from_entity_id, to_entity_id, relation_type, context) VALUES (?, ?, 'supersedes', 'manual')",
-            (ids["tool-src-live"], ids["tool-dst-superseded"]),
+        con.commit()
+        # The permitted replacement MUST hide tool-dst-superseded:
+        assert "error" not in sf.replace_entry(
+            db_path, ids["tool-src-live"], ids["tool-dst-superseded"]
         )
         # Other hidden states for list_hidden_entities audit:
         con.execute("UPDATE entities SET tier = 'quarantine' WHERE id = ?", (ids["quarantined-item"],))

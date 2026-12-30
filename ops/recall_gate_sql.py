@@ -5,11 +5,21 @@ Single source of truth for which SQLite entities may be injected unsolicited int
 prompts. Fails CLOSED when `entity_visibility` is absent (matching the installed
 per-prompt recall hook). Uses explicit LIKE ESCAPE so SQLite and Python agree on
 case and literal underscores (`reasoning_lesson%`, `session_episode/%`).
+
+The text is the one that the entry holds now (`present_text`), not its oldest row: the rows
+also keep the texts that a later write replaced.
 """
 
 from __future__ import annotations
 
+import json
 import sqlite3
+import sys
+from pathlib import Path
+
+# The prompt hook loads this file with only ops/ on its path.
+sys.path.append(str(Path(__file__).resolve().parent.parent))
+from payload_codec import decode_payload, inflate, is_pickle_payload, payload_texts  # noqa: E402
 
 EXCLUDED_TIERS = ("archive", "quarantine")
 EXCLUDED_HOOK_TYPE_PREFIXES = ("reasoning_lesson", "session_episode/")
@@ -96,14 +106,46 @@ def _has_table(conn: sqlite3.Connection, name: str) -> bool:
     )
 
 
+def present_text(row: str, packed: bytes | None) -> str | None:
+    """The first text that an entry holds now, or None when a later write left it none.
+
+    `row` is its oldest row. It is the answer when there is no packed text (a note imported
+    from another node), and when that cannot be read or has no list of texts, as before.
+    """
+    if not packed:
+        return row
+    try:
+        raw = inflate(packed)
+        if is_pickle_payload(raw):
+            data = decode_payload(packed)
+        else:
+            data = json.loads(raw.removeprefix(b"\x01"))  # an old writer put this byte first
+        if isinstance(data, dict) and "observations" not in data:
+            return row
+        texts = [str(text) for text in payload_texts(data)]
+    except Exception:  # raised here, it would end the recall for every entry of the prompt
+        return row
+    return next((text for text in texts if text.strip()), None)
+
+
 def build_hook_gate_sql(conn: sqlite3.Connection, *, include_name: bool = False) -> str:
     """Return the canonical fail-closed SQL gate for unsolicited memory injection.
 
     Always requires `entity_visibility` (never fails open when the table is missing).
-    Enforces `entity_origin` when that table exists.
+    Enforces `entity_origin` when that table exists. Run the query on `conn`: it calls
+    `present_text`, which is made known to this connection only.
     """
     has_orig = _has_table(conn, "entity_origin")
-    return _GATE_QUERIES[(bool(include_name), has_orig)]
+    sql = _GATE_QUERIES[(bool(include_name), has_orig)]
+    if "compressed_data" not in {r[1] for r in conn.execute("PRAGMA table_info(entities)")}:
+        return sql
+    conn.create_function("present_text", 2, present_text, deterministic=True)
+    return sql.replace(
+        "SELECT o.content", "SELECT present_text(o.content, e.compressed_data)"
+    ).replace(
+        "ORDER BY o.id",
+        "AND present_text(o.content, e.compressed_data) IS NOT NULL ORDER BY o.id",
+    )
 
 
 def count_untagged_curated(conn: sqlite3.Connection) -> int:
@@ -181,6 +223,9 @@ def verify_gate_rejects_ineligible() -> tuple[bool, str]:
             INSERT INTO entities VALUES (6, 'mixed-case-lesson', 'Reasoning_Lesson/v1', 'reference', NULL, NULL);
             INSERT INTO observations VALUES (6, 6, 'lesson');
             INSERT INTO entity_visibility VALUES (6, 'cluster');
+
+            -- A real store has this column, and the query for such a store is the one to check.
+            ALTER TABLE entities ADD COLUMN compressed_data BLOB;
             """
         )
         sql = build_hook_gate_sql(mem)

@@ -23,7 +23,8 @@ session, channel, action, time). Callers that send no origin are accepted and
 recorded with agent='unknown'; the unknown share is reported by
 get_memory_status. Origin is a caller-supplied provenance string (not
 cryptographic authentication); it is ignored for write enforcement unless the
-opt-in ENHANCED_MEMORY_TRUST_LOCK=1 guard is explicitly enabled.
+opt-in ENHANCED_MEMORY_TRUST_LOCK=1 guard is explicitly enabled. The relation tool
+(supersession_filter.replace_entry) always uses it, with the lock on or off.
 
 Schema changes add the auxiliary tables (`entity_origin`, `entity_fingerprint`,
 `entity_reinforcement`, `write_counters`) via `CREATE TABLE IF NOT EXISTS` and
@@ -43,9 +44,12 @@ import re
 import sqlite3
 from typing import Any, Dict, List, Optional, Tuple
 
+from memory_sanitization import clean_observations
+from payload_codec import decode_payload, payload_texts
+from secret_scrubber import scrub_text
 from simhash_dedup import hamming, simhash64
 
-logger = logging.getLogger("enhanced-memory")
+logger = logging.getLogger("write_gate")
 
 PREFIXES_ENV = "ENHANCED_MEMORY_GATE_TYPE_PREFIXES"
 DISTANCE_ENV = "ENHANCED_MEMORY_GATE_MAX_DISTANCE"
@@ -63,6 +67,10 @@ _FIELD_MAX = 200
 # origin and entity_type metadata (never from caller JSON `trust_rank` fields).
 # Before enabling ENHANCED_MEMORY_TRUST_LOCK=1 on an existing database, backfill
 # existing rows' trust_rank from entity_type and origin.
+# Also repair first (found by a review, 2026-12-28): server.trust_refusal, which guards
+# revert and update, takes the writer's rank from the entry's own type. Any caller
+# therefore passes on a curated entry (`auto_memory/*`), and the lock does not protect
+# it there. These paths have no origin, so they need a fixed rank of TRUST_TOOL.
 TRUST_ASSISTANT = 1
 TRUST_TOOL = 2
 TRUST_USER = 3
@@ -106,7 +114,7 @@ _ASSISTANT_ENTITY_PREFIXES: Tuple[str, ...] = (
     "dream_",
 )
 _USER_ENTITY_PREFIXES: Tuple[str, ...] = (
-    "auto_memory/",
+    "auto_memory",  # without a "/" too: a memory file that names no type
     "user_",
 )
 
@@ -283,7 +291,7 @@ def _backfill(cursor, family: str) -> int:
            LEFT JOIN entity_fingerprint f ON f.entity_id = e.id
            WHERE f.entity_id IS NULL AND e.entity_type LIKE ? ESCAPE '\\'
              AND e.archived_at IS NULL AND e.superseded_by IS NULL
-             AND COALESCE(e.tier, '') != 'quarantine'
+             AND COALESCE(e.tier, '') NOT IN ('archive', 'quarantine')
            LIMIT ?""",
         (_like_prefix(family), GATE_BACKFILL_BATCH),
     ).fetchall()
@@ -303,7 +311,8 @@ def find_absorber(
     cursor, family: str, observations: List[Any], max_distance: int
 ) -> Optional[Tuple[int, str, int]]:
     """(entity_id, name, distance) of the closest live family member within
-    max_distance, or None. Texts too short to fingerprint reliably never match."""
+    max_distance, or None. Texts too short to fingerprint reliably never match.
+    An entry that a search leaves out absorbs nothing: the new text would be lost."""
     fp, tokens = fingerprint(observations)
     if tokens < GATE_MIN_TOKENS:
         return None
@@ -314,7 +323,8 @@ def find_absorber(
         """SELECT f.entity_id, f.fp, f.tokens FROM entity_fingerprint f
            JOIN entities e ON e.id = f.entity_id
            WHERE f.family = ? AND e.archived_at IS NULL AND e.superseded_by IS NULL
-             AND COALESCE(e.tier, '') != 'quarantine'""",
+             AND COALESCE(e.tier, '') NOT IN ('archive', 'quarantine')
+             AND COALESCE(datetime(e.valid_until) > datetime('now'), 1)""",
         (family,),
     ).fetchall():
         if other_tokens < GATE_MIN_TOKENS:
@@ -340,8 +350,25 @@ def reinforce(cursor, entity_id: int) -> int:
     ).fetchone()[0]
 
 
-def _marks(cursor, entity_id: int) -> List[str]:
-    """What keeps an entry out of search_nodes."""
+def _replaced_by_relation(cursor, entity_id: int) -> bool:
+    """Did the relation tool (supersession_filter) replace this entry?"""
+    try:
+        row = cursor.execute(
+            """SELECT 1 FROM entities e JOIN relations r
+                 ON r.from_entity_id = e.superseded_by AND r.to_entity_id = e.id
+                AND r.relation_type = 'supersedes' AND r.created_at = e.valid_until
+               WHERE e.id = ? LIMIT 1""",
+            (entity_id,),
+        ).fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such" not in str(exc):
+            raise
+        return False  # a table or column is missing: the tool does not write to such a store
+    return row is not None
+
+
+def hiding_marks(cursor, entity_id: int) -> List[str]:
+    """What keeps an entry out of every search and out of the prompt hook."""
     row = cursor.execute(
         """SELECT e.archived_at, e.superseded_by,
                   COALESCE(newer.name, CASE WHEN typeof(e.superseded_by) = 'text' AND trim(e.superseded_by) != '' THEN e.superseded_by END),
@@ -350,30 +377,108 @@ def _marks(cursor, entity_id: int) -> List[str]:
            WHERE e.id = ?""",
         (entity_id,),
     ).fetchone()
-    archived_at, superseded_by, newer, tier = row or (None, None, None, None)
+    archived_at, superseded_by, newer, tier = row or (None,) * 4
     marks = []
     if archived_at is not None:
         marks.append(f"archived at {archived_at}")
     if superseded_by is not None:
-        marks.append(f"replaced by '{newer or superseded_by}'")
+        # undo_supersedes takes back what the relation tool did.
+        by_relation = _replaced_by_relation(cursor, entity_id)
+        how = "superseded via relation" if by_relation else "replaced"
+        marks.append(f"{how} by '{newer or superseded_by}'")
     if tier == "quarantine":
         marks.append("in quarantine")
-    try:
-        import supersession_filter
-
-        rel_sup = supersession_filter.load_authorized_supersedes_for_id(cursor, entity_id)
-        if rel_sup is not None:
-            _, src_name, _ = rel_sup
-            marks.append(f"superseded via relation by '{src_name}'")
-    except Exception as exc:
-        logger.debug("relation supersession mark lookup skipped (%s)", type(exc).__name__)
+    if tier == "archive" and archived_at is None:
+        marks.append("in tier 'archive'")
     return marks
 
 
 def hidden_reason(cursor, entity_id: int) -> Optional[str]:
     """Why search_nodes does not show an entry, or None."""
-    marks = _marks(cursor, entity_id)
+    marks = hiding_marks(cursor, entity_id)
     return f"not shown by search_nodes: {' and '.join(marks)}" if marks else None
+
+
+def own_texts(observations: List[Any]) -> List[str]:
+    """The texts of an entry, without the context line that the enrichment adds."""
+    texts = (str(obs).strip() for obs in observations)
+    return [text for text in texts if text and not text.startswith("[Context:")]
+
+
+def row_texts(cursor, entity_id: int) -> List[Any]:
+    """The texts of an entry in the observations table, also those that a later write
+    replaced. A note imported from another node has no packed text, only these."""
+    return [row[0] for row in cursor.execute(
+        "SELECT content FROM observations WHERE entity_id = ? ORDER BY id", (entity_id,)
+    )]
+
+
+def comes_back(cursor, entity_id: int, *written: List[Any]) -> Optional[str]:
+    """Why an entry was hidden that a write with these observations shows again, or None.
+
+    A different text brings an entry back, also one that was retired on purpose (Marc,
+    2026-12-27). The same old text does not: the present one or that of any earlier
+    version, in any order and with any white space. Nothing takes an entry out of
+    quarantine.
+
+    Ask with all the cleaned observations that the entry will hold, before the write
+    makes them a version of it and with the write lock held. A write that adds to an
+    entry gives its own observations too, and each of the two has to be new. Call
+    `show_again` when the write is complete.
+    """
+    marks = hiding_marks(cursor, entity_id)
+    tier, expired, payload = cursor.execute(
+        """SELECT tier, CASE WHEN datetime(valid_until) <= datetime('now') THEN valid_until END,
+                  compressed_data
+           FROM entities WHERE id = ?""",
+        (entity_id,),
+    ).fetchone()
+    if tier == "quarantine":
+        return None
+    # search_nodes shows this one, but the search by meaning does not.
+    if not marks and expired:
+        marks.append(f"valid until {expired}")
+    if not marks:
+        return None
+
+    # An old version can hold a secret that a write removes today. To look for secrets
+    # takes long, and only a text in which one was removed can equal such a version.
+    redact = any("[REDACTED:" in str(obs) for texts in written for obs in texts)
+
+    def cleaned(texts: List[Any]) -> frozenset:
+        if redact:
+            texts = [scrub_text(str(text)).text for text in texts]
+        return frozenset(" ".join(t.split()) for t in own_texts(clean_observations(texts)))
+
+    new = [cleaned(texts) for texts in written]
+    if not all(new):
+        return None
+    versions = cursor.execute(
+        "SELECT compressed_data FROM memory_versions WHERE entity_id = ?", (entity_id,)
+    )
+    for blob in [payload, *(row[0] for row in versions)]:
+        try:
+            old = payload_texts(decode_payload(blob)) if blob else row_texts(cursor, entity_id)
+        except Exception as exc:  # a bad old blob must not block the write
+            logger.warning("entity %s: unreadable version not compared: %s", entity_id, exc)
+            continue
+        if cleaned(old) in new:
+            return None
+    return f"hidden until this write: {' and '.join(marks)}"
+
+
+def show_again(cursor, entity_id: int) -> None:
+    """Let every search find an entry again, and have its vector made from the new text."""
+    cursor.execute(
+        """UPDATE entities
+           SET archived_at = NULL, superseded_by = NULL,
+               valid_until = CASE WHEN datetime(valid_until) > datetime('now')
+                                  THEN valid_until END,
+               tier = CASE WHEN tier = 'archive' THEN 'reference' ELSE tier END,
+               vector_indexed_at = NULL
+           WHERE id = ? AND COALESCE(tier, '') != 'quarantine'""",
+        (entity_id,),
+    )
 
 
 def counters(conn: sqlite3.Connection) -> Dict[str, int]:
@@ -445,6 +550,18 @@ def resolve_trust_rank(
     if et.startswith(_USER_ENTITY_PREFIXES):
         return TRUST_USER
     return TRUST_TOOL
+
+
+def rank_to_keep(existing_rank: int, former_type: str) -> int:
+    """The rank that an entry keeps when a write may change its type.
+
+    The user's own entry stays the user's own. Its former type says so where the column does
+    not: rows from before the column have the default there, and imported ones have no version
+    that remembers the type (all 1375 on macmini, 2026-12-30).
+    """
+    if resolve_trust_rank(None, former_type) == TRUST_USER:
+        return TRUST_USER
+    return existing_rank
 
 
 def write_rank_permits_update(incoming_rank: int, existing_rank: int) -> bool:

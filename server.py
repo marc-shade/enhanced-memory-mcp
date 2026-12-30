@@ -464,10 +464,16 @@ def classify_tier(entity_type: str, name: str) -> str:
 
 
 def create_version(
-    entity_id: int, data: Any, message: str = None, author: str = "system"
+    entity_id: int,
+    data: Any,
+    message: str = None,
+    author: str = "system",
+    conn: Optional[sqlite3.Connection] = None,
 ) -> int:
     """Create a new version when entity is updated"""
-    conn = sqlite3.connect(DB_PATH)
+    own_conn = conn is None
+    if own_conn:
+        conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
 
     # Get current branch
@@ -542,10 +548,81 @@ def create_version(
     )
 
     version_id = cursor.lastrowid
-    conn.commit()
-    conn.close()
+    if own_conn:
+        conn.commit()
+        conn.close()
 
     return version_id
+
+
+def trust_refusal(
+    conn: sqlite3.Connection, entity_id: int, entity_type: str
+) -> Optional[str]:
+    """Why the opt-in trust lock refuses this write to an entry, or None."""
+    import write_gate
+
+    cursor = conn.cursor()
+    write_gate.ensure_tables(cursor)
+    try:
+        write_gate.enforce_write_rank_update(
+            cursor, entity_id, write_gate.resolve_trust_rank(None, entity_type)
+        )
+    except write_gate.SourceTrustError as trust_err:
+        write_gate.bump(cursor, "trust_lock_blocks")
+        conn.commit()
+        return str(trust_err)
+    return None
+
+
+def replace_content(
+    conn: sqlite3.Connection,
+    entity_id: int,
+    content: dict[str, Any],
+    message: Optional[str],
+    revert: Optional[dict[str, Any]] = None,
+) -> int:
+    """Make `content` what search shows for an entry, and record it as a new version."""
+    compressed, original_size, compressed_size, ratio = compress_data(content)
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        UPDATE entities SET
+            entity_type = ?, compressed_data = ?, original_size = ?,
+            compressed_size = ?, compression_ratio = ?, checksum = ?,
+            last_accessed = CURRENT_TIMESTAMP
+        WHERE id = ?
+    """,
+        (
+            content["type"],
+            compressed,
+            original_size,
+            compressed_size,
+            ratio,
+            calculate_checksum(compressed),
+            entity_id,
+        ),
+    )
+    cursor.execute("DELETE FROM entity_fingerprint WHERE entity_id = ?", (entity_id,))
+    columns = {row[1] for row in cursor.execute("PRAGMA table_info(entities)")}
+    if "vector_indexed_at" in columns:
+        cursor.execute(
+            "UPDATE entities SET vector_indexed_at = NULL WHERE id = ?", (entity_id,)
+        )
+    recorded = {**content, "revert": revert} if revert else content
+    return create_version(entity_id, recorded, message, conn=conn)
+
+
+def entry_content(data: Any, name: str, entity_type: str) -> dict[str, Any]:
+    """A stored payload in the form that the daemon writes: name, type, observations."""
+    observations = payload_codec.payload_texts(data)
+    if not isinstance(data, dict):
+        data = {}
+    form = {
+        "name": name,
+        "type": data.get("type") or entity_type,
+        "observations": observations,
+    }
+    return {**form, **{key: value for key, value in data.items() if key not in form}}
 
 
 # ORIGINAL TOOLS WITH VERSION CONTROL ADDED
@@ -851,7 +928,10 @@ async def store_fact_versioned(
          "superseded": {id, name}|None}
     """
     try:
+        import supersession_filter
+        import write_gate
         from atommem.tools import decide_fact
+        from memory_paths import open_db
 
         decision = await asyncio.to_thread(
             decide_fact, str(DB_PATH), fact, 60, use_llm, people
@@ -867,6 +947,14 @@ async def store_fact_versioned(
                 "duplicate_of": decision.get("conflict_with"),
             }
 
+        # A write to an existing entry replaces its content. The new part of the fact
+        # alone would then take the place of the text that it was trimmed against.
+        with open_db(DB_PATH) as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM entities WHERE name = ?", (name,)
+            ).fetchone()
+        text = fact if exists else decision.get("store_text") or fact
+
         # create_entities is a FastMCP FunctionTool at module level; the
         # underlying coroutine is .fn ('FunctionTool' object is not callable)
         _create = getattr(create_entities, "fn", create_entities)
@@ -875,45 +963,75 @@ async def store_fact_versioned(
                 {
                     "name": name,
                     "entityType": entity_type,
-                    "observations": [decision.get("store_text") or fact],
+                    "observations": [text],
                 }
             ]
         )
         results = create_res.get("results") or []
-        stored_id = (
-            results[0].get("id") if results and isinstance(results[0], dict) else None
-        )
+        stored = results[0] if results and isinstance(results[0], dict) else {}
+        stored_id = stored.get("id")
+        hidden = stored.get("hidden")
+        if stored_id is None:
+            # Nothing was stored under this name, so the answer must not say that it was.
+            absorbed = (create_res.get("absorbed") or [None])[0]
+            if absorbed:
+                return {
+                    "action": "IGNORE",
+                    "reason": "near duplicate, absorbed by the write gate",
+                    "stored_id": None,
+                    "superseded": None,
+                    "duplicate_of": {
+                        "id": absorbed["absorbed_by_id"],
+                        "name": absorbed["absorbed_by"],
+                    },
+                }
+            raise RuntimeError(create_res.get("error") or f"not stored: {create_res}")
 
+        reason = decision.get("reason")
         superseded = None
         trust_lock_blocked = False
+        still_current = None  # why the contradicted fact could not be marked
         conflict = decision.get("conflict_with")
-        if action == "CONFLICT_RESOLVED" and conflict and stored_id:
-            try:
-                import write_gate
-
-                old_id = int(conflict["id"])
-                incoming_trust = write_gate.resolve_trust_rank(None, entity_type)
-                conn = sqlite3.connect(DB_PATH, timeout=30)
-                conn.execute("PRAGMA busy_timeout=30000")
-                cur = conn.cursor()
+        if action == "CONFLICT_RESOLVED" and conflict:
+            old_id = int(conflict["id"])
+            if old_id == stored_id:
+                # The write went to the contradicted entry itself and replaced its
+                # content. Marked as replaced by itself, it would leave the search.
+                reason = f"{reason}; '{name}' was that fact and now holds the new text"
+            else:
                 try:
-                    write_gate.ensure_tables(cur)
-                    write_gate.enforce_write_rank_update(cur, old_id, incoming_trust)
-                except write_gate.SourceTrustError as trust_err:
-                    write_gate.bump(cur, "trust_lock_blocks")
-                    conn.commit()
-                    conn.close()
-                    trust_lock_blocked = True
-                    logger.warning("supersede refused by trust lock: %s", trust_err)
+                    with open_db(DB_PATH, timeout=30) as conn:
+                        # An entry that search does not show must not replace one that it
+                        # shows. Check and mark in one transaction: two facts that are
+                        # stored at the same time could else replace each other.
+                        conn.execute("BEGIN IMMEDIATE")
+                        hidden = write_gate.hidden_reason(conn, stored_id)
+                        if hidden:
+                            still_current = f"'{name}' is {hidden}"
+                        else:
+                            still_current = trust_refusal(conn, old_id, entity_type)
+                            trust_lock_blocked = still_current is not None
+                            # With the lock off too, as in add_entity_relationship.
+                            still_current = still_current or supersession_filter.users_own(
+                                conn, old_id
+                            )
+                        if not still_current:
+                            marked = conn.execute(
+                                """UPDATE entities
+                                   SET valid_until=CURRENT_TIMESTAMP, superseded_by=?
+                                   WHERE id=? AND superseded_by IS NULL""",
+                                (stored_id, old_id),
+                            )
+                            conn.commit()
+                            # No row: another writer has already replaced or removed it.
+                            superseded = conflict if marked.rowcount else None
+                except Exception as sup_err:
+                    still_current = f"{type(sup_err).__name__}: {sup_err}"
+                if still_current:
+                    action = "CONFLICT_UNRESOLVED"
+                    reason = f"stored, but the contradicted fact is still current: {still_current}"
+                    logger.warning("entity %s not superseded: %s", old_id, still_current)
                 else:
-                    cur.execute(
-                        """UPDATE entities
-                           SET valid_until=CURRENT_TIMESTAMP, superseded_by=?
-                           WHERE id=? AND superseded_by IS NULL""",
-                        (stored_id, old_id),
-                    )
-                    conn.commit()
-                    conn.close()
                     try:
                         from qdrant_client import QdrantClient
 
@@ -928,17 +1046,24 @@ async def store_fact_versioned(
                         )
                     except Exception as evict_err:
                         logger.warning(f"superseded-point eviction failed: {evict_err}")
-                    superseded = conflict
-            except Exception as sup_err:
-                logger.warning(f"supersede execution failed: {sup_err}")
+
+        if hidden and action != "CONFLICT_UNRESOLVED":
+            action = "STORED_HIDDEN"
+            reason = f"stored, but '{name}' is {hidden}"
 
         out_res: dict[str, Any] = {
             "action": action,
-            "reason": decision.get("reason"),
+            "reason": reason,
             "stored_id": stored_id,
             "superseded": superseded,
-            "is_residual": decision.get("is_residual", False),
+            "is_residual": decision.get("is_residual", False) and text != fact,
         }
+        if still_current:
+            out_res["conflict_with"] = conflict
+        if stored.get("shown_again"):
+            out_res["shown_again"] = stored["shown_again"]
+        if hidden:
+            out_res["hidden"] = hidden
         if trust_lock_blocked:
             out_res["trust_lock_blocked"] = True
         return out_res
@@ -1264,9 +1389,9 @@ async def list_hidden_entities(
 ) -> dict:
     """List hidden memory entries together with the exact reason(s) each is excluded from search.
 
-    Read-only audit tool covering archived entries, archive/quarantine tiers,
-    direct `superseded_by` (integer ID or string name), expired `valid_until`,
-    and authorized `supersedes` graph relations.
+    Read-only audit tool covering archived entries, archive/quarantine tiers, entries that
+    another one replaced, and expired `valid_until`. `replaced_by` names the caller when
+    add_entity_relationship replaced the entry; undo_supersedes takes that back.
     """
     try:
         import supersession_filter
@@ -1545,20 +1670,26 @@ async def detect_memory_conflicts(
     """
     from difflib import SequenceMatcher
 
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    if entity_type_prefix:
-        cursor.execute(
-            "SELECT id, name, compressed_data FROM entities WHERE entity_type LIKE ? ORDER BY id DESC",
-            (entity_type_prefix + "%",),
-        )
-    else:
-        cursor.execute(
-            "SELECT id, name, compressed_data FROM entities ORDER BY id DESC"
-        )
-    rows = cursor.fetchall()
-    truncated = len(rows) > max_entities
-    rows = rows[:max_entities]
+    import write_gate
+    from memory_paths import open_db
+
+    with open_db(DB_PATH) as conn:
+        cursor = conn.cursor()
+        if entity_type_prefix:
+            cursor.execute(
+                "SELECT id, name, compressed_data, entity_type FROM entities WHERE entity_type LIKE ? ORDER BY id DESC",
+                (entity_type_prefix + "%",),
+            )
+        else:
+            cursor.execute(
+                "SELECT id, name, compressed_data, entity_type FROM entities ORDER BY id DESC"
+            )
+        rows = cursor.fetchall()
+        truncated = len(rows) > max_entities
+        rows = rows[:max_entities]
+        unpacked = {
+            row[0]: write_gate.row_texts(cursor, row[0]) for row in rows if not row[2]
+        }
 
     # Decompress each entity ONCE (the original re-decompressed inside the loop),
     # and compare only the first 400 chars (name + description + start of body):
@@ -1566,15 +1697,21 @@ async def detect_memory_conflicts(
     # vs ~5s at 400 chars with identical strong-duplicate detection.
     CMP_LEN = 400
     items = []  # (id, name, text)
-    for eid, name, blob in rows:
-        if not blob:
+    for eid, name, blob, entity_type in rows:
+        if not blob and not unpacked[eid]:
             continue
         try:
-            items.append((eid, name, str(decompress_data(blob))[:CMP_LEN]))
+            data = (
+                decompress_data(blob)
+                if blob
+                else entry_content({"observations": unpacked[eid]}, name, entity_type)
+            )
+            items.append((eid, name, str(data)[:CMP_LEN]))
         except Exception:
             continue  # skip unreadable rather than crash the whole scan
 
     conflicts = []
+    found = []  # written after the comparison, which would else hold the write lock
     for i in range(len(items)):
         id1, name1, t1 = items[i]
         for j in range(i + 1, len(items)):
@@ -1585,14 +1722,7 @@ async def detect_memory_conflicts(
                 continue
             similarity = sm.ratio()
             if similarity > threshold:
-                cursor.execute(
-                    """
-                    INSERT OR IGNORE INTO memory_conflicts
-                    (entity1_id, entity2_id, conflict_type, similarity_score)
-                    VALUES (?, ?, 'duplicate', ?)
-                """,
-                    (id1, id2, similarity),
-                )
+                found.append((id1, id2, similarity))
                 conflicts.append(
                     {
                         "entity1": {"id": id1, "name": name1},
@@ -1602,8 +1732,17 @@ async def detect_memory_conflicts(
                     }
                 )
 
-    conn.commit()
-    conn.close()
+    if found:
+        with open_db(DB_PATH) as conn:
+            conn.executemany(
+                """
+                INSERT OR IGNORE INTO memory_conflicts
+                (entity1_id, entity2_id, conflict_type, similarity_score)
+                VALUES (?, ?, 'duplicate', ?)
+            """,
+                found,
+            )
+            conn.commit()
 
     return {
         "conflicts_detected": len(conflicts),

@@ -14,6 +14,9 @@ Order (highest precedence first):
 """
 
 import os
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 DEFAULT_MEMORY_DIR = Path.home() / ".claude" / "enhanced_memories"
@@ -43,3 +46,23 @@ def get_memory_paths() -> tuple[Path, Path]:
 def get_db_path() -> Path:
     """Return just the resolved database path."""
     return get_memory_paths()[1]
+
+
+@contextmanager
+def open_db(path: Path, timeout: float = 5.0) -> Iterator[sqlite3.Connection]:
+    """A connection for one `with` block. What the block did not commit is undone.
+
+    Every direct write belongs in such a block. A transaction that stays open keeps the
+    write lock, and then every other write on this computer fails. Neither the end of a
+    function nor close() alone gives the lock back: a connection that is not closed lives
+    until the garbage collector runs, because its statement cache refers back to it, and
+    a closed one lives on while a cursor has rows that nobody read.
+    """
+    conn = sqlite3.connect(path, timeout=timeout)
+    try:
+        yield conn
+    finally:
+        try:
+            conn.rollback()
+        finally:
+            conn.close()

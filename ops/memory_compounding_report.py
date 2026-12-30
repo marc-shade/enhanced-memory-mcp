@@ -18,6 +18,11 @@ Two classes of metric are reported and clearly separated:
   2. TRUE COMPOUNDING METRIC -- cross-session resurfacing rate. Requires the
      retrieval_log table (see retrieval_log.py). Until that table has data this
      section reports N/A and says so, rather than fabricating a number.
+     Only searches count, never the rows that the citation job writes for the recall
+     gate (source 'recall_gate'): with them, a search log that has died looks alive.
+     A mark (`cited`) says that the answer was on the subject of the note, not that
+     the note was used (measured in citation_feedback.py). The marks of the recall
+     gate stand in memory_observability_report.py.
 
 Usage:
     python3 memory_compounding_report.py              # human-readable report
@@ -227,6 +232,9 @@ def md_corpus_metrics() -> dict:
 _MIN_DAYS = 7
 _MIN_ENTITIES = 30
 
+# What a mark of ops/citation_feedback.py says. Both reports use these words.
+MARK_MEANS = "the answer is on the subject of the note; no proof that the note was used"
+
 
 def _wilson(successes: int, n: int, z: float = 1.96) -> list:
     """Wilson score interval for a binomial rate. Renders 1/1 as [0.0, 1.0],
@@ -254,42 +262,63 @@ def true_compounding_metric(conn: sqlite3.Connection) -> dict:
             "status": "unavailable",
             "reason": "retrieval_log table does not exist; wire retrieval_log.py into the search path",
         }
-    rows = _scalar(conn, "SELECT COUNT(*) FROM retrieval_log") or 0
+    # Every figure below leaves out the rows of source 'recall_gate': the citation job writes them,
+    # no search made them.
+    rows = (
+        _scalar(conn, "SELECT COUNT(*) FROM retrieval_log WHERE COALESCE(source,'')<>'recall_gate'")
+        or 0
+    )
     if rows == 0:
         return {
             "status": "unavailable",
-            "reason": "retrieval_log table is empty; no retrievals have been logged yet",
+            "reason": "retrieval_log holds no row of a search; no retrievals have been logged yet",
         }
-    sessions = (
-        _scalar(conn, "SELECT COUNT(DISTINCT session_id) FROM retrieval_log") or 0
-    )
-    # A session "resurfaces" memory if it retrieves >=1 entity created in a prior session.
-    resurfacing = (
+    # Only a search row with a real chat id stands for a session. A connection id does not: the
+    # stateless HTTP server gives every call a new one (4 calls = 4 "sessions", rate 1.0). A store
+    # without the column has no labelled row, so no session.
+    sessions = resurfacing = 0
+    if any(r[1] == "session_id_source" for r in conn.execute("PRAGMA table_info(retrieval_log)")):
+        sessions = (
+            _scalar(
+                conn,
+                """SELECT COUNT(DISTINCT session_id) FROM retrieval_log
+                WHERE session_id_source='chat' AND COALESCE(source,'')<>'recall_gate'""",
+            )
+            or 0
+        )
+        # A session "resurfaces" memory if it retrieves >=1 entity created in a prior session.
+        resurfacing = (
+            _scalar(
+                conn,
+                """SELECT COUNT(DISTINCT rl.session_id)
+                 FROM retrieval_log rl
+                 JOIN entities e ON e.id = rl.entity_id
+                WHERE e.created_at < rl.retrieved_at
+                  AND rl.session_id_source='chat' AND COALESCE(rl.source,'')<>'recall_gate'""",
+            )
+            or 0
+        )
+    cited = (
         _scalar(
             conn,
-            """SELECT COUNT(DISTINCT rl.session_id)
-             FROM retrieval_log rl
-             JOIN entities e ON e.id = rl.entity_id
-            WHERE e.created_at < rl.retrieved_at""",
+            "SELECT COUNT(*) FROM retrieval_log WHERE cited=1 AND COALESCE(source,'')<>'recall_gate'",
         )
         or 0
     )
-    cited = _scalar(conn, "SELECT COUNT(*) FROM retrieval_log WHERE cited=1") or 0
 
-    # session_id is "unknown" whenever the caller's session is not carried on
-    # the MCP request envelope (the common case — MCP does not expose the Claude
-    # session to the server). When all rows are "unknown", the session-based rate
-    # is degenerate (1 pseudo-session), so we fall back to a TIME-BUCKETED proxy:
+    # The caller's chat id is usually not carried on the MCP request envelope (MCP
+    # does not expose the Claude session to the server). When no search row has one,
+    # the session-based rate is degenerate, so we fall back to a TIME-BUCKETED proxy:
     # a day "resurfaces" if it retrieves >=1 entity created on a PRIOR day. This
     # needs only timestamps and is the honest signal until session_id propagation
     # (or a session proxy) exists.
-    distinct_unknown = (
-        _scalar(conn, "SELECT COUNT(*) FROM retrieval_log WHERE session_id='unknown'")
-        or 0
-    )
-    session_degenerate = distinct_unknown == rows
+    session_degenerate = sessions == 0
     days = (
-        _scalar(conn, "SELECT COUNT(DISTINCT date(retrieved_at)) FROM retrieval_log")
+        _scalar(
+            conn,
+            """SELECT COUNT(DISTINCT date(retrieved_at)) FROM retrieval_log
+                WHERE COALESCE(source,'')<>'recall_gate'""",
+        )
         or 0
     )
     days_resurfacing = (
@@ -298,15 +327,24 @@ def true_compounding_metric(conn: sqlite3.Connection) -> dict:
             """SELECT COUNT(DISTINCT date(rl.retrieved_at))
                  FROM retrieval_log rl
                  JOIN entities e ON e.id = rl.entity_id
-                WHERE date(e.created_at) < date(rl.retrieved_at)""",
+                WHERE date(e.created_at) < date(rl.retrieved_at)
+                  AND COALESCE(rl.source,'')<>'recall_gate'""",
         )
         or 0
     )
     distinct_entities = (
-        _scalar(conn, "SELECT COUNT(DISTINCT entity_id) FROM retrieval_log") or 0
+        _scalar(
+            conn,
+            "SELECT COUNT(DISTINCT entity_id) FROM retrieval_log WHERE COALESCE(source,'')<>'recall_gate'",
+        )
+        or 0
     )
     distinct_queries = (
-        _scalar(conn, "SELECT COUNT(DISTINCT query) FROM retrieval_log") or 0
+        _scalar(
+            conn,
+            "SELECT COUNT(DISTINCT query) FROM retrieval_log WHERE COALESCE(source,'')<>'recall_gate'",
+        )
+        or 0
     )
     # Minimum-n gate: the rate is only trusted once it clears the floor on
     # BOTH independent days and distinct entities. Below that, the number is
@@ -328,6 +366,7 @@ def true_compounding_metric(conn: sqlite3.Connection) -> dict:
         "min_n": {"days": _MIN_DAYS, "entities": _MIN_ENTITIES},
         "hit_utility_cited": cited,
         "hit_utility_rate": round(cited / rows, 3) if rows else 0,
+        "mark_means": MARK_MEANS,
     }
 
 
@@ -345,6 +384,13 @@ def build_report() -> dict:
         }
     finally:
         conn.close()
+
+
+def _marks_line(cm: dict) -> str:
+    return (
+        f"  marked searches: {cm['hit_utility_cited']} of {cm['logged_retrievals']} "
+        f"(a mark says: {cm['mark_means']})"
+    )
 
 
 def render(rep: dict) -> str:
@@ -420,14 +466,12 @@ def render(rep: dict) -> str:
             f"  day_resurfacing point={cm['day_resurfacing_rate']} but 95% CI={cm['day_resurfacing_ci95']} "
             "-> the rate is noise; do NOT trust it yet."
         )
-        out.append(
-            f"  hit_utility_rate={cm['hit_utility_rate']} (cited never wired; structurally 0)"
-        )
+        out.append(_marks_line(cm))
     elif cm["status"] == "available":
         if cm.get("session_id_degenerate"):
             out.append(
-                "  session-based rate DEGENERATE: all rows session_id='unknown' "
-                "(MCP does not carry the caller session). Using time-bucket proxy:"
+                "  session-based rate DEGENERATE: no search row carries a chat session id "
+                "(connection ids and recall_gate rows do not count). Using time-bucket proxy:"
             )
             out.append(
                 f"  day_resurfacing_rate={cm['day_resurfacing_rate']} "
@@ -442,10 +486,8 @@ def render(rep: dict) -> str:
                 f"  day_resurfacing_rate={cm['day_resurfacing_rate']} "
                 f"({cm['days_resurfacing_prior_memory']}/{cm['distinct_days']} days)"
             )
-        out.append(
-            f"  logged_retrievals={cm['logged_retrievals']}  "
-            f"hit_utility_rate={cm['hit_utility_rate']} ({cm['hit_utility_cited']} cited)"
-        )
+        out.append(f"  logged_retrievals={cm['logged_retrievals']}")
+        out.append(_marks_line(cm))
     else:
         out.append(f"  UNAVAILABLE: {cm['reason']}")
         out.append("  -> This is THE number that answers 'smarter or accumulating'.")

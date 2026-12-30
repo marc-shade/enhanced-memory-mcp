@@ -492,7 +492,8 @@ def test_server_supersede_respects_opt_in_trust_lock_on_and_off(
         assert out["superseded"] is None
     else:
         assert "trust_lock_blocked" not in out
-        assert out["superseded"]["id"] == old_id
+        # The user's own entry stays current with the lock off too (2026-12-30).
+        assert (out["action"], out["superseded"]) == ("CONFLICT_UNRESOLVED", None)
 
     con = sqlite3.connect(db_path)
     row = con.execute(
@@ -503,7 +504,7 @@ def test_server_supersede_respects_opt_in_trust_lock_on_and_off(
         assert row == (None, None)
         assert db.get_memory_status()["write_path"]["trust_lock"]["blocks"] == 1
     else:
-        assert row[0] == out["stored_id"] and row[1] is not None
+        assert row == (None, None)
 
 
 def test_started_http_server_enforces_loopback_guard(tmp_path: Path) -> None:

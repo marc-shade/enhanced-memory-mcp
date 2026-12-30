@@ -3,7 +3,8 @@
 
 Runs on a schedule (e.g., every 15 min via launchd) with zero prompt latency impact:
   1. Runs `ops/citation_feedback.py` to close real post-injection citation labels into
-     `retrieval_utility` and `retrieval_log.cited`.
+     `retrieval_utility` and `retrieval_log.cited`. The last result stands in `shadow_status.json`
+     as `citation_feedback`, for `ops/memory_observability_report.py`.
   2. Opens `recall_shadow.jsonl` ONCE (`os.fstat(fh.fileno())`), binding both scoring
      and citation pair lookup strictly to the same file descriptor, inode, and
      complete newline-terminated byte boundary `max_offset`.
@@ -19,6 +20,8 @@ Runs on a schedule (e.g., every 15 min via launchd) with zero prompt latency imp
      from newly scored teacher labels and newly matched `retrieval_utility` outcomes
      (matching the shadow presentation closest at or before `evaluated_at`, and marking
      a utility row trained ONLY after a real match is applied).
+Rows of made-up test sessions (`ops/shadow_health.TEST_SESSIONS`) are neither scored nor trained on. What
+was learned from them before stays in the weights, and their old rows stay in `shadow_eval.jsonl`.
 
 Kill switch: touch ~/.local/state/enhanced-memory/neural_controller/SHADOW_OFF
 """
@@ -58,6 +61,7 @@ from neural_controller.controller import (  # noqa: E402
 from neural_controller.rlm_distiller import retrieve_top1_strategy  # noqa: E402
 from neural_controller.systemone_client import calibrated_useful_threshold  # noqa: E402
 from ops import citation_feedback as cf  # noqa: E402
+from ops.shadow_health import TEST_SESSIONS  # noqa: E402
 
 DEFAULT_STATE_DIR = Path.home() / ".local/state/enhanced-memory/neural_controller"
 DEFAULT_SHADOW_LOG = Path.home() / ".local/state/decider/recall_shadow.jsonl"
@@ -385,7 +389,7 @@ def _index_shadow_pairs_bounded(
         if not isinstance(d, dict) or d.get("status") != "ok":
             continue
         sid = str(d.get("session_id") or "").strip()
-        if not sid:
+        if not sid or sid in TEST_SESSIONS:
             continue
         prompt = str(d.get("prompt") or "")
         client = str(d.get("client") or "unknown")
@@ -934,6 +938,17 @@ def _apply_online_owm_batches(
     return steps
 
 
+def _last_scorer_run(state_dir: Path, report: dict[str, Any] | None) -> dict[str, Any] | None:
+    """What `shadow_status.json` keeps of the scorer: this run's counts, or the stored ones when it did not run."""
+    if report is not None:
+        return {"ts": _now_iso(), **report}
+    try:
+        stored = json.loads((state_dir / "shadow_status.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return stored.get("citation_feedback") if isinstance(stored, dict) else None
+
+
 def _eval_event_key(prompt_sha: str, session_id: str | None, shadow_ts: Any) -> str:
     return f"{prompt_sha}|{session_id or ''}|{str(shadow_ts or '')[:40]}"
 
@@ -1006,6 +1021,8 @@ def run_cycle(
                 except ValueError:
                     continue
                 if not isinstance(rec, dict) or rec.get("status") != "ok":
+                    continue
+                if str(rec.get("session_id")) in TEST_SESSIONS:
                     continue
                 rec_ep = _parse_ts_epoch(rec.get("ts"))
                 if rec_ep is not None and (max_seen_ts is None or rec_ep > max_seen_ts):
@@ -1125,6 +1142,7 @@ def run_cycle(
                 status_payload = compute_prospective_status(
                     state_dir, useful_threshold=c["useful_threshold"], model_filter=c["model_filter"]
                 )
+                status_payload["citation_feedback"] = _last_scorer_run(state_dir, citation_report)
                 _atomic_write_json(state_dir / "shadow_status.json", status_payload, mode=0o600)
 
             return {
@@ -1180,6 +1198,7 @@ def run_cycle(
         prospective_cands = 0
         malformed_skipped = 0
         duplicates_skipped = 0
+        test_rows_skipped = 0
         s4_strategy_hits = 0
 
         strat_ro_conn: sqlite3.Connection | None = None
@@ -1197,6 +1216,9 @@ def run_cycle(
                     malformed_skipped += 1
                     continue
                 if rec.get("status") != "ok":
+                    continue
+                if str(rec.get("session_id")) in TEST_SESSIONS:
+                    test_rows_skipped += 1
                     continue
 
                 prompt_text = str(rec.get("prompt") or "")
@@ -1457,6 +1479,7 @@ def run_cycle(
                 useful_threshold=saved_cfg["useful_threshold"],
                 model_filter=saved_cfg["model_filter"],
             )
+            status_payload["citation_feedback"] = _last_scorer_run(state_dir, citation_report)
             _atomic_write_json(state_dir / "shadow_status.json", status_payload, mode=0o600)
 
         return {
@@ -1466,6 +1489,7 @@ def run_cycle(
             "new_lines_read": len(new_lines),
             "malformed_skipped": malformed_skipped,
             "duplicates_skipped": duplicates_skipped,
+            "test_rows_skipped": test_rows_skipped,
             "prospective_prompts_scored": len(eval_rows),
             "prospective_candidates_scored": prospective_cands,
             "online_teacher_candidates": teacher_cands,

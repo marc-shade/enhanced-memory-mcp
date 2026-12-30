@@ -8,6 +8,7 @@ Clean-room helpers:
    `<hindsight_*>`, `[distilled-strategy]`) before session backfill, entity
    storage, or RLM distillation so injected context never feeds back into stored
    memories.
+   `clean_observations(observations)` does so for the observations of a write.
 2. `resolve_repo_scope(path)`: resolves `git rev-parse --git-common-dir` so
    parallel git worktrees / Conductor workspaces share one canonical repository
    identifier instead of fragmenting memories by temporary worktree directory.
@@ -57,6 +58,22 @@ def strip_injected_memory(text: str) -> str:
     cleaned = _BRACKET_STRATEGY_LINE_RE.sub("", cleaned)
     cleaned = _EXCESS_BLANK_LINES_RE.sub("\n\n", cleaned)
     return cleaned.strip()
+
+
+def clean_observations(observations: Any) -> list[Any]:
+    """The observations of a write as a list, without recalled memory and empty texts.
+
+    A text given without a list is one observation: a loop over it would store its
+    letters. A dict is refused: a loop over it would store its keys and lose the rest.
+    """
+    if isinstance(observations, dict):
+        raise TypeError("observations must be a list of texts, not a dict")
+    if isinstance(observations, str):
+        observations = [observations]
+    cleaned = [
+        strip_injected_memory(obs) if isinstance(obs, str) else obs for obs in observations
+    ]
+    return [obs for obs in cleaned if obs != ""]
 
 
 _GITDIR_LINE_RE = re.compile(r"^gitdir:\s*(.+)$", re.MULTILINE)

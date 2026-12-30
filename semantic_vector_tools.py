@@ -32,11 +32,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from supersession_filter import (
-    load_authorized_superseded_ids,
-    load_authorized_supersedes_by_name,
-)
-
 logger = logging.getLogger("enhanced-memory")
 
 
@@ -460,16 +455,14 @@ def _load_suppression_set(db_path, include_superseded: bool) -> set[int]:
                 "WHERE archived_at IS NOT NULL "
                 "OR tier IN ('archive', 'quarantine')"
             )
-            return {int(r[0]) for r in con.execute(sup_sql)}
-        sup_sql = (
-            "SELECT id FROM entities "
-            "WHERE archived_at IS NOT NULL "
-            "OR superseded_by IS NOT NULL "
-            "OR tier IN ('archive', 'quarantine')"
-        )
-        sup_ids = {int(r[0]) for r in con.execute(sup_sql)}
-        sup_ids |= load_authorized_superseded_ids(con)
-        return sup_ids
+        else:
+            sup_sql = (
+                "SELECT id FROM entities "
+                "WHERE archived_at IS NOT NULL "
+                "OR superseded_by IS NOT NULL "
+                "OR tier IN ('archive', 'quarantine')"
+            )
+        return {int(r[0]) for r in con.execute(sup_sql)}
     finally:
         con.close()
 
@@ -509,9 +502,6 @@ def _load_live_among_ids(
             chunk = unique_ids[i : i + 500]
             for row in con.execute(sql, (json.dumps(chunk),)):
                 live.add(int(row[0]))
-        if not include_superseded and live:
-            _check_cancelled(cancel_event)
-            live -= load_authorized_superseded_ids(con, list(live))
     finally:
         con.close()
     return live
@@ -927,11 +917,6 @@ def _validity_by_name(db_path, names: list[str]) -> dict[str, dict]:
                     "superseded_by_name": row[4],
                     "created_at": row[5],
                 }
-        unresolved = [nm for nm, info in out.items() if info.get("superseded_by") is None]
-        if unresolved:
-            for nm, (src_id, src_name, _ctx) in load_authorized_supersedes_by_name(con, unresolved).items():
-                out[nm]["superseded_by"] = src_id
-                out[nm]["superseded_by_name"] = src_name
     finally:
         con.close()
     return out

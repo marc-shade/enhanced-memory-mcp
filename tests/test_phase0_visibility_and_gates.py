@@ -203,7 +203,9 @@ def test_canary_hook_query_fails_on_untagged_curated_or_private_probe(tmp_path):
         assert "SQL gate drops it" in str(exc)
 
 
-def test_retrieval_log_skips_canary_and_records_citation_feedback(tmp_path):
+def test_retrieval_log_skips_canary_and_records_citation_feedback(tmp_path, monkeypatch):
+    # One pair is too few to be told apart from chance; that check has its own tests.
+    monkeypatch.setattr(cf, "told_apart", lambda *_counts: True)
     db_path = tmp_path / "memory.db"
     _make_full_db(db_path)
     rl.init_schema(str(db_path))

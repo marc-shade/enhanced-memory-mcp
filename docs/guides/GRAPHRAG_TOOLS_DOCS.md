@@ -179,7 +179,8 @@ async def add_entity_relationship(
     relation_type: str,
     weight: float = 1.0,
     is_causal: bool = False,
-    context: Optional[Dict[str, Any]] = None
+    context: Optional[Dict[str, Any]] = None,
+    origin: Optional[Union[str, Dict[str, Any]]] = None
 ) -> Dict[str, Any]
 ```
 
@@ -191,6 +192,10 @@ async def add_entity_relationship(
 - `extends`: Extension (A extends B)
 - `uses`: Dependency (A uses B)
 - `depends_on`: Strong dependency (A depends on B)
+- `supersedes`: A replaces B, and no search shows B any more. Refused when A is hidden, when B
+  is already replaced or is the user's own entry (`auto_memory/*`, `user_*`), when the caller
+  or A ranks lower than B, or when prompts and other agents see B but would not see A
+  (`set_entity_visibility`). `undo_supersedes(source_id, target_id, origin)` takes it back.
 
 **Parameters**:
 - `source_id`: Source entity ID
@@ -199,6 +204,7 @@ async def add_entity_relationship(
 - `weight`: Relationship strength (0.0-1.0)
 - `is_causal`: Flag for causal relationships
 - `context`: Optional metadata (stored as JSON)
+- `origin`: Who is calling (agent name, or `agent`, `session`, `channel`); used for `supersedes`
 
 **Returns**:
 ```json

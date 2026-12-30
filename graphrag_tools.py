@@ -280,18 +280,30 @@ def register_graphrag_tools(app, db_path: Path = None):
         weight: float = 1.0,
         is_causal: bool = False,
         context: dict[str, Any] | None = None,
+        origin: str | dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """
         Create a relationship between two entities.
+
+        `supersedes` hides: the source replaces the target, and no search and no prompt
+        shows the target any more. Refused, with the reason in `error`, when the source is
+        hidden itself, when the target is already replaced, when the target is the user's
+        own entry (auto_memory/*, user_*), when the caller or the source ranks lower than
+        the target, or when prompts and other agents see the target but would not see the
+        source (set_entity_visibility). undo_supersedes takes it back.
 
         Args:
             source_id: Source entity ID
             target_id: Target entity ID
             relation_type: Relationship type
-                         Options: relates_to, causes, part_of, implements, extends, uses, depends_on
+                         Options: relates_to, causes, part_of, implements, extends, uses, depends_on,
+                         supersedes
             weight: Relationship strength 0.0-1.0 (default: 1.0)
             is_causal: Whether this is a causal relationship (default: False)
             context: Additional context metadata (optional)
+            origin: Who is calling, as in create_entities: an agent/hook name, or {"agent",
+                "session", "channel"}. Used for `supersedes` only: it gives the caller's rank
+                and is kept with the relation. Omitted: agent "unknown", rank "tool".
 
         Returns:
             Relationship ID and confirmation
@@ -310,54 +322,45 @@ def register_graphrag_tools(app, db_path: Path = None):
             # Validate weight
             weight = max(0.0, min(1.0, weight))
 
-            # Enforce writer authorization before allowing a `supersedes` relation
-            # (same trust-rank rule as `superseded_by`, plus hard auto_memory protection).
-            rel_type_clean = (relation_type or "").strip()
-            eff_context = dict(context) if isinstance(context, dict) else context
-            if rel_type_clean.lower() == "supersedes":
-                import sqlite3
+            relation_type = (relation_type or "").strip()
+            if relation_type.lower() == "supersedes":
                 import supersession_filter
 
-                auth_conn = sqlite3.connect(str(db_path), timeout=10.0)
-                try:
-                    allowed, refusal, writer_rank = (
-                        supersession_filter.authorize_supersedes_relation(
-                            auth_conn, source_id, target_id
-                        )
-                    )
-                finally:
-                    auth_conn.close()
-                if not allowed:
+                relation_type = "supersedes"
+                outcome = supersession_filter.replace_entry(
+                    db_path,
+                    source_id,
+                    target_id,
+                    origin=origin,
+                    weight=weight,
+                    is_causal=is_causal,
+                    context=context,
+                )
+                if "error" in outcome:
                     return {
                         "success": False,
-                        "error": refusal or "supersedes relation not authorized",
+                        "error": outcome["error"],
                         "source_id": source_id,
                         "target_id": target_id,
-                        "relation_type": rel_type_clean,
+                        "relation_type": relation_type,
                     }
-                rel_type_clean = "supersedes"
-                if eff_context is None:
-                    eff_context = {}
-                if isinstance(eff_context, dict):
-                    eff_context["authorized_supersedes"] = True
-                    eff_context["writer_rank"] = writer_rank
-
-            # Add relationship
-            rel_id = rag.add_relationship(
-                source_id=source_id,
-                target_id=target_id,
-                rel_type=rel_type_clean,
-                weight=weight,
-                is_causal=is_causal,
-                context=eff_context,
-            )
+                rel_id = outcome["relationship_id"]
+            else:
+                rel_id = rag.add_relationship(
+                    source_id=source_id,
+                    target_id=target_id,
+                    rel_type=relation_type,
+                    weight=weight,
+                    is_causal=is_causal,
+                    context=context,
+                )
 
             return {
                 "success": True,
                 "relationship_id": rel_id,
                 "source_id": source_id,
                 "target_id": target_id,
-                "relation_type": rel_type_clean,
+                "relation_type": relation_type,
                 "weight": weight,
                 "is_causal": is_causal,
             }
@@ -370,6 +373,41 @@ def register_graphrag_tools(app, db_path: Path = None):
                 "source_id": source_id,
                 "target_id": target_id,
             }
+
+    @app.tool()
+    async def undo_supersedes(
+        source_id: int, target_id: int, origin: str | dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """
+        Show an entry again that add_entity_relationship(..., "supersedes") replaced.
+
+        list_hidden_entities gives the source and the caller (`replaced_by`). The relation
+        stays as "superseded_before", with both callers. Refused when the caller ranks lower
+        than the one who replaced the entry.
+
+        Args:
+            source_id: The entity that replaced the target
+            target_id: The entity to show again
+            origin: Who is calling, as in add_entity_relationship
+
+        Returns:
+            Confirmation, with `hidden` if something else still hides the entry, or `error`
+        """
+        try:
+            import supersession_filter
+
+            outcome = supersession_filter.undo_replacement(
+                db_path, source_id, target_id, origin=origin
+            )
+        except Exception as e:
+            logger.error(f"Undo supersedes failed: {e}", exc_info=True)
+            outcome = {"error": str(e)}
+        return {
+            "success": "error" not in outcome,
+            **outcome,
+            "source_id": source_id,
+            "target_id": target_id,
+        }
 
     @app.tool()
     async def get_graph_statistics() -> dict[str, Any]:

@@ -1,577 +1,367 @@
-"""Authorized `supersedes` relation filtering and hidden-entity inspection.
+"""One entry replaces another through the relation tool, and the list of hidden entries.
 
-Single source of truth imported by `semantic_vector_tools.py`, `memory_db_service.py`,
-`graphrag_tools.py`, `write_gate.py`, and `server.py`.
+A `supersedes` relation hides nothing by itself. The relation tool calls `replace_entry`,
+which checks the call and marks the column `entities.superseded_by`: the mark that every
+search, the prompt hook's gate, the write gate and the reports read already. The rows of
+this type that the nightly graph job writes therefore hide nothing.
 
-Security and integrity guarantees (review 2026-12-30):
-1. `auto_memory/*` entries are NEVER hidden by a `relations.relation_type = 'supersedes'`
-   edge (neither at write time in `add_entity_relationship` nor at read time in search).
-   Operator memory files are superseded only via `reconcile_file_memories.py` frontmatter.
-2. Writer-authorization parity with `superseded_by`: an open graph relation write has
-   at most `TRUST_TOOL` (2) authority (never `TRUST_USER` = 3), and a lower-trust source
-   (`TRUST_ASSISTANT` = 1, e.g. `reasoning_lesson/*`) may never hide a higher-trust
-   entry (`TRUST_TOOL` = 2 or `TRUST_USER` = 3).
-3. Heuristic `context = 'graph_enrichment_nightly'` edges, self-loops, and edges whose
-   superseding source entity is hidden (archived, quarantined, archive-tier, or itself
-   superseded) never hide a target.
-4. `list_hidden_entities()` lists every hidden entry with the exact reason(s) it is
-   excluded from `search_nodes` and `semantic_recall`.
+`replace_entry` checks and writes in one transaction:
+- The source is an entry that the searches show. So entries that name each other can not
+  all vanish, also when two calls come at the same moment.
+- The lower rank of the caller and of the source is at least the rank of the target. The
+  ranks are those of write_gate.
+- The target never ranks as the user's own (TRUST_USER), by its column or by any type that
+  it has or had. So a memory note (`auto_memory/*`) stays protected when a write gives it
+  another type. A memory file names its replacement in its frontmatter
+  (ops/reconcile_file_memories.py). server.store_fact_versioned asks the same (`users_own`).
+- Prompts and searches with a viewer_agent that show the target show the source too. Else they
+  would show neither of the two. Nobody's right to see an entry changes here.
+The relation keeps the caller. `undo_replacement` takes the mark back, and
+`list_hidden_entities` names the caller. A different text shows the entry again as well
+(write_gate.comes_back).
+
+Gaps / not covered: the origin is what the caller says about itself, no proof. A rank is no
+owner: a caller can replace the note of another agent of the same rank, as create_entities
+lets it write over the text of that note. Whoever sees a private target, its owner or an agent
+with a grant, may lose sight of it: only 'cluster' and 'public' are compared.
 """
 
 from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 import write_gate
+from memory_paths import open_db
+from ops.recall_gate_sql import build_hook_gate_sql
+from payload_codec import decode_payload
 
-NOISY_SUPERSEDES_CONTEXT = "graph_enrichment_nightly"
-
-_ASSISTANT_PREFIXES = (
-    "reasoning_lesson",
-    "pattern_",
-    "causal_pattern",
-    "distilled_strategy",
-    "dream_",
-)
-
-# Single static SQL query for standard production schemas (all required columns present).
-_AUTHORIZED_SUPERSEDES_SQL = """
-SELECT DISTINCT r.to_entity_id
-FROM relations r
-JOIN entities src ON src.id = r.from_entity_id
-JOIN entities dst ON dst.id = r.to_entity_id
-WHERE r.relation_type = 'supersedes'
-  AND r.from_entity_id != r.to_entity_id
-  AND COALESCE(r.context, '') != ?
-  AND LOWER(COALESCE(dst.entity_type, '')) NOT LIKE 'auto_memory/%'
-  AND LOWER(COALESCE(dst.entity_type, '')) NOT LIKE 'user_%'
-  AND COALESCE(dst.trust_rank, 2) <= 2
-  AND src.archived_at IS NULL
-  AND src.superseded_by IS NULL
-  AND COALESCE(src.tier, '') NOT IN ('archive', 'quarantine')
-  AND (
-      CASE
-          WHEN LOWER(COALESCE(src.entity_type, '')) LIKE 'reasoning_lesson%'
-            OR LOWER(COALESCE(src.entity_type, '')) LIKE 'pattern_%'
-            OR LOWER(COALESCE(src.entity_type, '')) LIKE 'causal_pattern%'
-            OR LOWER(COALESCE(src.entity_type, '')) LIKE 'distilled_strategy%'
-            OR LOWER(COALESCE(src.entity_type, '')) LIKE 'dream_%'
-          THEN 1
-          WHEN COALESCE(src.trust_rank, 2) < 2 THEN COALESCE(src.trust_rank, 2)
-          ELSE 2
-      END
-  ) >= (
-      CASE
-          WHEN LOWER(COALESCE(dst.entity_type, '')) LIKE 'reasoning_lesson%'
-            OR LOWER(COALESCE(dst.entity_type, '')) LIKE 'pattern_%'
-            OR LOWER(COALESCE(dst.entity_type, '')) LIKE 'causal_pattern%'
-            OR LOWER(COALESCE(dst.entity_type, '')) LIKE 'distilled_strategy%'
-            OR LOWER(COALESCE(dst.entity_type, '')) LIKE 'dream_%'
-          THEN 1
-          ELSE COALESCE(dst.trust_rank, 2)
-      END
-  )
-"""
-
-_AUTHORIZED_SUPERSEDES_CHUNK_SQL = """
-SELECT DISTINCT r.to_entity_id
-FROM relations r
-JOIN entities src ON src.id = r.from_entity_id
-JOIN entities dst ON dst.id = r.to_entity_id
-WHERE r.relation_type = 'supersedes'
-  AND r.from_entity_id != r.to_entity_id
-  AND COALESCE(r.context, '') != ?
-  AND LOWER(COALESCE(dst.entity_type, '')) NOT LIKE 'auto_memory/%'
-  AND LOWER(COALESCE(dst.entity_type, '')) NOT LIKE 'user_%'
-  AND COALESCE(dst.trust_rank, 2) <= 2
-  AND src.archived_at IS NULL
-  AND src.superseded_by IS NULL
-  AND COALESCE(src.tier, '') NOT IN ('archive', 'quarantine')
-  AND (
-      CASE
-          WHEN LOWER(COALESCE(src.entity_type, '')) LIKE 'reasoning_lesson%'
-            OR LOWER(COALESCE(src.entity_type, '')) LIKE 'pattern_%'
-            OR LOWER(COALESCE(src.entity_type, '')) LIKE 'causal_pattern%'
-            OR LOWER(COALESCE(src.entity_type, '')) LIKE 'distilled_strategy%'
-            OR LOWER(COALESCE(src.entity_type, '')) LIKE 'dream_%'
-          THEN 1
-          WHEN COALESCE(src.trust_rank, 2) < 2 THEN COALESCE(src.trust_rank, 2)
-          ELSE 2
-      END
-  ) >= (
-      CASE
-          WHEN LOWER(COALESCE(dst.entity_type, '')) LIKE 'reasoning_lesson%'
-            OR LOWER(COALESCE(dst.entity_type, '')) LIKE 'pattern_%'
-            OR LOWER(COALESCE(dst.entity_type, '')) LIKE 'causal_pattern%'
-            OR LOWER(COALESCE(dst.entity_type, '')) LIKE 'distilled_strategy%'
-            OR LOWER(COALESCE(dst.entity_type, '')) LIKE 'dream_%'
-          THEN 1
-          ELSE COALESCE(dst.trust_rank, 2)
-      END
-  )
-  AND r.to_entity_id IN (SELECT value FROM json_each(?))
-"""
-
-_AUTHORIZED_SUPERSEDES_BY_NAME_SQL = """
-SELECT dst.name, src.id, src.name, r.context
-FROM relations r
-JOIN entities src ON src.id = r.from_entity_id
-JOIN entities dst ON dst.id = r.to_entity_id
-WHERE dst.name IN (SELECT value FROM json_each(?))
-  AND r.relation_type = 'supersedes'
-  AND r.from_entity_id != r.to_entity_id
-  AND COALESCE(r.context, '') != ?
-  AND LOWER(COALESCE(dst.entity_type, '')) NOT LIKE 'auto_memory/%'
-  AND LOWER(COALESCE(dst.entity_type, '')) NOT LIKE 'user_%'
-  AND COALESCE(dst.trust_rank, 2) <= 2
-  AND src.archived_at IS NULL
-  AND src.superseded_by IS NULL
-  AND COALESCE(src.tier, '') NOT IN ('archive', 'quarantine')
-  AND (
-      CASE
-          WHEN LOWER(COALESCE(src.entity_type, '')) LIKE 'reasoning_lesson%'
-            OR LOWER(COALESCE(src.entity_type, '')) LIKE 'pattern_%'
-            OR LOWER(COALESCE(src.entity_type, '')) LIKE 'causal_pattern%'
-            OR LOWER(COALESCE(src.entity_type, '')) LIKE 'distilled_strategy%'
-            OR LOWER(COALESCE(src.entity_type, '')) LIKE 'dream_%'
-          THEN 1
-          WHEN COALESCE(src.trust_rank, 2) < 2 THEN COALESCE(src.trust_rank, 2)
-          ELSE 2
-      END
-  ) >= (
-      CASE
-          WHEN LOWER(COALESCE(dst.entity_type, '')) LIKE 'reasoning_lesson%'
-            OR LOWER(COALESCE(dst.entity_type, '')) LIKE 'pattern_%'
-            OR LOWER(COALESCE(dst.entity_type, '')) LIKE 'causal_pattern%'
-            OR LOWER(COALESCE(dst.entity_type, '')) LIKE 'distilled_strategy%'
-            OR LOWER(COALESCE(dst.entity_type, '')) LIKE 'dream_%'
-          THEN 1
-          ELSE COALESCE(dst.trust_rank, 2)
-      END
-  )
-ORDER BY r.id DESC
-"""
-
-_FULL_ENT_COLS = frozenset(
-    {"archived_at", "superseded_by", "tier", "entity_type", "trust_rank"}
+# What the relation tool reads and writes. The memory service adds missing columns of
+# `entities` when it starts, and the graph tools of the server add those of `relations`
+# (`created_at` was in that table from the beginning).
+_COLUMNS = {
+    "entities": ("trust_rank", "superseded_by", "valid_until", "vector_indexed_at"),
+    "relations": ("weight", "is_causal", "context", "created_at"),
+}
+_USERS_OWN = (
+    "is or was the user's own entry (auto_memory/*, user_*, or written by the user). A memory "
+    "file names its replacement in its frontmatter (superseded_by)"
 )
 
 
-def is_protected_auto_memory(entity_type: str | None) -> bool:
-    """True when `entity_type` is an operator `auto_memory/*` entry."""
-    return (entity_type or "").strip().lower().startswith("auto_memory/")
+def _label(rank: int) -> str:
+    return write_gate.TRUST_LABELS.get(rank, str(rank))
 
 
-def _effective_source_rank(entity_type: str | None, stored_rank: Any) -> int:
-    inferred = write_gate.resolve_trust_rank(None, entity_type or "")
-    try:
-        rank_val = int(stored_rank) if stored_rank is not None else write_gate.TRUST_TOOL
-    except (TypeError, ValueError):
-        rank_val = write_gate.TRUST_TOOL
-    # Graph relations carry no verified user origin, so source authority caps at TRUST_TOOL (2).
-    return min(write_gate.TRUST_TOOL, rank_val, inferred)
+def _caller(origin: Any) -> tuple[dict[str, str], int]:
+    """Who calls, and the rank that write_gate gives this writer.
+
+    No entry type goes in: the type of the source would lend the caller its rank.
+    """
+    caller = write_gate.normalize_origin(origin)
+    return caller, write_gate.resolve_trust_rank(caller)
 
 
-def _effective_target_rank(entity_type: str | None, stored_rank: Any) -> int:
-    inferred = write_gate.resolve_trust_rank(None, entity_type or "")
-    try:
-        rank_val = int(stored_rank) if stored_rank is not None else write_gate.TRUST_TOOL
-    except (TypeError, ValueError):
-        rank_val = write_gate.TRUST_TOOL
-    if is_protected_auto_memory(entity_type) or (entity_type or "").strip().lower().startswith("user_"):
-        return write_gate.TRUST_USER
-    et = (entity_type or "").strip().lower()
-    if et.startswith(_ASSISTANT_PREFIXES):
-        return min(rank_val, write_gate.TRUST_ASSISTANT)
-    return max(rank_val, inferred)
+def _target_rank(cursor: Any, entity_id: int, entity_type: str, stored: int) -> int:
+    """The highest rank that an entry has by its column or by any type it ever had.
+
+    Every create and every change of an entry records a version with its type. A version
+    that cannot be read raises, and then nothing is replaced.
+    """
+    kinds = {entity_type}
+    for (blob,) in cursor.execute(
+        "SELECT compressed_data FROM memory_versions WHERE entity_id = ?", (entity_id,)
+    ):
+        payload = decode_payload(blob)
+        if isinstance(payload, dict) and payload.get("type"):
+            kinds.add(str(payload["type"]))
+    by_kind = max(write_gate.resolve_trust_rank(None, kind) for kind in kinds)
+    if by_kind == write_gate.TRUST_ASSISTANT and stored == write_gate.TRUST_TOOL:
+        # The default of the column. A lesson from before the column has it too.
+        return by_kind
+    return max(by_kind, stored)
 
 
-def _edge_authorized(
-    src_rec: dict[str, Any],
-    dst_rec: dict[str, Any],
-    context: Any,
-) -> bool:
-    if str(context or "").strip() == NOISY_SUPERSEDES_CONTEXT:
-        return False
-    if src_rec.get("archived_at") is not None:
-        return False
-    if src_rec.get("superseded_by") is not None:
-        return False
-    if (src_rec.get("tier") or "") in ("archive", "quarantine"):
-        return False
-    dst_type = str(dst_rec.get("entity_type") or "")
-    if is_protected_auto_memory(dst_type) or dst_type.strip().lower().startswith("user_"):
-        return False
-    dst_rank = _effective_target_rank(dst_type, dst_rec.get("trust_rank"))
-    if dst_rank > write_gate.TRUST_TOOL:
-        return False
-    src_rank = _effective_source_rank(
-        str(src_rec.get("entity_type") or ""), src_rec.get("trust_rank")
+def users_own(cursor: Any, entity_id: int) -> str | None:
+    """Why only the user may replace this entry, or None."""
+    row = cursor.execute(
+        "SELECT name, COALESCE(entity_type, ''), COALESCE(trust_rank, 2) FROM entities WHERE id = ?",
+        (entity_id,),
+    ).fetchone()
+    if row and _target_rank(cursor, entity_id, row[1], row[2]) == write_gate.TRUST_USER:
+        return f"'{row[0]}' {_USERS_OWN}"
+    return None
+
+
+def _older_form(cursor: Any) -> str | None:
+    """What the tables of an older store lack for the relation tool, or None."""
+    lacks = []
+    for table, columns in _COLUMNS.items():
+        there = {row[0] for row in cursor.execute("SELECT name FROM pragma_table_info(?)", (table,))}
+        lacks += [f"{table}.{column}" for column in columns if column not in there]
+    if not lacks:
+        return None
+    return (
+        f"nothing was changed: this store has an older table form without {', '.join(lacks)}. "
+        "The memory service and then the memory server add the columns when they start"
     )
-    return write_gate.write_rank_permits_update(src_rank, dst_rank)
 
 
-def authorize_supersedes_relation(
-    conn: sqlite3.Connection,
+def _shared(conn: sqlite3.Connection, entity_id: int) -> tuple[bool, bool]:
+    """(Does a search with any viewer_agent show the entry?, Does the prompt hook show it?)
+
+    The first is the rule for visibility that search_nodes (memory_db_service) and the hook
+    have in common. For the second, the query of the hook itself answers.
+    """
+    if not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'entity_visibility'"
+    ).fetchone():
+        return False, False
+    visible = conn.execute(
+        "SELECT 1 FROM entity_visibility WHERE entity_id = ? AND visibility IN ('cluster', 'public')",
+        (entity_id,),
+    ).fetchone()
+    in_prompts = conn.execute(build_hook_gate_sql(conn), (entity_id,)).fetchone()
+    return visible is not None, in_prompts is not None
+
+
+def replace_entry(
+    db_path: Path | str,
     source_id: int,
     target_id: int,
     *,
-    writer_origin: dict[str, str] | None = None,
-) -> tuple[bool, str | None, int]:
-    """Validate whether `source_id --supersedes--> target_id` may be written.
+    origin: Any = None,
+    weight: float = 1.0,
+    is_causal: bool = False,
+    context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Let the source replace the target, so that no search shows the target any more.
 
-    Enforces the same writer-authorization rule as `superseded_by` (plus hard
-    protection for `auto_memory/*` and `user_*` entries, live-source check, and
-    no self-loops). Always fails closed regardless of `ENHANCED_MEMORY_TRUST_LOCK`.
-
-    Returns `(allowed, refusal_reason, effective_writer_rank)`.
+    Returns {"relationship_id": id}, or {"error": why not} and then nothing is written.
     """
-    src_i = int(source_id)
-    dst_i = int(target_id)
-    if src_i == dst_i:
-        return False, "self-supersession is not allowed", write_gate.TRUST_ASSISTANT
-
-    cur = conn.cursor()
-    ent_cols = {c[1].lower() for c in cur.execute("PRAGMA table_xinfo(entities)").fetchall()}
-    has_tr = "trust_rank" in ent_cols
-    has_arch = "archived_at" in ent_cols
-    has_sup = "superseded_by" in ent_cols
-    has_tier = "tier" in ent_cols
-
-    def _fetch_ent(eid: int) -> dict[str, Any] | None:
-        c = cur.execute("SELECT * FROM entities WHERE id = ?", (eid,))
-        row = c.fetchone()
-        if row is None:
-            return None
-        names = [d[0].lower() for d in (c.description or ())]
-        return dict(zip(names, row))
-
-    src = _fetch_ent(src_i)
-    dst = _fetch_ent(dst_i)
-    if src is None:
-        return False, f"source entity {src_i} not found", write_gate.TRUST_ASSISTANT
-    if dst is None:
-        return False, f"target entity {dst_i} not found", write_gate.TRUST_ASSISTANT
-
-    if (has_arch and src.get("archived_at") is not None) or (
-        has_sup and src.get("superseded_by") is not None
-    ) or (has_tier and (src.get("tier") or "") in ("archive", "quarantine")):
-        return (
-            False,
-            f"source entity '{src.get('name', src_i)}' is hidden and cannot supersede a live entry",
-            write_gate.TRUST_ASSISTANT,
-        )
-
-    dst_type = str(dst.get("entity_type") or "")
-    dst_name = str(dst.get("name") or dst_i)
-    if is_protected_auto_memory(dst_type):
-        return (
-            False,
-            f"auto_memory entry '{dst_name}' cannot be hidden by a supersedes relation; "
-            "use reconcile_file_memories frontmatter superseded_by",
-            write_gate.TRUST_TOOL,
-        )
-
-    src_rank = _effective_source_rank(
-        str(src.get("entity_type") or ""), src.get("trust_rank") if has_tr else None
-    )
-    if writer_origin is not None:
-        origin_rank = write_gate.resolve_trust_rank(writer_origin, str(src.get("entity_type") or ""))
-        writer_rank = min(src_rank, origin_rank)
-    else:
-        writer_rank = src_rank
-
-    dst_rank = _effective_target_rank(dst_type, dst.get("trust_rank") if has_tr else None)
-    if dst_rank > write_gate.TRUST_TOOL or not write_gate.write_rank_permits_update(writer_rank, dst_rank):
-        inc_lbl = write_gate.TRUST_LABELS.get(writer_rank, str(writer_rank))
-        ext_lbl = write_gate.TRUST_LABELS.get(dst_rank, str(dst_rank))
-        return (
-            False,
-            f"writer rank {inc_lbl}({writer_rank}) cannot supersede '{dst_name}' "
-            f"(rank {ext_lbl}({dst_rank})) via graph relation",
-            writer_rank,
-        )
-
-    return True, None, writer_rank
-
-
-def _schema_capabilities(cur: Any) -> tuple[bool, bool, bool]:
-    """Return `(has_relations, full_schema, has_rel_context)`."""
-    has_rel = bool(
-        cur.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'relations'"
-        ).fetchone()
-    )
-    if not has_rel:
-        return False, False, False
-    rel_cols = {c[1].lower() for c in cur.execute("PRAGMA table_xinfo(relations)").fetchall()}
-    ent_cols = {c[1].lower() for c in cur.execute("PRAGMA table_xinfo(entities)").fetchall()}
-    has_ctx = "context" in rel_cols
-    full_schema = has_ctx and _FULL_ENT_COLS.issubset(ent_cols)
-    return True, full_schema, has_ctx
-
-
-def _load_entities_by_id(cur: Any, entity_ids: list[int]) -> dict[int, dict[str, Any]]:
-    out: dict[int, dict[str, Any]] = {}
-    unique = list(dict.fromkeys(int(i) for i in entity_ids))
-    for i in range(0, len(unique), 500):
-        chunk = unique[i : i + 500]
-        c = cur.execute(
-            "SELECT * FROM entities WHERE id IN (SELECT value FROM json_each(?))",
-            (json.dumps(chunk),),
-        )
-        names = [d[0].lower() for d in (c.description or ())]
-        for row in c.fetchall():
-            rec = dict(zip(names, row))
-            out[int(rec["id"])] = rec
-    return out
-
-
-def load_authorized_superseded_ids(
-    conn_or_cursor: Any,
-    candidate_ids: list[int] | None = None,
-) -> set[int]:
-    """Return entity IDs hidden by an authorized `supersedes` relation (single SQL on prod schema)."""
-    has_rel, full_schema, has_ctx = _schema_capabilities(conn_or_cursor)
-    if not has_rel:
-        return set()
-
-    if full_schema:
-        if candidate_ids is None:
-            return {
-                int(r[0])
-                for r in conn_or_cursor.execute(
-                    _AUTHORIZED_SUPERSEDES_SQL, (NOISY_SUPERSEDES_CONTEXT,)
-                ).fetchall()
-            }
-        unique_ids = list(dict.fromkeys(int(i) for i in candidate_ids))
-        if not unique_ids:
-            return set()
-        matched: set[int] = set()
-        for i in range(0, len(unique_ids), 500):
-            chunk = unique_ids[i : i + 500]
-            for r in conn_or_cursor.execute(
-                _AUTHORIZED_SUPERSEDES_CHUNK_SQL,
-                (NOISY_SUPERSEDES_CONTEXT, json.dumps(chunk)),
-            ).fetchall():
-                matched.add(int(r[0]))
-        return matched
-
-    # Schema-compat fallback for minimal test DBs missing optional columns.
-    if has_ctx:
-        edges = [
-            (int(a), int(b), ctx)
-            for a, b, ctx in conn_or_cursor.execute(
-                "SELECT from_entity_id, to_entity_id, context FROM relations "
-                "WHERE relation_type = 'supersedes' AND from_entity_id != to_entity_id"
-            ).fetchall()
-        ]
-    else:
-        edges = [
-            (int(a), int(b), None)
-            for a, b in conn_or_cursor.execute(
-                "SELECT from_entity_id, to_entity_id FROM relations "
-                "WHERE relation_type = 'supersedes' AND from_entity_id != to_entity_id"
-            ).fetchall()
-        ]
-    if not edges:
-        return set()
-    needed = {a for a, _, _ in edges} | {b for _, b, _ in edges}
-    ent_map = _load_entities_by_id(conn_or_cursor, list(needed))
-    sup: set[int] = set()
-    for a, b, ctx in edges:
-        srec, drec = ent_map.get(a), ent_map.get(b)
-        if srec is not None and drec is not None and _edge_authorized(srec, drec, ctx):
-            sup.add(b)
-    if candidate_ids is not None:
-        return sup & {int(i) for i in candidate_ids}
-    return sup
-
-
-def load_authorized_supersedes_by_name(
-    conn_or_cursor: Any,
-    names: list[str],
-) -> dict[str, tuple[int, str, str | None]]:
-    """Map target entity name -> (src_id, src_name, context) for authorized `supersedes` edges."""
-    if not names:
-        return {}
-    has_rel, full_schema, has_ctx = _schema_capabilities(conn_or_cursor)
-    if not has_rel:
-        return {}
-    unique_names = list(dict.fromkeys(names))
-    out: dict[str, tuple[int, str, str | None]] = {}
-
-    if full_schema:
-        for i in range(0, len(unique_names), 500):
-            chunk = unique_names[i : i + 500]
-            for dst_name, src_id, src_name, ctx in conn_or_cursor.execute(
-                _AUTHORIZED_SUPERSEDES_BY_NAME_SQL,
-                (json.dumps(chunk), NOISY_SUPERSEDES_CONTEXT),
-            ).fetchall():
-                out.setdefault(str(dst_name), (int(src_id), str(src_name), ctx))
-        return out
-
-    # Schema-compat fallback
-    if has_ctx:
-        rows = conn_or_cursor.execute(
-            "SELECT r.id, r.from_entity_id, r.to_entity_id, r.context "
-            "FROM relations r WHERE r.relation_type = 'supersedes' "
-            "AND r.from_entity_id != r.to_entity_id ORDER BY r.id DESC"
-        ).fetchall()
-    else:
-        rows = [
-            (rid, a, b, None)
-            for rid, a, b in conn_or_cursor.execute(
-                "SELECT r.id, r.from_entity_id, r.to_entity_id "
-                "FROM relations r WHERE r.relation_type = 'supersedes' "
-                "AND r.from_entity_id != r.to_entity_id ORDER BY r.id DESC"
-            ).fetchall()
-        ]
-    if not rows:
-        return {}
-    needed = {int(a) for _, a, _, _ in rows} | {int(b) for _, _, b, _ in rows}
-    ent_map = _load_entities_by_id(conn_or_cursor, list(needed))
-    want = set(unique_names)
-    for _, a, b, ctx in rows:
-        srec, drec = ent_map.get(int(a)), ent_map.get(int(b))
-        if (
-            srec is not None
-            and drec is not None
-            and str(drec.get("name") or "") in want
-            and _edge_authorized(srec, drec, ctx)
-        ):
-            out.setdefault(
-                str(drec["name"]),
-                (int(srec["id"]), str(srec.get("name") or srec["id"]), ctx),
+    caller, caller_rank = _caller(origin)
+    with open_db(Path(db_path), timeout=10.0) as conn:
+        cursor = conn.cursor()
+        # Check and mark under the write lock: two calls at the same moment could else
+        # each see the source of the other one before it is hidden.
+        cursor.execute("BEGIN IMMEDIATE")
+        older = _older_form(cursor)
+        if older:
+            return {"error": older}
+        found = {
+            row[0]: row[1:]
+            for row in cursor.execute(
+                "SELECT id, name, COALESCE(entity_type, ''), COALESCE(trust_rank, 2), "
+                "superseded_by, valid_until, "
+                "COALESCE(datetime(valid_until) <= datetime('now'), 0) "
+                "FROM entities WHERE id IN (?, ?)",
+                (source_id, target_id),
             )
-    return out
+        }
+        for entity_id in (source_id, target_id):
+            if entity_id not in found:
+                return {"error": f"entity {entity_id} not found"}
+        source, source_type, source_stored, _, source_until, source_expired = found[source_id]
+        target, target_type, target_stored, replaced_by, target_until, _ = found[target_id]
+        if source_id == target_id:
+            return {"error": f"self-supersession: '{target}' cannot supersede itself"}
+
+        hidden = write_gate.hidden_reason(cursor, source_id)
+        if source_expired and not hidden:
+            hidden = f"valid until {source_until}"
+        if hidden:
+            return {
+                "error": f"'{source}' is hidden itself ({hidden}), so it cannot supersede "
+                f"'{target}': no search would show either of them"
+            }
+        if replaced_by is not None:
+            return {
+                "error": f"'{target}' is already replaced, so nothing was changed "
+                f"({write_gate.hidden_reason(cursor, target_id)})"
+            }
+
+        source_rank = min(source_stored, write_gate.resolve_trust_rank(None, source_type))
+        writer_rank = min(caller_rank, source_rank)
+        target_rank = _target_rank(cursor, target_id, target_type, target_stored)
+        if target_rank == write_gate.TRUST_USER:
+            return {
+                "error": f"a relation cannot supersede '{target}': it {_USERS_OWN}"
+            }
+        if not write_gate.write_rank_permits_update(writer_rank, target_rank):
+            return {
+                "error": f"the caller '{caller['agent']}' (rank {_label(caller_rank)}) with the "
+                f"source '{source}' (rank {_label(source_rank)}) cannot supersede '{target}' "
+                f"(rank {_label(target_rank)}): the lower of the two ranks counts"
+            }
+
+        target_visible, target_in_prompts = _shared(conn, target_id)
+        source_visible, source_in_prompts = _shared(conn, source_id)
+        if target_visible and not source_visible:
+            return {
+                "error": f"'{source}' cannot supersede '{target}': every agent may see '{target}', "
+                f"but not '{source}' (private, or no visibility set), so prompts and searches with "
+                "a viewer_agent would show neither of them. If every agent may see "
+                f"'{source}' too, first call set_entity_visibility(entity_id={source_id}, "
+                "visibility='cluster')"
+            }
+        if target_in_prompts and not source_in_prompts:
+            return {
+                "error": f"'{source}' cannot supersede '{target}': prompts show '{target}', but "
+                f"never '{source}', so they would show neither of them. Prompts leave out "
+                "lessons, session entries, entries without a text, and entries of an unknown or "
+                "external writer. Store the new text as another entry, with create_entities and "
+                f"your origin, and let that one supersede '{target}'"
+            }
+
+        # One time for both rows: it tells a mark of this call from a later one.
+        now = cursor.execute("SELECT CURRENT_TIMESTAMP").fetchone()[0]
+        cursor.execute(
+            "UPDATE entities SET superseded_by = ?, valid_until = ? WHERE id = ?",
+            (source_id, now, target_id),
+        )
+        record = {
+            **(context or {}),
+            "authorized_supersedes": True,
+            "writer_rank": writer_rank,
+            "caller": caller,
+            "valid_until_before": target_until,
+        }
+        cursor.execute(
+            "INSERT INTO relations (from_entity_id, to_entity_id, relation_type, weight, "
+            "is_causal, context, created_at) VALUES (?, ?, 'supersedes', ?, ?, ?, ?)",
+            (source_id, target_id, weight, is_causal, json.dumps(record), now),
+        )
+        relationship_id = cursor.lastrowid
+        conn.commit()
+    return {"relationship_id": relationship_id}
 
 
-def load_authorized_supersedes_for_id(
-    conn_or_cursor: Any,
-    entity_id: int,
-) -> tuple[int, str, str | None] | None:
-    """Return `(src_id, src_name, context)` if `entity_id` is hidden by an authorized `supersedes` edge."""
-    row = conn_or_cursor.execute(
-        "SELECT name FROM entities WHERE id = ?", (int(entity_id),)
-    ).fetchone()
-    if not row or not row[0]:
-        return None
-    found = load_authorized_supersedes_by_name(conn_or_cursor, [str(row[0])])
-    return found.get(str(row[0]))
+def _calls(cursor: Any) -> dict[tuple[int, int], tuple[int, str, dict[str, Any]]]:
+    """(source, target) -> relation id, time and record of the call that hides the target now.
+
+    A server that still runs the code of 93a05b08 writes over the record when the same call comes
+    again. The caller and the former `valid_until` are lost then.
+    """
+    if _older_form(cursor):
+        return {}
+    lost = {"caller": write_gate.normalize_origin(None), "valid_until_before": None}
+    return {
+        (source_id, target_id): (relation_id, at, {**lost, **json.loads(context)})
+        for relation_id, source_id, target_id, at, context in cursor.execute(
+            "SELECT r.id, r.from_entity_id, r.to_entity_id, r.created_at, r.context "
+            "FROM relations r JOIN entities e ON e.id = r.to_entity_id "
+            "AND e.superseded_by = r.from_entity_id AND e.valid_until = r.created_at "
+            "WHERE r.relation_type = 'supersedes' "
+            "AND r.context LIKE '%\"authorized_supersedes\": true%' ORDER BY r.id"
+        )
+    }
+
+
+def undo_replacement(
+    db_path: Path | str, source_id: int, target_id: int, *, origin: Any = None
+) -> dict[str, Any]:
+    """Take back what `replace_entry` did, and keep the trace of both calls.
+
+    Works also when the source is hidden or gone. Returns {"relationship_id": id}, with
+    `hidden` when something else still hides the entry, or {"error": why not}.
+    """
+    caller, caller_rank = _caller(origin)
+    with open_db(Path(db_path), timeout=10.0) as conn:
+        cursor = conn.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+        older = _older_form(cursor)
+        if older:
+            return {"error": older}
+        call = _calls(cursor).get((source_id, target_id))
+        if call is None:
+            return {
+                "error": f"no supersedes relation from entity {source_id} hides entity {target_id}"
+            }
+        relationship_id, _, record = call
+        # `writer_rank` is the lower one of the caller and the source, so it can be below the
+        # caller who made the change. A record that lost its caller has only `writer_rank`.
+        made_by = max(record["writer_rank"], write_gate.resolve_trust_rank(record["caller"]))
+        if not write_gate.write_rank_permits_update(caller_rank, made_by):
+            return {
+                "error": f"the caller '{caller['agent']}' (rank {_label(caller_rank)}) cannot undo "
+                f"what a writer of rank {_label(made_by)} did"
+            }
+        cursor.execute(
+            "UPDATE entities SET superseded_by = NULL, valid_until = ?, vector_indexed_at = NULL "
+            "WHERE id = ?",
+            (record["valid_until_before"], target_id),
+        )
+        cursor.execute(
+            "UPDATE relations SET relation_type = 'superseded_before', context = ? WHERE id = ?",
+            (json.dumps({**record, "undone_by": caller}), relationship_id),
+        )
+        hidden = write_gate.hidden_reason(cursor, target_id)
+        conn.commit()
+    return {"relationship_id": relationship_id, **({"hidden": hidden} if hidden else {})}
 
 
 def list_hidden_entities(
-    db_or_conn: Path | str | sqlite3.Connection,
+    db_path: Path | str,
     *,
     limit: int = 100,
     offset: int = 0,
     reason_filter: str | None = None,
 ) -> dict[str, Any]:
-    """List hidden entities together with the exact reason(s) each is excluded from search.
+    """The hidden entries, with the reasons in the words of write_gate.hidden_reason.
 
-    Read-only. Covers archived rows, archive/quarantine tiers, direct `superseded_by`
-    (integer ID or TEXT name), expired `valid_until`, and authorized `supersedes` relations.
+    Read-only. An entry that nothing hides but whose `valid_until` has passed is listed too:
+    only the search by meaning leaves it out. `replaced_by` names the call of the relation tool, if it was one.
     """
-    owns_conn = not isinstance(db_or_conn, sqlite3.Connection)
-    if owns_conn:
-        ro_uri = f"{Path(db_or_conn).expanduser().resolve().as_uri()}?mode=ro"
-        conn = sqlite3.connect(ro_uri, uri=True, timeout=5.0)
-    else:
-        conn = db_or_conn
-    try:
-        cur = conn.cursor()
-        ent_cols = {c[1].lower() for c in cur.execute("PRAGMA table_xinfo(entities)").fetchall()}
-        if not ent_cols:
-            return {"success": True, "total_hidden": 0, "count": 0, "hidden_entities": []}
-
-        has_arch = "archived_at" in ent_cols
-        has_sup = "superseded_by" in ent_cols
-        has_vu = "valid_until" in ent_cols
-        has_tier = "tier" in ent_cols
-        has_et = "entity_type" in ent_cols
-
-        # Build authorized relation-supersedes lookup once.
-        rel_sup_ids = load_authorized_superseded_ids(cur)
-        rel_sup_names: dict[str, tuple[int, str, str | None]] = {}
-        if rel_sup_ids:
-            rel_ents = _load_entities_by_id(cur, list(rel_sup_ids))
-            rel_sup_names = load_authorized_supersedes_by_name(
-                cur, [str(e["name"]) for e in rel_ents.values() if e.get("name")]
-            )
-
-        # Resolve integer superseded_by IDs to names in one pass.
-        id_to_name = {
-            int(r[0]): str(r[1])
-            for r in cur.execute("SELECT id, name FROM entities").fetchall()
-        }
-
-        expired_ids: set[int] = set()
-        if has_vu:
-            expired_ids = {
-                int(r[0])
-                for r in cur.execute(
-                    "SELECT id FROM entities "
-                    "WHERE valid_until IS NOT NULL AND datetime(valid_until) <= datetime('now')"
-                ).fetchall()
-            }
-
-        c = cur.execute("SELECT * FROM entities ORDER BY id")
-        col_names = [d[0].lower() for d in (c.description or ())]
-        hidden: list[dict[str, Any]] = []
-        rf = (reason_filter or "").strip().lower()
-
-        for row in c.fetchall():
-            rec = dict(zip(col_names, row))
-            eid = int(rec["id"])
-            name = str(rec.get("name") or "")
-            tier = str(rec.get("tier") or "") if has_tier else ""
-            reasons: list[str] = []
-            if has_arch and rec.get("archived_at") is not None:
-                reasons.append(f"archived at {rec['archived_at']}")
-            if tier in ("archive", "quarantine"):
-                reasons.append(f"in tier '{tier}'")
-            if has_sup and rec.get("superseded_by") is not None:
-                sb = rec["superseded_by"]
-                sb_name = id_to_name.get(sb) if isinstance(sb, int) else str(sb)
-                reasons.append(f"superseded_by '{sb_name or sb}'")
-            if eid in expired_ids:
-                reasons.append(f"expired valid_until {rec.get('valid_until')}")
-            if name in rel_sup_names:
-                src_id, src_name, ctx = rel_sup_names[name]
-                ctx_suffix = f" (context={ctx})" if ctx else ""
-                reasons.append(
-                    f"superseded via relation by '{src_name}' (id={src_id}){ctx_suffix}"
+    wanted = (reason_filter or "").strip().lower()
+    start = max(0, int(offset))
+    size = max(1, min(1000, int(limit)))
+    uri = f"{Path(db_path).expanduser().resolve().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+        cursor = conn.cursor()
+        calls = _calls(cursor)
+        ended = {}  # nothing ends in a store that the memory service has not brought up to date
+        if "valid_until" in {row[1] for row in cursor.execute("PRAGMA table_info(entities)")}:
+            ended = dict(
+                cursor.execute(
+                    "SELECT id, valid_until FROM entities "
+                    "WHERE datetime(valid_until) <= datetime('now')"
                 )
-
-            if not reasons:
-                continue
-            if rf and not any(rf in r.lower() for r in reasons):
-                continue
-            hidden.append(
-                {
-                    "id": eid,
-                    "name": name,
-                    "entity_type": str(rec.get("entity_type") or "") if has_et else "",
-                    "tier": tier,
-                    "reasons": reasons,
-                }
             )
-
-        safe_off = max(0, int(offset))
-        safe_lim = max(1, min(1000, int(limit)))
-        page = hidden[safe_off : safe_off + safe_lim]
-        return {
-            "success": True,
-            "total_hidden": len(hidden),
-            "offset": safe_off,
-            "limit": safe_lim,
-            "count": len(page),
-            "hidden_entities": page,
-        }
-    finally:
-        if owns_conn:
-            conn.close()
+        entries = []
+        for entity_id, name, kind, tier, replaced_by in cursor.execute(
+            "SELECT id, name, COALESCE(entity_type, ''), COALESCE(tier, ''), superseded_by "
+            "FROM entities WHERE archived_at IS NOT NULL OR superseded_by IS NOT NULL "
+            "OR tier IN ('archive', 'quarantine') OR id IN (SELECT value FROM json_each(?)) "
+            "ORDER BY id",
+            (json.dumps(list(ended)),),
+        ).fetchall():
+            reasons = write_gate.hiding_marks(cursor, entity_id)
+            if entity_id in ended and not reasons:
+                reasons.append(
+                    f"expired valid_until {ended[entity_id]} (for the search by meaning)"
+                )
+            if wanted and not any(wanted in reason.lower() for reason in reasons):
+                continue
+            entry = {
+                "id": entity_id,
+                "name": name,
+                "entity_type": kind,
+                "tier": tier,
+                "reasons": reasons,
+            }
+            call = calls.get((replaced_by, entity_id))
+            if call:
+                entry["replaced_by"] = {"source_id": replaced_by, "at": call[1], **call[2]["caller"]}
+            entries.append(entry)
+    page = entries[start : start + size]
+    return {
+        "success": True,
+        "total_hidden": len(entries),
+        "offset": start,
+        "limit": size,
+        "count": len(page),
+        "hidden_entities": page,
+    }

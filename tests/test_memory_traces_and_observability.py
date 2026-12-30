@@ -178,11 +178,38 @@ def test_memory_traces_record_scrub_percentiles_and_span(tmp_path):
 def test_observability_report_flags_real_alerts_and_renders_cleanly(tmp_path):
     db = tmp_path / "memory.db"
     _make_minimal_db(db)
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        "INSERT INTO retrieval_utility "
+        "(session_id, entity_id, entity_name, cited, utility_score, evidence, source, evaluated_at) "
+        "VALUES ('s1', 1, 'hydra-config-rule', 1, 1.0, 'v2:matched', 'recall_gate_transcript', '2026-12-28T02:00:00+00:00')"
+    )
+    conn.commit()
+    conn.close()
     state_dir = tmp_path / "state"
     state_dir.mkdir()
+    (state_dir / "lifecycle_last.json").write_text(
+        json.dumps(
+            {
+                "counts": {"ok": 1},
+                "steps": [
+                    {
+                        "step": "forgetting",
+                        "status": "ok",
+                        "result": {"candidates": 3, "archived": 0, "dry_run": False},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
     ledger = tmp_path / "ledger.jsonl"
     ledger.write_text(
-        json.dumps({"decision": "inject", "session_id": "s1", "name": "hydra-config-rule", "ts": "2026-12-28T01:00:00Z"}) + "\n"
+        "\n".join([
+            json.dumps({"decision": "inject", "session_id": "s1", "name": "hydra-config-rule", "ts": "2026-12-28T01:00:00Z"}),
+            json.dumps({"decision": "inject", "session_id": "s1", "name": "other-rule", "ts": "2026-12-28T01:01:00Z"}),
+            json.dumps({"decision": "inject", "session_id": "s2", "name": "third-rule", "ts": "2026-12-28T01:02:00Z"}),
+        ]) + "\n"
     )
     shadow = tmp_path / "recall_shadow.jsonl"
     shadow.write_text(

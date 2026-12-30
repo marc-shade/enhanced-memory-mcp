@@ -190,6 +190,54 @@ def test_every_mark_has_an_audit_line_whose_statement_undoes_it(env):
     assert col(db, b) is None and col(db, b, "valid_until") is None and col(db, b, "vector_indexed_at") is None
 
 
+def test_no_other_writer_hides_the_earlier_lesson_between_the_look_and_the_mark(env, monkeypatch):
+    """Else each of the two lessons hides the other one, and no search shows the text."""
+    db, state = env
+    a = add(db, "a")
+    ld.run(db, sims({}), state, apply=True)  # so that the next run writes nothing before the mark
+    b = add(db, "b")
+    connect, other_writer = sqlite3.connect, []
+
+    class Overtaken(sqlite3.Connection):
+        def execute(self, statement, *params):
+            if statement.startswith("UPDATE entities SET superseded_by") and not other_writer:
+                other = connect(db, timeout=0)
+                try:
+                    other.execute("UPDATE entities SET superseded_by = ? WHERE id = ?", (b, a))
+                    other.commit()
+                    other_writer.append("wrote")
+                except sqlite3.OperationalError as exc:
+                    other_writer.append(str(exc))
+                finally:
+                    other.close()
+            return super().execute(statement, *params)
+
+    monkeypatch.setattr(sqlite3, "connect", lambda *x, **k: connect(*x, **{**k, "factory": Overtaken}))
+    assert ld.run(db, sims({(a, b): 0.95}), state, apply=True)["absorbed"] == 1
+    assert other_writer == ["database is locked"]
+    assert (col(db, a), col(db, b)) == (None, a)
+
+
+def test_no_writer_waits_for_qdrant_and_a_lesson_hidden_meanwhile_is_left_alone(env):
+    db, state = env
+    a, b, c, d = (add(db, name) for name in "abcd")
+    table = sims({(a, b): 0.95, (c, d): 0.95})
+
+    def while_qdrant_answers(eid, min_sim, top_k):
+        other = sqlite3.connect(db, timeout=0)  # refused at once when the sweep holds the lock
+        if eid == d:
+            other.execute("UPDATE entities SET superseded_by = 'by hand' WHERE id IN (?, ?)", (a, d))
+            other.commit()
+        else:
+            other.execute("BEGIN IMMEDIATE")
+        other.close()
+        return table(eid, min_sim, top_k)
+
+    res = ld.run(db, while_qdrant_answers, state, apply=True)
+    assert (res["checked"], res["absorbed"], res["unique"]) == (2, 0, 2)  # b and c
+    assert [col(db, eid) for eid in (a, b, c, d)] == ["by hand", None, None, "by hand"]
+
+
 def test_a_bad_threshold_in_the_environment_is_refused(monkeypatch):
     monkeypatch.setenv("MEMORY_LESSON_DEDUP_MIN_SIM", "0.2")
     with pytest.raises(ld.DedupError):

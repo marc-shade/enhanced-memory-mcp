@@ -639,10 +639,12 @@ class MemoryDatabase:
 
                     # Check if entity exists
                     cursor.execute(
-                        "SELECT id, checksum, COALESCE(trust_rank, 2) FROM entities WHERE name = ?",
+                        "SELECT id, checksum, COALESCE(trust_rank, 2), COALESCE(entity_type, '') "
+                        "FROM entities WHERE name = ?",
                         (name,),
                     )
                     existing = cursor.fetchone()
+                    shown_again = None
 
                     # Write gate: only for a NEW entity of an auto-generated
                     # type family. An absorbed write stores nothing; the
@@ -703,7 +705,13 @@ class MemoryDatabase:
                             )
                             continue
 
-                        effective_trust = max(existing_trust, incoming_trust)
+                        effective_trust = max(
+                            write_gate.rank_to_keep(existing_trust, existing[3]),
+                            incoming_trust,
+                        )
+                        shown_again = write_gate.comes_back(
+                            cursor, existing[0], observations
+                        )
                         # Update existing entity
                         cursor.execute(
                             """
@@ -832,14 +840,19 @@ class MemoryDatabase:
                         )
                         existing_texts.append(obs)
 
-                    results["results"].append(
-                        {
-                            "name": name,
-                            "id": entity_id,
-                            "trust_rank": effective_trust,
-                            "compression_ratio": f"{compression_ratio:.2%}",
-                        }
-                    )
+                    stored = {
+                        "name": name,
+                        "id": entity_id,
+                        "trust_rank": effective_trust,
+                        "compression_ratio": f"{compression_ratio:.2%}",
+                    }
+                    if shown_again:
+                        write_gate.show_again(cursor, entity_id)
+                        stored["shown_again"] = shown_again
+                    hidden = write_gate.hidden_reason(cursor, entity_id)
+                    if hidden:
+                        stored["hidden"] = hidden
+                    results["results"].append(stored)
 
                 except Exception as e:
                     logger.error(f"Failed to create entity: {e}")
@@ -1050,20 +1063,6 @@ class MemoryDatabase:
             has_viewer = bool(viewer_agent)
             full_cols = bool(self._has_archived_at and self._has_superseded_by)
 
-            # Single shared helper (one static SQL on standard schemas) enforcing
-            # writer-rank authorization, auto_memory immunity, and nightly-edge exclusion.
-            import supersession_filter
-
-            curated_sup_ids = supersession_filter.load_authorized_superseded_ids(cursor)
-            fetch_limit = limit + len(curated_sup_ids)
-
-            def _drop_curated_superseded(
-                raw_rows: List[Tuple[Any, ...]],
-            ) -> List[Tuple[Any, ...]]:
-                if not curated_sup_ids or not raw_rows:
-                    return raw_rows[:limit]
-                return [rr for rr in raw_rows if rr[0] not in curated_sup_ids][:limit]
-
             def _legacy_filter(
                 raw_rows: List[Tuple[Any, ...]],
             ) -> List[Tuple[Any, ...]]:
@@ -1111,7 +1110,7 @@ class MemoryDatabase:
                     "q": fts_q,
                     "scope": scope,
                     "viewer": viewer_agent,
-                    "limit": fetch_limit,
+                    "limit": limit,
                 }
                 if full_cols:
                     if has_scope and has_viewer:
@@ -1309,7 +1308,7 @@ class MemoryDatabase:
                         """,
                         (fts_q,),
                     ).fetchall()
-                return _legacy_filter(raw)[:fetch_limit]
+                return _legacy_filter(raw)[:limit]
 
             def _run_exact() -> Optional[Tuple[Any, ...]]:
                 params = {"q": query, "scope": scope, "viewer": viewer_agent}
@@ -1450,7 +1449,7 @@ class MemoryDatabase:
                     "like_q": like_q,
                     "scope": scope,
                     "viewer": viewer_agent,
-                    "limit": fetch_limit,
+                    "limit": limit,
                 }
                 if full_cols:
                     if has_scope and has_viewer:
@@ -1594,7 +1593,7 @@ class MemoryDatabase:
                         """,
                         (like_q, like_q),
                     ).fetchall()
-                return _legacy_filter(raw)[:fetch_limit]
+                return _legacy_filter(raw)[:limit]
 
             # Phase 0 spine repair (2026-07-02): search observation TEXT via
             # FTS5, not just entity name/type. Before this, a query matching
@@ -1603,6 +1602,7 @@ class MemoryDatabase:
             # rank first (bm25), then legacy name/type matches. Falls back to
             # name/type-only when the FTS table is absent (older DB) or the
             # query breaks FTS syntax (quotes strip most operator issues).
+            cursor.execute("BEGIN")
             if not hasattr(self, "_has_obs_fts"):
                 self._has_obs_fts = bool(
                     cursor.execute(
@@ -1661,9 +1661,9 @@ class MemoryDatabase:
                     # to use function bm25 in the requested context", verified
                     # live); the FTS `rank` auxiliary column aggregated in a
                     # subquery is the working form.
-                    rows = _drop_curated_superseded(_run_fts(fts_query))
+                    rows = _run_fts(fts_query)
                     if not rows and fallback_query:
-                        rows = _drop_curated_superseded(_run_fts(fallback_query))
+                        rows = _run_fts(fallback_query)
                         if rows:
                             match_note = (
                                 "any-term (no single observation held every term)"
@@ -1675,16 +1675,14 @@ class MemoryDatabase:
             # An exact entity name is also a lookup key. Observation matches
             # can fill the page, including mentions of that key in other rows.
             exact = _run_exact()
-            if exact is not None and exact[0] not in curated_sup_ids:
+            if exact is not None:
                 # Preserve the FTS rank when the exact row also matched by text.
                 exact_match = next((row for row in rows if row[0] == exact[0]), exact)
                 rows = [exact_match] + [row for row in rows if row[0] != exact[0]]
 
             seen_ids = {r[0] for r in rows}
             if len(rows) < limit:
-                rows.extend(
-                    r for r in _drop_curated_superseded(_run_like()) if r[0] not in seen_ids
-                )
+                rows.extend(r for r in _run_like() if r[0] not in seen_ids)
             rows = rows[:limit]
 
             results = []
@@ -1702,8 +1700,16 @@ class MemoryDatabase:
                     _rank,
                 ) = row
 
-                # Decompress entity data
-                entity_data = self._decompress_data(compressed_data)
+                # Notes imported from another node have their text only in the
+                # observations table. The packed text wins where there is one.
+                if compressed_data:
+                    entity_data = self._decompress_data(compressed_data)
+                else:
+                    cursor.execute(
+                        "SELECT content FROM observations WHERE entity_id = ? ORDER BY id",
+                        (entity_id,),
+                    )
+                    entity_data = {"observations": [r[0] for r in cursor.fetchall()]}
 
                 results.append(
                     {
@@ -1734,6 +1740,8 @@ class MemoryDatabase:
                     }
                 )
 
+            conn.commit()  # ends the snapshot; a write cannot start from an old one
+
             if count_access:
                 for entity in results:
                     cursor.execute(
@@ -1749,17 +1757,18 @@ class MemoryDatabase:
             # Append-only retrieval telemetry. Swallowed: telemetry must never
             # break a retrieval. Records both session_id and session_id_source
             # ('chat', 'connection', 'none') so connection UUIDs never mask missing chat IDs.
+            # This service is shared by all chats: it logs the id the caller sent, or
+            # 'unknown'/'none', and never looks for one in its own environment.
             try:
-                from ops.retrieval_log import log_retrieval, resolve_session_identity
+                from ops.retrieval_log import log_retrieval
 
-                eff_sid, eff_src = resolve_session_identity(session_id, session_id_source)
                 log_retrieval(
-                    eff_sid,
+                    session_id,
                     query,
                     [r["id"] for r in results],
                     source="search_nodes",
                     db_path=str(self.db_path),
-                    session_id_source=eff_src,
+                    session_id_source=session_id_source,
                 )
             except Exception as exc:
                 logger.debug("search_nodes telemetry skipped (%s)", type(exc).__name__)

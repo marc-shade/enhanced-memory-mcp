@@ -68,6 +68,9 @@ os.environ["MEMORY_DIR"] = str(_SESSION_MEMORY_DIR)
 os.environ["MEMORY_DB_PATH"] = str(_SESSION_MEMORY_DIR / "memory.db")
 # Keep local_semantic_recall and its users away from a live local Qdrant store (localhost:6333).
 os.environ["MEMORY_QDRANT_URL"] = "http://127.0.0.1:1"
+# Started from a chat, the suite inherits that chat's id, and ops/retrieval_log.py reads it
+# when no HTTP transport is set. A test that needs an id sets its own.
+os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
 
 
 def pytest_configure(config):

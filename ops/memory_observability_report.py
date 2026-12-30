@@ -8,7 +8,10 @@ rollback-journal databases are opened via SQLite URI `mode=ro`):
   1. enhanced-memory-mcp SQLite store (`entities`, `forgetting_curves`, `retrieval_log`,
      `retrieval_utility`, `entity_q_utility`, `goal_outcomes`, optional `memory_traces`)
   2. Proactive recall gate ledger (`$RECALL_GATE_STATE/ledger.jsonl`) and
-     matched-population citation coverage against `retrieval_utility`
+     matched-population citation coverage against `retrieval_utility`. Of the marks that
+     `ops/citation_feedback.py` made, only those of its present rule count; older ones are
+     printed as not counted. The result of its last run comes from the learner's
+     `shadow_status.json`. A mark is no proof that a note was used (see that program).
   3. Recall shadow traces (`$RECALL_SHADOW_STATE/recall_shadow.jsonl`)
   4. Neural memory Layers 1-3 (`$EM_NEURAL_STATE_DIR` or `$EM_STATE_DIR/neural_controller`)
   5. Live `MEMORY.md` corpus (normalized Markdown link parsing, line/byte caps, orphans)
@@ -53,6 +56,9 @@ from typing import Any, Iterator
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from memory_paths import get_db_path  # noqa: E402
+from ops.citation_feedback import MARK_PREFIX  # noqa: E402
+from ops.memory_compounding_report import MARK_MEANS  # noqa: E402
+from ops.shadow_health import shadow_health_alerts  # noqa: E402
 
 logger = logging.getLogger("enhanced-memory.observability")
 
@@ -577,6 +583,77 @@ def _inspect_memory_traces_24h(conn: sqlite3.Connection) -> dict[str, Any]:
     }
 
 
+def _marked_pairs(conn: sqlite3.Connection) -> set[tuple[str, int]]:
+    """(session, note) of each mark that says cited and was made with the present rule of the scorer."""
+    if not _has_table(conn, "retrieval_utility") or not {
+        "session_id", "entity_id", "cited", "evidence"
+    }.issubset(_table_columns(conn, "retrieval_utility")):
+        return set()
+    return {
+        (str(sid), eid)
+        for sid, eid in conn.execute(
+            "SELECT session_id, entity_id FROM retrieval_utility "
+            "WHERE cited = 1 AND entity_id IS NOT NULL AND substr(evidence, 1, ?) = ?",
+            (len(MARK_PREFIX), MARK_PREFIX),
+        )
+    }
+
+
+def _read_last_scorer_run(nc_dir: Path) -> dict[str, Any]:
+    """The result of the last run of ops/citation_feedback.py, as the learner stored it. Counts and rates only."""
+    try:
+        doc = json.loads((nc_dir / "shadow_status.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"status": "missing", "reason": "the learner has written no status file"}
+    except (OSError, ValueError) as exc:
+        return {"status": "unreadable", "reason": f"status file of the learner: {type(exc).__name__}"}
+    run = doc.get("citation_feedback") if isinstance(doc, dict) else None
+    if not isinstance(run, dict):
+        return {"status": "missing", "reason": "the learner has stored no result of the scorer"}
+    ts = _parse_iso(run.get("ts"))
+    return {
+        "status": "ok",
+        "ts": ts.isoformat(timespec="seconds") if ts is not None else None,
+        "evaluated": _strict_nonneg_int(run.get("evaluated")),
+        "cited_rows": _strict_nonneg_int(run.get("cited")),
+        "citation_rate": _strict_float(run.get("citation_rate")),
+        "chance_rate": _strict_float(run.get("chance_rate")),
+        "told_apart": _strict_bool(run.get("told_apart")),
+        "marks_held_back": _strict_nonneg_int(run.get("marks_held_back")),
+    }
+
+
+def _why_no_marks(run: dict[str, Any]) -> str:
+    if run["status"] != "ok":
+        return f"{run['reason']}; its next run scores the injections"
+    if run["marks_held_back"]:
+        return (
+            f"the last run of the scorer held all {run['marks_held_back']} back, because they were not "
+            "told apart from marks on notes that the gate never named"
+        )
+    if not run["evaluated"]:
+        return "the last run of the scorer found no injection that it could score"
+    return "the marks of the last run of the scorer are not in the store"
+
+
+def _add_last_scorer_run(ret_util: dict[str, Any], run: dict[str, Any]) -> None:
+    """Put the scorer's last result beside the marks in the store, and say why there are no marks or no rate."""
+    ret_util["mark_means"] = MARK_MEANS
+    ret_util["last_scorer_run"] = run
+    if ret_util["status"] == "empty":
+        ret_util["reason"] = f"no marks: {_why_no_marks(run)}"
+    if ret_util["status"] != "ok":
+        return
+    # Without all marks of a run the store holds a one-sided part of them (measured: 31 of 150 cited, where
+    # the scorer called 237 of 591 cited).
+    if ret_util["older_marks_not_counted"]:
+        ret_util["no_rate_because"] = "an older mark keeps its place when the new one has a lower score"
+    elif (run.get("evaluated") or 0) > ret_util["total_rows"]:
+        ret_util["no_rate_because"] = f"the last run of the scorer scored {run['evaluated']} injections"
+    if ret_util.get("no_rate_because"):
+        ret_util["citation_rate"] = ret_util["mean_utility_score"] = None
+
+
 def _inspect_sqlite_store(
     db_path: Path,
     *,
@@ -796,6 +873,7 @@ def _inspect_sqlite_store(
                     has_src = "source" in rl_cols
                     has_query = "query" in rl_cols
                     has_ret_at = "retrieved_at" in rl_cols
+                    marked_pairs = _marked_pairs(conn)
                     cutoff_7d_dt = (
                         _now_utc() - timedelta(days=RECENT_WINDOW_DAYS)
                         if has_ret_at
@@ -815,6 +893,7 @@ def _inspect_sqlite_store(
                             "cited": 0,
                             "cited_gate": 0,
                             "cited_search": 0,
+                            "older_marks": 0,
                         }
 
                     all_b = _new_bucket()
@@ -830,6 +909,7 @@ def _inspect_sqlite_store(
                     p_q = rl_idx.get("query")
                     p_c = rl_idx.get("cited")
                     p_src = rl_idx.get("source")
+                    p_eid = rl_idx.get("entity_id")
                     p_ts = rl_idx.get("retrieved_at")
 
                     for row in cur_rl:
@@ -854,6 +934,12 @@ def _inspect_sqlite_store(
                         )
                         is_gate = has_src and src_raw == "recall_gate"
                         is_search = (not is_can) and (not is_gate)
+                        # The mark on a gate row is a copy; the rule that made it stands in retrieval_utility.
+                        is_older_mark = (
+                            is_gate
+                            and c_flag
+                            and (p_eid is None or (sid_val, row[p_eid]) not in marked_pairs)
+                        )
 
                         # Only explicit/chat session IDs count as known for transcript attribution.
                         # FastMCP transport UUIDs (`session_id_source='connection'`) do NOT match
@@ -884,7 +970,9 @@ def _inspect_sqlite_store(
                             b[sid_kind] += 1
                             if is_search and sid_kind == "chat":
                                 b["search_chat"] += 1
-                            if c_flag:
+                            if is_older_mark:
+                                b["older_marks"] += 1
+                            elif c_flag:
                                 b["cited"] += 1
                                 if is_gate:
                                     b["cited_gate"] += 1
@@ -906,6 +994,7 @@ def _inspect_sqlite_store(
                                 "cited_rows": 0 if has_cited else None,
                                 "cited_search_rows": 0 if (has_cited and has_src) else None,
                                 "cited_recall_gate_rows": 0 if (has_cited and has_src) else None,
+                                "older_marks_not_counted": 0,
                             }
                         non_chat = tot - b["chat"]
                         s_tot = b["search"]
@@ -929,6 +1018,7 @@ def _inspect_sqlite_store(
                             "cited_rows": b["cited"] if has_cited else None,
                             "cited_search_rows": b["cited_search"] if (has_cited and has_src) else None,
                             "cited_recall_gate_rows": b["cited_gate"] if (has_cited and has_src) else None,
+                            "older_marks_not_counted": b["older_marks"],
                         }
 
                     all_s = _bucket_summary(all_b)
@@ -952,6 +1042,7 @@ def _inspect_sqlite_store(
                         "cited_rows": all_s["cited_rows"],
                         "cited_search_rows": all_s["cited_search_rows"],
                         "cited_recall_gate_rows": all_s["cited_recall_gate_rows"],
+                        "older_marks_not_counted": all_s["older_marks_not_counted"],
                         "by_source": dict(by_src),
                         "recent_7d": recent_7d_rl,
                     }
@@ -979,6 +1070,7 @@ def _inspect_sqlite_store(
                     ret_util = {
                         "status": "empty",
                         "total_rows": 0,
+                        "older_marks_not_counted": 0,
                         "cited_rows": 0,
                         "citation_rate": None,
                         "mean_utility_score": None,
@@ -1003,38 +1095,36 @@ def _inspect_sqlite_store(
                             "retrieval_utility lacks source attribution columns; coverage unavailable"
                         )
 
-                    u_cited = (
-                        int(conn.execute("SELECT COUNT(*) FROM retrieval_utility WHERE cited = 1").fetchone()[0])
-                        if "cited" in ru_cols
-                        else None
-                    )
-                    u_avg = (
-                        conn.execute("SELECT AVG(utility_score) FROM retrieval_utility").fetchone()[0]
-                        if "utility_score" in ru_cols
-                        else None
-                    )
-                    u_latest_raw = (
-                        conn.execute("SELECT MAX(evaluated_at) FROM retrieval_utility").fetchone()[0]
-                        if "evaluated_at" in ru_cols
-                        else None
-                    )
+                    # Only marks of the scorer's present rule count. A row without the prefix, or a table
+                    # without the column, does not show that rule.
+                    rule = (len(MARK_PREFIX), MARK_PREFIX)
+                    u_new = u_cited = 0
+                    u_avg = u_latest_raw = None
+                    if {"evidence", "cited", "utility_score", "evaluated_at"}.issubset(ru_cols):
+                        u_new, u_cited, u_avg, u_latest_raw = conn.execute(
+                            "SELECT COUNT(*), COALESCE(SUM(cited = 1), 0), AVG(utility_score), MAX(evaluated_at) "
+                            "FROM retrieval_utility WHERE substr(evidence, 1, ?) = ?",
+                            rule,
+                        ).fetchone()
                     u_latest_dt = _parse_iso(u_latest_raw)
                     u_latest = u_latest_dt.isoformat() if u_latest_dt is not None else None
                     u_by_src: dict[str, dict[str, int]] = {}
-                    if {"source", "cited"}.issubset(ru_cols):
+                    if {"source", "cited", "evidence"}.issubset(ru_cols):
                         for r in conn.execute(
                             "SELECT source, COUNT(*), SUM(CASE WHEN cited=1 THEN 1 ELSE 0 END) "
-                            "FROM retrieval_utility GROUP BY source"
+                            "FROM retrieval_utility WHERE substr(evidence, 1, ?) = ? GROUP BY source",
+                            rule,
                         ):
                             src_key = _safe_identifier(r[0], fallback="<other>") or "<other>"
                             bucket = u_by_src.setdefault(src_key, {"rows": 0, "cited": 0})
                             bucket["rows"] += int(r[1])
                             bucket["cited"] += int(r[2] or 0)
                     ret_util = {
-                        "status": "ok",
-                        "total_rows": u_all,
+                        "status": "ok" if u_new else "empty",
+                        "total_rows": u_new,
+                        "older_marks_not_counted": u_all - u_new,
                         "cited_rows": u_cited,
-                        "citation_rate": round(u_cited / u_all, 4) if u_cited is not None else None,
+                        "citation_rate": round(u_cited / u_new, 4) if u_new else None,
                         "mean_utility_score": round(float(u_avg), 4) if _strict_float(u_avg) is not None else None,
                         "latest_evaluated_at": u_latest,
                         "by_source": u_by_src,
@@ -2381,6 +2471,10 @@ def build_observability_report(
         inngest_audit_path=inngest_audit_p,
         lifecycle_job=ops_jobs.get("lifecycle"),
     )
+    ret_util = em_sec["retrieval_utility"]
+    _add_last_scorer_run(ret_util, _read_last_scorer_run(nc_dir))
+    if ret_util["status"] == "empty" and not ret_util["older_marks_not_counted"]:
+        util_reason = ret_util["reason"]
     rg_sec, injected_pairs, recent_30d_pairs = _inspect_recall_gate_with_window(rg_p)
     coverage_sec = _compute_citation_coverage(
         injected_pairs,
@@ -2402,6 +2496,7 @@ def build_observability_report(
         "evals": _inspect_evals(r_root, w_tmp, layer3_out_dir=l3_out),
     }
     rep["alerts"] = compute_alerts(rep)
+    rep["alerts"] += shadow_health_alerts(rs_p, rg_p)
     return rep
 
 
@@ -2440,6 +2535,8 @@ def render_report(rep: dict[str, Any]) -> str:
                 cited_str += (
                     f" (search={rl['cited_search_rows']}, recall_gate={rl['cited_recall_gate_rows']})"
                 )
+            if rl.get("older_marks_not_counted"):
+                cited_str += f" older_marks_not_counted={rl['older_marks_not_counted']}"
             lines.append(
                 f"  retrieval_log (ok): total={rl['total_rows']} real={rl['real_rows']} "
                 f"canary={rl['canary_rows']} ({_fmt_pct(rl['canary_pct'], already_pct=True)}) "
@@ -2463,12 +2560,32 @@ def render_report(rep: dict[str, Any]) -> str:
 
         ru = em["retrieval_utility"]
         if ru.get("status") == "ok":
+            ru_rate = (
+                f"(no rate: {ru['no_rate_because']})"
+                if ru.get("no_rate_because")
+                else f"({_fmt_pct(ru['citation_rate'])}) mean_score={ru['mean_utility_score']}"
+            )
             lines.append(
-                f"  retrieval_utility (ok): scored={ru['total_rows']} cited={ru['cited_rows']} "
-                f"citation_rate={_fmt_pct(ru['citation_rate'])} mean_utility={ru['mean_utility_score']}"
+                f"  retrieval_utility (ok): marks={ru['total_rows']} "
+                f"answer_on_subject_of_note={ru['cited_rows']} {ru_rate}"
             )
         else:
             lines.append(f"  retrieval_utility ({ru.get('status')}): {ru.get('reason')}")
+        lines.append(f"    'cited' and a mark say: {ru['mark_means']}")
+        if ru.get("older_marks_not_counted"):
+            lines.append(
+                f"    older marks, not counted: {ru['older_marks_not_counted']} (not made with the present rule; "
+                "ops/take_back_marks.py removes them)"
+            )
+        run = ru["last_scorer_run"]
+        if run["status"] == "ok":
+            lines.append(
+                f"    last run of the scorer ({run['ts']}): answer_on_subject_of_note={run['cited_rows']}/{run['evaluated']} "
+                f"({_fmt_pct(run['citation_rate'])}) chance_rate={_fmt_pct(run['chance_rate'])} (notes that the gate "
+                f"never named) told_apart={run['told_apart']} marks_held_back={run['marks_held_back']}"
+            )
+        else:
+            lines.append(f"    last run of the scorer ({run['status']}): {run['reason']}")
 
         qu = em["memrl_q_utility"]
         if qu.get("status") == "ok":
@@ -2531,6 +2648,8 @@ def render_report(rep: dict[str, Any]) -> str:
                 f"{cc_r.get('matched_scored_pairs')}/{cc_r.get('distinct_injected_pairs')} "
                 f"({_fmt_pct(cc_r.get('coverage_rate'))})"
             )
+        if em.get("retrieval_utility", {}).get("older_marks_not_counted"):
+            cc_line += " (older marks included)"
         lines.append(cc_line)
     else:
         lines.append(f"  citation_coverage ({cc.get('status')}): {cc.get('reason')}")

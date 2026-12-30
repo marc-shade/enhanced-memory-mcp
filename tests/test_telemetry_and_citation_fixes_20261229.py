@@ -139,7 +139,7 @@ def test_connection_ids_and_recall_gate_backfill_never_mask_search_alert(
         entity_name="reference-kestrel-pin",
         cited=True,
         utility_score=1.0,
-        evidence="exact",
+        evidence=cf.MARK_PREFIX + "exact",
         source="recall_gate_transcript",
         db_path=str(db_path),
         retrieved_at=recent_ts,
@@ -160,6 +160,11 @@ def test_connection_ids_and_recall_gate_backfill_never_mask_search_alert(
             "(session_id, session_id_source, query, entity_id, rank, source, retrieved_at, cited) "
             "VALUES (?, 'chat', '', ?, 0, 'recall_gate', ?, 1)",
             (f"chat-rg-{i}", eid, recent_ts),
+        )
+        conn.execute(  # the mark itself: the report counts only marks of the scorer's present rule
+            "INSERT INTO retrieval_utility (session_id, entity_id, cited, evidence, source, evaluated_at) "
+            "VALUES (?, ?, 1, ?, 'recall_gate_transcript', ?)",
+            (f"chat-rg-{i}", eid, cf.MARK_PREFIX + "exact", recent_ts),
         )
     conn.commit()
     conn.close()
@@ -410,8 +415,10 @@ def test_make_lexical_path_forwards_session_id_only_when_supported() -> None:
 
 
 def test_citation_feedback_streams_past_huge_non_assistant_lines_and_closes_retrieval_log(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch
 ) -> None:
+    # One pair is too few to be told apart from chance; that check has its own tests.
+    monkeypatch.setattr(cf, "told_apart", lambda *_counts: True)
     db_path = tmp_path / "memory.db"
     eid = _make_minimal_db(db_path)
 

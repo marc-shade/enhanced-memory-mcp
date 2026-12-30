@@ -28,6 +28,7 @@ from neural_controller.shadow_daemon import (  # noqa: E402
     compute_prospective_status,
     run_cycle,
 )
+from ops import citation_feedback as cf  # noqa: E402
 from ops import retrieval_log as rl  # noqa: E402
 
 
@@ -73,7 +74,9 @@ def _make_db(db_path: Path) -> None:
     rl.init_schema(str(db_path))
 
 
-def test_bootstrap_then_strict_prospective_scoring_and_online_owm_updates(tmp_path):
+def test_bootstrap_then_strict_prospective_scoring_and_online_owm_updates(tmp_path, monkeypatch):
+    # One pair is too few to be told apart from chance; that check has its own tests.
+    monkeypatch.setattr(cf, "told_apart", lambda *_counts: True)
     state_dir = tmp_path / "neural_state"
     shadow_log = tmp_path / "recall_shadow.jsonl"
     db_path = tmp_path / "memory.db"
@@ -392,7 +395,9 @@ def test_partial_line_log_rotation_kill_switch_dry_run_and_lock(tmp_path):
     assert r_off["skipped"] == "kill_switch"
 
 
-def test_utility_row_flipping_from_uncited_to_cited_triggers_exact_single_update(tmp_path):
+def test_utility_row_flipping_from_uncited_to_cited_triggers_exact_single_update(tmp_path, monkeypatch):
+    # One pair is too few to be told apart from chance; that check has its own tests.
+    monkeypatch.setattr(cf, "told_apart", lambda *_counts: True)
     state_dir = tmp_path / "state"
     shadow_log = tmp_path / "recall_shadow.jsonl"
     db_path = tmp_path / "memory.db"
@@ -679,7 +684,7 @@ def test_crash_eval_boundary_truncation_future_citation_rejection_and_missing_v1
     p1 = _make_shadow_line(
         prompt="New prompt 1 thunderbolt",
         prompt_sha="cd34ef56ab12cd34",
-        session_id="sess-1",
+        session_id="sess-new",
         ts="2026-12-19T19:00:00Z",
         cands=[{"entity_id": 101, "name": "reference-thunderbolt-bridge", "rank": 0, "cosine": 0.62, "incumbent": True, "text": "tb", "p_useful": 0.82}],
     )
@@ -722,6 +727,41 @@ def test_crash_eval_boundary_truncation_future_citation_rejection_and_missing_v1
     NeuralMemoryController(bow_dim=16, ctx_dim=16, hidden_dim=24).save(orphan_dir)
     with pytest.raises(RuntimeError, match="without recoverable cursor state"):
         _load_recoverable_state(orphan_dir)
+
+
+def test_rows_of_hook_tests_are_neither_scored_nor_trained_on(tmp_path):
+    """The live log holds rows of the sessions sess-1, sess-2 and t, which hook tests wrote."""
+    state_dir, shadow_log, db_path = tmp_path / "state", tmp_path / "recall_shadow.jsonl", tmp_path / "memory.db"
+    _make_db(db_path)
+
+    def rows(ts: str, *sessions: str) -> None:
+        with shadow_log.open("a", encoding="utf-8") as fh:
+            for i, sid in enumerate(sessions):
+                cand = {"entity_id": 101, "name": "reference-thunderbolt-bridge", "rank": 0, "cosine": 0.62,
+                        "incumbent": True, "text": "tb", "p_useful": 0.85}  # fmt: skip
+                fh.write(_make_shadow_line(prompt=f"Thunderbolt {ts} {i}", prompt_sha=f"{ts}-{i}", session_id=sid, ts=ts, cands=[cand]) + "\n")
+
+    def cycle() -> dict:
+        cfg = {"bow_dim": 16, "ctx_dim": 16, "hidden_dim": 24, "bootstrap_epochs": 1}
+        return run_cycle(state_dir=state_dir, shadow_log=shadow_log, db_path=db_path, skip_citation_feedback=True, cfg=cfg)
+
+    test_sessions = ("sess-1", "sess-2", "t")
+    rows("2026-12-19T18:00:00Z", *test_sessions)
+    assert cycle()["bootstrap_prompts"] == 0  # nothing to learn from
+    rows("2026-12-19T18:10:00Z", "a-chat")
+    first = cycle()
+    assert (first["prospective_prompts_scored"], first["test_rows_skipped"]) == (1, 0)
+
+    rows("2026-12-19T19:00:00Z", *test_sessions, "a-chat")
+    # A mark for a test session must not find its row in the log either.
+    for sid in test_sessions:
+        rl.record_utility(sid, 101, entity_name="reference-thunderbolt-bridge", cited=True, utility_score=1.0,
+                          evidence=cf.MARK_PREFIX + "x", source="recall_gate_transcript", db_path=str(db_path))  # fmt: skip
+    second = cycle()
+    assert (second["test_rows_skipped"], second["prospective_prompts_scored"]) == (3, 1)
+    assert (second["online_teacher_candidates"], second["online_citation_matched"], second["online_citation_unmatched"]) == (1, 0, 3)
+    scored = [json.loads(x)["session_id"] for x in (state_dir / "shadow_eval.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert scored == ["a-chat", "a-chat"]
 
 
 def test_head_a_online_owm_updates_strictly_from_substrate_outcomes_log(tmp_path):

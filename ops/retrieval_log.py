@@ -60,7 +60,8 @@ from memory_paths import get_db_path  # noqa: E402
 
 _SENTINEL_SESSIONS = frozenset({"", "unknown", "none", "null"})
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,128}$")
-_CHAT_SESSION_ENV_VARS = ("CLAUDE_SESSION_ID", "CODEX_THREAD_ID")
+# Claude Code sets CLAUDE_CODE_SESSION_ID (measured 2026-12-30: 44 programs; CLAUDE_SESSION_ID: none).
+_CHAT_SESSION_ENV_VARS = ("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID")
 _CONNECTION_SESSION_ENV_VARS = ("MCP_SESSION_ID",)
 
 SESSION_SOURCE_CHAT = "chat"
@@ -82,19 +83,32 @@ def _clean_session_id(raw: object) -> str | None:
     return s
 
 
+def _environment_is_the_callers() -> bool:
+    """True for a stdio server: one client started it, so its environment is that chat's.
+
+    An HTTP server answers all chats, whatever shell it was started from. The words are those of
+    server.py `_run_transport`.
+    """
+    mode = os.environ.get("MCP_TRANSPORT", "stdio").lower()
+    return mode not in ("sse", "streamable-http", "http")
+
+
 def resolve_session_identity(
     explicit: str | None = None,
     explicit_source: str | None = None,
 ) -> tuple[str, str]:
     """Resolve `(session_id, session_id_source)` distinguishing chat vs connection IDs.
 
+    For the MCP server, where the request context exists. memory_db_service.py serves every
+    server and must not call this: it logs what the caller sent.
+
     Sources:
-      - 'chat': explicit caller chat ID or Claude/Codex chat env var
-        (`CLAUDE_SESSION_ID`, `CODEX_THREAD_ID`). Matches transcript filenames.
+      - 'chat': explicit caller chat ID or, in a stdio server only, a Claude/Codex chat env var
+        (`_CHAT_SESSION_ENV_VARS`). Matches transcript filenames.
       - 'connection': FastMCP transport `Context.session_id` (HTTP `mcp-session-id`
-        header or random uuid4) or `MCP_SESSION_ID`. Identifies one MCP connection,
-        NOT a Claude/Codex chat transcript, so observability must not count it as a
-        resolved chat session.
+        header or random uuid4) or `MCP_SESSION_ID`. Identifies one MCP connection, and with
+        the stateless HTTP of the live server only one call, NOT a Claude/Codex chat
+        transcript, so observability must not count it as a resolved chat session.
       - 'none': no valid non-sentinel session identifier available (`session_id='unknown'`).
     """
     cleaned = _clean_session_id(explicit)
@@ -103,7 +117,7 @@ def resolve_session_identity(
             return cleaned, explicit_source
         return cleaned, SESSION_SOURCE_CHAT
 
-    for var in _CHAT_SESSION_ENV_VARS:
+    for var in _CHAT_SESSION_ENV_VARS if _environment_is_the_callers() else ():
         env_sid = _clean_session_id(os.environ.get(var))
         if env_sid is not None:
             return env_sid, SESSION_SOURCE_CHAT
@@ -276,6 +290,28 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+_log_failure_told = False
+
+
+def _tell_log_failure(exc: Exception) -> None:
+    """Warn at the first failed write of this process, then stay at debug.
+
+    The callers swallow the error, because a search must not fail for its log. Without the
+    warning the log stays empty and nobody is told. Only SQLite's own text is repeated: it
+    names tables and columns, never a query.
+    """
+    global _log_failure_told
+    level = logging.DEBUG if _log_failure_told else logging.WARNING
+    _log_failure_told = True
+    detail = f": {exc}" if isinstance(exc, sqlite3.Error) else ""
+    logger.log(
+        level,
+        "retrieval_log write failed (%s%s); searches answer, but are not logged",
+        type(exc).__name__,
+        detail,
+    )
+
+
 def log_retrieval(
     session_id: str,
     query: str,
@@ -289,8 +325,9 @@ def log_retrieval(
     """Append one row per returned entity. Returns rows written.
 
     Defensive by design: a telemetry failure must NEVER break a retrieval, so
-    the caller should wrap this in try/except and ignore errors. It does not
-    raise on an empty result set; it simply writes nothing.
+    the caller should wrap this in try/except and ignore errors; the first one
+    of a process is logged here as a warning. It does not raise on an empty
+    result set; it simply writes nothing.
 
     Canary paraphrase probes (48x/day) accounted for 96.4% of retrieval_log
     rows in 30d (measured 2026-12-19); they are skipped by default so real
@@ -316,8 +353,9 @@ def log_retrieval(
         eff_src = SESSION_SOURCE_NONE
     ts = _now()
     rows = [(eff_sid, eff_src, query, eid, rank, source, ts) for rank, eid in enumerate(ids)]
-    conn = _connect(db_path)
+    conn = None
     try:
+        conn = _connect(db_path)
         _ensure_session_source_column(conn)
         conn.executemany(
             "INSERT INTO retrieval_log "
@@ -327,8 +365,12 @@ def log_retrieval(
         )
         conn.commit()
         return len(rows)
+    except Exception as exc:
+        _tell_log_failure(exc)
+        raise
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 def record_utility(
