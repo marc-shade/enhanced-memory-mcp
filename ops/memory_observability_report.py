@@ -46,7 +46,7 @@ import time
 import urllib.parse
 import zipfile
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -57,6 +57,8 @@ from memory_paths import get_db_path  # noqa: E402
 logger = logging.getLogger("enhanced-memory.observability")
 
 STALE_EVAL_DAYS = 7.0
+RECENT_WINDOW_DAYS = 7
+CITATION_WINDOW_DAYS = 30
 RECALL_GATE_FEEDBACK_SOURCES = ("recall_gate_transcript", "agy_transcript")
 _MAX_HEALTH_BODY_BYTES = 4096
 # Match Markdown inline links `[label](target)` while skipping images `![alt](src)`.
@@ -814,6 +816,69 @@ def _inspect_sqlite_store(
                         for r in conn.execute("SELECT source, COUNT(*) FROM retrieval_log GROUP BY source"):
                             src_key = _safe_identifier(r[0], fallback="<other>") or "<other>"
                             by_src[src_key] += int(r[1])
+                    recent_7d_rl: dict[str, Any] | None = None
+                    if "retrieved_at" in rl_cols:
+                        cutoff_7d_iso = (_now_utc() - timedelta(days=RECENT_WINDOW_DAYS)).isoformat()
+                        r7_total = int(
+                            conn.execute(
+                                "SELECT COUNT(*) FROM retrieval_log WHERE retrieved_at >= ?",
+                                (cutoff_7d_iso,),
+                            ).fetchone()[0]
+                        )
+                        if r7_total > 0:
+                            r7_unknown = (
+                                int(
+                                    conn.execute(
+                                        "SELECT COUNT(*) FROM retrieval_log "
+                                        "WHERE retrieved_at >= ? AND session_id = 'unknown'",
+                                        (cutoff_7d_iso,),
+                                    ).fetchone()[0]
+                                )
+                                if "session_id" in rl_cols
+                                else None
+                            )
+                            r7_cited = (
+                                int(
+                                    conn.execute(
+                                        "SELECT COUNT(*) FROM retrieval_log "
+                                        "WHERE retrieved_at >= ? AND cited = 1",
+                                        (cutoff_7d_iso,),
+                                    ).fetchone()[0]
+                                )
+                                if "cited" in rl_cols
+                                else None
+                            )
+                            r7_canary = (
+                                int(
+                                    conn.execute(
+                                        "SELECT COUNT(*) FROM retrieval_log "
+                                        "WHERE retrieved_at >= ? AND ("
+                                        "LOWER(COALESCE(query,'')) LIKE '%who recalibrates the copper kettle in the lighthouse annex%' "
+                                        "OR LOWER(COALESCE(query,'')) LIKE '%canary:memory-pipeline-probe%' "
+                                        "OR LOWER(COALESCE(query,'')) LIKE '%canary-nonce:%')",
+                                        (cutoff_7d_iso,),
+                                    ).fetchone()[0]
+                                )
+                                if "query" in rl_cols
+                                else None
+                            )
+                            recent_7d_rl = {
+                                "window_days": RECENT_WINDOW_DAYS,
+                                "total_rows": r7_total,
+                                "real_rows": max(0, r7_total - r7_canary) if r7_canary is not None else None,
+                                "unknown_session_pct": round(100.0 * r7_unknown / r7_total, 1)
+                                if r7_unknown is not None
+                                else None,
+                                "cited_rows": r7_cited,
+                            }
+                        else:
+                            recent_7d_rl = {
+                                "window_days": RECENT_WINDOW_DAYS,
+                                "total_rows": 0,
+                                "real_rows": 0,
+                                "unknown_session_pct": None,
+                                "cited_rows": 0,
+                            }
                     ret_log = {
                         "status": "ok",
                         "total_rows": rows_all,
@@ -823,6 +888,7 @@ def _inspect_sqlite_store(
                         "unknown_session_pct": round(100.0 * unknown_sid / rows_all, 1) if unknown_sid is not None else None,
                         "cited_rows": cited_all,
                         "by_source": dict(by_src),
+                        "recent_7d": recent_7d_rl,
                     }
 
             # 4. Retrieval utility + exact scored (session_id, entity_name) pairs for recall-gate coverage
@@ -990,7 +1056,9 @@ def _inspect_sqlite_store(
         )
 
 
-def _inspect_recall_gate(ledger_path: Path) -> tuple[dict[str, Any], set[tuple[str, str]] | None]:
+def _inspect_recall_gate_with_window(
+    ledger_path: Path,
+) -> tuple[dict[str, Any], set[tuple[str, str]] | None, set[tuple[str, str]] | None]:
     if not ledger_path.exists():
         return (
             {
@@ -1006,10 +1074,13 @@ def _inspect_recall_gate(ledger_path: Path) -> tuple[dict[str, Any], set[tuple[s
                 "reason": "recall-gate ledger file does not exist",
             },
             None,
+            None,
         )
     counts: Counter[str] = Counter()
     sessions: set[str] = set()
     injected_pairs: set[tuple[str, str]] = set()
+    recent_30d_pairs: set[tuple[str, str]] = set()
+    cutoff_30d = _now_utc() - timedelta(days=CITATION_WINDOW_DAYS)
     latest_ts: str | None = None
     parse_errors = 0
     try:
@@ -1030,13 +1101,15 @@ def _inspect_recall_gate(ledger_path: Path) -> tuple[dict[str, Any], set[tuple[s
                 counts[decision] += 1
                 sid = obj.get("session_id")
                 name = obj.get("name")
+                dt = _parse_iso(obj.get("ts"))
+                if dt is not None:
+                    latest_ts = dt.isoformat()
                 if isinstance(sid, str) and sid:
                     sessions.add(sid)
                     if decision == "inject" and isinstance(name, str) and name:
                         injected_pairs.add((sid, name))
-                dt = _parse_iso(obj.get("ts"))
-                if dt is not None:
-                    latest_ts = dt.isoformat()
+                        if dt is not None and dt >= cutoff_30d:
+                            recent_30d_pairs.add((sid, name))
     except OSError as exc:
         return (
             {
@@ -1051,6 +1124,7 @@ def _inspect_recall_gate(ledger_path: Path) -> tuple[dict[str, Any], set[tuple[s
                 "parse_errors": parse_errors,
                 "reason": type(exc).__name__,
             },
+            None,
             None,
         )
     total = sum(counts.values())
@@ -1069,6 +1143,7 @@ def _inspect_recall_gate(ledger_path: Path) -> tuple[dict[str, Any], set[tuple[s
                 "reason": "recall-gate ledger has 0 valid events",
             },
             set(),
+            set(),
         )
     return (
         {
@@ -1077,19 +1152,28 @@ def _inspect_recall_gate(ledger_path: Path) -> tuple[dict[str, Any], set[tuple[s
             "total_events": total,
             "injected_events": counts.get("inject", 0),
             "distinct_injected_pairs": len(injected_pairs),
+            "recent_30d_injected_pairs": len(recent_30d_pairs),
             "distinct_sessions": len(sessions),
             "decisions": dict(counts),
             "latest_ts": latest_ts,
             "parse_errors": parse_errors,
         },
         injected_pairs,
+        recent_30d_pairs,
     )
+
+
+def _inspect_recall_gate(ledger_path: Path) -> tuple[dict[str, Any], set[tuple[str, str]] | None]:
+    """Preserve the 2-tuple return contract expected by callers and writer-word tests."""
+    sec, injected_pairs, _ = _inspect_recall_gate_with_window(ledger_path)
+    return sec, injected_pairs
 
 
 def _compute_citation_coverage(
     injected_pairs: set[tuple[str, str]] | None,
     scored_pairs: set[tuple[str, str]] | None,
     *,
+    recent_30d_pairs: set[tuple[str, str]] | None = None,
     utility_reason: str | None = None,
 ) -> dict[str, Any]:
     """Compute matched-population coverage on distinct (session_id, entity_name) pairs."""
@@ -1102,6 +1186,7 @@ def _compute_citation_coverage(
             "distinct_injected_pairs": len(injected_pairs) if injected_pairs is not None else None,
             "matched_scored_pairs": None,
             "coverage_rate": None,
+            "recent_30d": None,
             "sources": list(RECALL_GATE_FEEDBACK_SOURCES),
             "reason": reason,
         }
@@ -1111,15 +1196,26 @@ def _compute_citation_coverage(
             "distinct_injected_pairs": 0,
             "matched_scored_pairs": 0,
             "coverage_rate": None,
+            "recent_30d": None,
             "sources": list(RECALL_GATE_FEEDBACK_SOURCES),
             "reason": "no distinct injected (session_id, entity_name) pairs in ledger",
         }
     matched = len(injected_pairs & scored_pairs)
+    recent_30d_sec: dict[str, Any] | None = None
+    if recent_30d_pairs:
+        matched_30d = len(recent_30d_pairs & scored_pairs)
+        recent_30d_sec = {
+            "window_days": CITATION_WINDOW_DAYS,
+            "distinct_injected_pairs": len(recent_30d_pairs),
+            "matched_scored_pairs": matched_30d,
+            "coverage_rate": round(matched_30d / len(recent_30d_pairs), 4),
+        }
     return {
         "status": "ok",
         "distinct_injected_pairs": len(injected_pairs),
         "matched_scored_pairs": matched,
         "coverage_rate": round(matched / len(injected_pairs), 4),
+        "recent_30d": recent_30d_sec,
         "sources": list(RECALL_GATE_FEEDBACK_SOURCES),
     }
 
@@ -1134,12 +1230,16 @@ def _inspect_recall_shadow(shadow_path: Path) -> dict[str, Any]:
             "error_rate": None,
             "busy_skip_rate": None,
             "latency_ms": None,
+            "recent_7d": None,
             "latest_ts": None,
             "parse_errors": 0,
             "reason": "recall_shadow.jsonl does not exist",
         }
     statuses: Counter[str] = Counter()
     latencies: list[float] = []
+    statuses_7d: Counter[str] = Counter()
+    latencies_7d: list[float] = []
+    cutoff_7d = _now_utc() - timedelta(days=RECENT_WINDOW_DAYS)
     latest_ts: str | None = None
     parse_errors = 0
     try:
@@ -1165,6 +1265,10 @@ def _inspect_recall_shadow(shadow_path: Path) -> dict[str, Any]:
                 dt = _parse_iso(obj.get("ts"))
                 if dt is not None:
                     latest_ts = dt.isoformat()
+                    if dt >= cutoff_7d:
+                        statuses_7d[st_tok] += 1
+                        if lat is not None:
+                            latencies_7d.append(lat)
     except OSError as exc:
         return {
             "status": "unreadable",
@@ -1174,6 +1278,7 @@ def _inspect_recall_shadow(shadow_path: Path) -> dict[str, Any]:
             "error_rate": None,
             "busy_skip_rate": None,
             "latency_ms": None,
+            "recent_7d": None,
             "latest_ts": None,
             "parse_errors": parse_errors,
             "reason": type(exc).__name__,
@@ -1188,10 +1293,20 @@ def _inspect_recall_shadow(shadow_path: Path) -> dict[str, Any]:
             "error_rate": None,
             "busy_skip_rate": None,
             "latency_ms": latency_percentiles([]),
+            "recent_7d": None,
             "latest_ts": None,
             "parse_errors": parse_errors,
             "reason": "recall_shadow.jsonl has 0 valid events",
         }
+    total_7d = sum(statuses_7d.values())
+    recent_7d: dict[str, Any] = {
+        "window_days": RECENT_WINDOW_DAYS,
+        "total_events": total_7d,
+        "statuses": dict(statuses_7d),
+        "error_rate": round(statuses_7d.get("error", 0) / total_7d, 4) if total_7d else None,
+        "busy_skip_rate": round(statuses_7d.get("busy_skip", 0) / total_7d, 4) if total_7d else None,
+        "latency_ms": latency_percentiles(latencies_7d),
+    }
     return {
         "status": "ok",
         "path": str(shadow_path),
@@ -1200,6 +1315,7 @@ def _inspect_recall_shadow(shadow_path: Path) -> dict[str, Any]:
         "error_rate": round(statuses.get("error", 0) / total, 4),
         "busy_skip_rate": round(statuses.get("busy_skip", 0) / total, 4),
         "latency_ms": latency_percentiles(latencies),
+        "recent_7d": recent_7d,
         "latest_ts": latest_ts,
         "parse_errors": parse_errors,
     }
@@ -1981,25 +2097,43 @@ def compute_alerts(report: dict[str, Any]) -> list[dict[str, str]]:
     hs = report.get("hindsight", {})
     ev = report.get("evals", {})
 
-    if rl.get("status") == "ok" and _strict_float(rl.get("unknown_session_pct")) is not None:
-        if rl["unknown_session_pct"] >= 95.0:
+    if rl.get("status") == "ok":
+        rl_recent = rl.get("recent_7d") if isinstance(rl.get("recent_7d"), dict) else None
+        use_recent_rl = (
+            rl_recent is not None
+            and _strict_nonneg_int(rl_recent.get("total_rows")) is not None
+            and rl_recent["total_rows"] > 0
+            and _strict_float(rl_recent.get("unknown_session_pct")) is not None
+        )
+        rl_scope = rl_recent if use_recent_rl else rl
+        rl_window_label = f" (last {RECENT_WINDOW_DAYS}d)" if use_recent_rl else ""
+        unk_pct = _strict_float(rl_scope.get("unknown_session_pct"))
+        if unk_pct is not None and unk_pct >= 95.0:
             alerts.append({
                 "severity": "high",
                 "surface": "retrieval_log",
                 "message": (
-                    f"{rl['unknown_session_pct']}% of retrieval_log rows have session_id='unknown' "
-                    f"(cited={rl.get('cited_rows')}); cross-session attribution is degenerate."
+                    f"{unk_pct}% of retrieval_log rows{rl_window_label} have session_id='unknown' "
+                    f"(cited={rl_scope.get('cited_rows')}); cross-session attribution is degenerate."
                 ),
             })
 
-    if cc.get("status") == "ok" and _strict_float(cc.get("coverage_rate")) is not None:
-        if cc["coverage_rate"] < 0.5:
+    if cc.get("status") == "ok":
+        cc_recent = cc.get("recent_30d") if isinstance(cc.get("recent_30d"), dict) else None
+        use_recent_cc = (
+            cc_recent is not None
+            and _strict_float(cc_recent.get("coverage_rate")) is not None
+        )
+        cc_scope = cc_recent if use_recent_cc else cc
+        cc_window_label = f" (last {CITATION_WINDOW_DAYS}d)" if use_recent_cc else ""
+        cov_rate = _strict_float(cc_scope.get("coverage_rate"))
+        if cov_rate is not None and cov_rate < 0.5:
             alerts.append({
                 "severity": "medium",
                 "surface": "citation_feedback",
                 "message": (
-                    f"Only {cc['matched_scored_pairs']}/{cc['distinct_injected_pairs']} "
-                    f"({cc['coverage_rate']:.1%}) distinct recall-gate injections have matched utility scores."
+                    f"Only {cc_scope['matched_scored_pairs']}/{cc_scope['distinct_injected_pairs']} "
+                    f"({cov_rate:.1%}) distinct recall-gate injections{cc_window_label} have matched utility scores."
                 ),
             })
 
@@ -2021,14 +2155,33 @@ def compute_alerts(report: dict[str, Any]) -> list[dict[str, str]]:
         })
 
     if rs.get("status") == "ok":
-        p95 = _strict_float((rs.get("latency_ms") or {}).get("p95"))
-        if p95 is not None and p95 > 5000.0:
-            err_pct = f"{rs['error_rate']:.1%}" if _strict_float(rs.get("error_rate")) is not None else "n/a"
-            skip_pct = f"{rs['busy_skip_rate']:.1%}" if _strict_float(rs.get("busy_skip_rate")) is not None else "n/a"
+        rs_recent = rs.get("recent_7d") if isinstance(rs.get("recent_7d"), dict) else None
+        use_recent_rs = (
+            rs_recent is not None
+            and _strict_nonneg_int(rs_recent.get("total_events")) is not None
+            and rs_recent["total_events"] > 0
+        )
+        rs_scope = rs_recent if use_recent_rs else rs
+        rs_window_label = f" (last {RECENT_WINDOW_DAYS}d)" if use_recent_rs else ""
+        p95 = _strict_float((rs_scope.get("latency_ms") or {}).get("p95"))
+        err_r = _strict_float(rs_scope.get("error_rate"))
+        skip_r = _strict_float(rs_scope.get("busy_skip_rate"))
+        severe = (
+            (p95 is not None and p95 > 15000.0)
+            or (err_r is not None and err_r >= 0.05)
+            or (skip_r is not None and skip_r >= 0.10)
+        )
+        elevated = p95 is not None and p95 > 5000.0
+        if severe or elevated:
+            err_pct = f"{err_r:.1%}" if err_r is not None else "n/a"
+            skip_pct = f"{skip_r:.1%}" if skip_r is not None else "n/a"
             alerts.append({
-                "severity": "high",
+                "severity": "high" if severe else "medium",
                 "surface": "recall_shadow",
-                "message": f"recall_shadow latency p95={p95} ms, error_rate={err_pct}, busy_skip_rate={skip_pct}.",
+                "message": (
+                    f"recall_shadow{rs_window_label} latency p95={p95} ms, "
+                    f"error_rate={err_pct}, busy_skip_rate={skip_pct}."
+                ),
             })
 
     if (
@@ -2137,8 +2290,13 @@ def build_observability_report(
         inngest_audit_path=inngest_audit_p,
         lifecycle_job=ops_jobs.get("lifecycle"),
     )
-    rg_sec, injected_pairs = _inspect_recall_gate(rg_p)
-    coverage_sec = _compute_citation_coverage(injected_pairs, scored_pairs, utility_reason=util_reason)
+    rg_sec, injected_pairs, recent_30d_pairs = _inspect_recall_gate_with_window(rg_p)
+    coverage_sec = _compute_citation_coverage(
+        injected_pairs,
+        scored_pairs,
+        recent_30d_pairs=recent_30d_pairs,
+        utility_reason=util_reason,
+    )
 
     rep: dict[str, Any] = {
         "generated_at_utc": _now_utc().isoformat(),
@@ -2249,10 +2407,18 @@ def render_report(rep: dict[str, Any]) -> str:
     else:
         lines.append(f"  ledger ({rg.get('status')}): {rg.get('reason')}")
     if cc.get("status") == "ok":
-        lines.append(
+        cc_line = (
             f"  citation_coverage (ok): matched={cc['matched_scored_pairs']}/{cc['distinct_injected_pairs']} "
             f"({_fmt_pct(cc['coverage_rate'])})"
         )
+        cc_r = cc.get("recent_30d")
+        if isinstance(cc_r, dict):
+            cc_line += (
+                f" | recent_{cc_r.get('window_days')}d="
+                f"{cc_r.get('matched_scored_pairs')}/{cc_r.get('distinct_injected_pairs')} "
+                f"({_fmt_pct(cc_r.get('coverage_rate'))})"
+            )
+        lines.append(cc_line)
     else:
         lines.append(f"  citation_coverage ({cc.get('status')}): {cc.get('reason')}")
 
@@ -2262,10 +2428,18 @@ def render_report(rep: dict[str, Any]) -> str:
     if rs.get("status") == "ok":
         lat = rs["latency_ms"] or {}
         lines.append(
-            f"  status=ok events={rs['total_events']} error={_fmt_pct(rs['error_rate'])} "
+            f"  all_time (ok): events={rs['total_events']} error={_fmt_pct(rs['error_rate'])} "
             f"busy_skip={_fmt_pct(rs['busy_skip_rate'])} "
             f"latency_ms(p50={lat.get('p50')}, p95={lat.get('p95')}, p99={lat.get('p99')})"
         )
+        rs_r = rs.get("recent_7d")
+        if isinstance(rs_r, dict) and (rs_r.get("total_events") or 0) > 0:
+            rlat = rs_r.get("latency_ms") or {}
+            lines.append(
+                f"  recent_{rs_r.get('window_days')}d (ok): events={rs_r['total_events']} "
+                f"error={_fmt_pct(rs_r['error_rate'])} busy_skip={_fmt_pct(rs_r['busy_skip_rate'])} "
+                f"latency_ms(p50={rlat.get('p50')}, p95={rlat.get('p95')}, p99={rlat.get('p99')})"
+            )
     else:
         lines.append(f"  status={rs.get('status')} reason={rs.get('reason')}")
 

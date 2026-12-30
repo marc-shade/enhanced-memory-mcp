@@ -534,6 +534,7 @@ async def semantic_recall_json(
     viewer_agent: str | None = None,
     scope: str | None = None,
     include_superseded: bool = False,
+    session_id: str | None = None,
 ) -> str:
     """DENSE-only recall (Qdrant cosine), importable so other tools (hybrid_recall,
     the fused semantic_recall) reuse the exact dense path (suppression set, scope
@@ -748,16 +749,19 @@ async def semantic_recall_json(
         low_confidence = vector_low_confidence(top_score)
         # Append-only retrieval telemetry for the vector path. Qdrant point
         # ids are the entities-table ids (local_semantic_recall backfill).
-        # Swallowed: telemetry must never break a retrieval. session_id is
-        # not carried here today, so it logs "unknown" (see proposal caveat).
+        # Swallowed: telemetry must never break a retrieval.
         try:
-            from ops.retrieval_log import log_retrieval
+            from ops.retrieval_log import log_retrieval, resolve_session_id
 
             log_retrieval(
-                "unknown", query, [h.id for h in hits], source="semantic_recall"
+                resolve_session_id(session_id),
+                query,
+                [h.id for h in hits],
+                source="semantic_recall",
+                db_path=str(db_path),
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("semantic_recall telemetry skipped (%s)", type(exc).__name__)
         payload = {
             "query": query,
             "count": len(results),
@@ -972,6 +976,7 @@ async def fused_recall_json(
     search_nodes_fn=None,
     include_superseded: bool = False,
     deep_rerank: bool = False,
+    session_id: str | None = None,
 ) -> str:
     """Dense + lexical retrieval fused by RRF, with a curated-type prior and
     validity filtering. Degrades to whichever path works and says so.
@@ -991,11 +996,21 @@ async def fused_recall_json(
         make_lexical_path,
     )
 
+    from ops.retrieval_log import resolve_session_id
+
+    eff_sid = resolve_session_id(session_id)
+    sid_arg = None if eff_sid == "unknown" else eff_sid
     seen: dict[str, Any] = {}
 
     async def _dense(q, n, v, s):
         raw = await semantic_recall_json(
-            db_path, q, n, v, s, include_superseded=include_superseded
+            db_path,
+            q,
+            n,
+            v,
+            s,
+            include_superseded=include_superseded,
+            session_id=sid_arg,
         )
         try:
             parsed = json.loads(raw)
@@ -1016,7 +1031,13 @@ async def fused_recall_json(
     fused = await hybrid_search(
         query,
         pool,
-        make_lexical_path(search_nodes_fn or _no_lexical, viewer_agent, scope, "any"),
+        make_lexical_path(
+            search_nodes_fn or _no_lexical,
+            viewer_agent,
+            scope,
+            "any",
+            session_id=sid_arg,
+        ),
         make_dense_path(_dense, viewer_agent, scope),
         pool=pool,
         include_detail=True,
@@ -1291,6 +1312,9 @@ def register_semantic_vector_tools(app, db_path, search_nodes_fn=None):
                                      lexical_rank, dense_rank, deep_rerank_p?,
                                      superseded_by?, valid_until?}]}
         """
+        from ops.retrieval_log import resolve_session_id
+
+        sid = resolve_session_id()
         return await fused_recall_json(
             db_path,
             query,
@@ -1300,4 +1324,5 @@ def register_semantic_vector_tools(app, db_path, search_nodes_fn=None):
             search_nodes_fn=search_nodes_fn,
             include_superseded=include_superseded,
             deep_rerank=deep_rerank,
+            session_id=None if sid == "unknown" else sid,
         )

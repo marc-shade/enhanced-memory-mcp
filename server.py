@@ -1205,7 +1205,16 @@ async def search_nodes(
     """
     try:
         # Delegate to memory-db service for concurrent access
-        response = await memory_client.search_nodes(query, limit, viewer_agent, scope)
+        from ops.retrieval_log import resolve_session_id
+
+        sid = resolve_session_id()
+        response = await memory_client.search_nodes(
+            query,
+            limit,
+            viewer_agent,
+            scope,
+            session_id=None if sid == "unknown" else sid,
+        )
 
         if response.get("success"):
             entities = response.get("results", response.get("entities", []))

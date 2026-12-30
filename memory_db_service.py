@@ -928,6 +928,7 @@ class MemoryDatabase:
         scope: Optional[str] = None,
         match: str = "all",
         count_access: bool = False,
+        session_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Search for entities matching the query.
 
@@ -1730,19 +1731,20 @@ class MemoryDatabase:
                 conn.commit()
 
             # Append-only retrieval telemetry. Swallowed: telemetry must never
-            # break a retrieval. session_id is not carried on the request
-            # envelope today, so it logs "unknown" (see proposal caveat).
+            # break a retrieval. Resolves caller session_id from request param,
+            # FastMCP Context, or session env vars, falling back to "unknown".
             try:
-                from ops.retrieval_log import log_retrieval
+                from ops.retrieval_log import log_retrieval, resolve_session_id
 
                 log_retrieval(
-                    "unknown",
+                    resolve_session_id(session_id),
                     query,
                     [r["id"] for r in results],
                     source="search_nodes",
+                    db_path=str(self.db_path),
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("search_nodes telemetry skipped (%s)", type(exc).__name__)
 
             response = {
                 "success": True,
@@ -1935,6 +1937,7 @@ class MemoryDBServer:
                 params.get("scope"),
                 "any" if params.get("match") == "any" else "all",
                 count_access=params.get("count_access") is True,
+                session_id=params.get("session_id"),
             )
         if method == "get_memory_status":
             return self.db.get_memory_status()

@@ -40,15 +40,62 @@ Env:
 from __future__ import annotations
 
 import argparse
+import logging
+import os
+import re
 import sqlite3
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+logger = logging.getLogger(__name__)
+
 # Run as a script from this subdirectory, so the repo root is not on sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from memory_paths import get_db_path  # noqa: E402
+
+_SENTINEL_SESSIONS = frozenset({"", "unknown", "none", "null"})
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,128}$")
+_SESSION_ENV_VARS = ("CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "MCP_SESSION_ID")
+
+
+def _clean_session_id(raw: object) -> str | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    s = str(raw).strip()
+    if not s or s.lower() in _SENTINEL_SESSIONS:
+        return None
+    if not _SESSION_ID_RE.fullmatch(s):
+        return None
+    return s
+
+
+def resolve_session_id(explicit: str | None = None) -> str:
+    """Resolve the active caller session_id from explicit arg, FastMCP Context, or env.
+
+    Returns 'unknown' only when no valid non-sentinel session identifier is available.
+    """
+    cleaned = _clean_session_id(explicit)
+    if cleaned is not None:
+        return cleaned
+
+    try:
+        from fastmcp.server.dependencies import get_context
+
+        ctx = get_context()
+        ctx_sid = _clean_session_id(getattr(ctx, "session_id", None))
+        if ctx_sid is not None:
+            return ctx_sid
+    except (ImportError, RuntimeError, AttributeError) as exc:
+        logger.debug("FastMCP request session_id unavailable (%s)", type(exc).__name__)
+
+    for var in _SESSION_ENV_VARS:
+        env_sid = _clean_session_id(os.environ.get(var))
+        if env_sid is not None:
+            return env_sid
+
+    return "unknown"
 
 
 def _db_path(override: str | None = None) -> Path:
@@ -164,9 +211,6 @@ def log_retrieval(
         conn.close()
 
 
-_SENTINEL_SESSIONS = frozenset({"", "unknown", "none", "null"})
-
-
 def record_utility(
     session_id: str,
     entity_id: int,
@@ -177,12 +221,19 @@ def record_utility(
     evidence: str = "",
     source: str = "transcript_feedback",
     db_path: str | None = None,
+    retrieved_at: str | None = None,
+    record_gate_retrieval: bool = False,
 ) -> dict:
     """Record closed-loop utility feedback idempotently and mirror cited=1 into retrieval_log.
 
     Uses BEGIN IMMEDIATE so concurrent writers for the same (session_id, entity_id, source)
     serialize and never double-mark retrieval_log rows. Rejects sentinel session IDs
     (such as 'unknown') from updating retrieval_log because they identify no single session.
+
+    When `record_gate_retrieval=True` (used by recall-gate transcript feedback), also ensures
+    an idempotent `source='recall_gate'` row exists in `retrieval_log` for that
+    `(session_id, entity_id)` so recall-gate injections and their citations are tracked in
+    `retrieval_log` alongside direct MCP searches.
     """
     init_schema(db_path)
     conn = _connect(db_path)
@@ -192,10 +243,11 @@ def record_utility(
         c_int = 1 if cited else 0
         u_val = max(0.0, min(1.0, float(utility_score)))
         sid_clean = (session_id or "").strip()
+        eid_int = int(entity_id)
         conn.execute("BEGIN IMMEDIATE")
         prior = conn.execute(
             "SELECT cited FROM retrieval_utility WHERE session_id=? AND entity_id=? AND source=?",
-            (sid_clean, int(entity_id), source),
+            (sid_clean, eid_int, source),
         ).fetchone()
         already_cited = bool(prior and int(prior[0]) == 1)
         conn.execute(
@@ -208,19 +260,50 @@ def record_utility(
                    evidence = CASE WHEN excluded.utility_score >= retrieval_utility.utility_score
                                    THEN excluded.evidence ELSE retrieval_utility.evidence END,
                    evaluated_at = excluded.evaluated_at""",
-            (sid_clean, int(entity_id), entity_name, c_int, u_val, evidence[:240], source, ts),
+            (sid_clean, eid_int, entity_name, c_int, u_val, evidence[:240], source, ts),
         )
         updated_log = 0
-        if c_int and not already_cited and sid_clean.lower() not in _SENTINEL_SESSIONS:
-            cur = conn.execute(
-                "UPDATE retrieval_log SET cited=1 WHERE id = ("
-                "  SELECT id FROM retrieval_log WHERE session_id=? AND entity_id=? AND cited=0 "
-                "  ORDER BY retrieved_at DESC LIMIT 1)",
-                (sid_clean, int(entity_id)),
-            )
-            updated_log = cur.rowcount
+        gate_row_inserted = 0
+        if sid_clean.lower() not in _SENTINEL_SESSIONS:
+            if c_int and not already_cited:
+                cur = conn.execute(
+                    "UPDATE retrieval_log SET cited=1 WHERE id = ("
+                    "  SELECT id FROM retrieval_log WHERE session_id=? AND entity_id=? AND cited=0 "
+                    "  ORDER BY retrieved_at DESC LIMIT 1)",
+                    (sid_clean, eid_int),
+                )
+                updated_log = cur.rowcount
+            if record_gate_retrieval:
+                existing_any = conn.execute(
+                    "SELECT id, cited FROM retrieval_log "
+                    "WHERE session_id=? AND entity_id=? "
+                    "ORDER BY retrieved_at DESC LIMIT 1",
+                    (sid_clean, eid_int),
+                ).fetchone()
+                if existing_any is None:
+                    ret_ts = (retrieved_at or "").strip() or ts
+                    conn.execute(
+                        "INSERT INTO retrieval_log "
+                        "(session_id, query, entity_id, rank, source, retrieved_at, cited) "
+                        "VALUES (?, '', ?, 0, 'recall_gate', ?, ?)",
+                        (sid_clean, eid_int, ret_ts, c_int),
+                    )
+                    gate_row_inserted = 1
+                    if c_int:
+                        updated_log = 1
+                elif c_int and updated_log == 0 and int(existing_any[1]) == 0:
+                    cur = conn.execute(
+                        "UPDATE retrieval_log SET cited=1 WHERE id=?",
+                        (int(existing_any[0]),),
+                    )
+                    updated_log = cur.rowcount
         conn.execute("COMMIT")
-        return {"recorded": True, "cited": c_int, "retrieval_log_updated": updated_log}
+        return {
+            "recorded": True,
+            "cited": c_int,
+            "retrieval_log_updated": updated_log,
+            "gate_row_inserted": gate_row_inserted,
+        }
     except BaseException:
         if conn.in_transaction:
             conn.execute("ROLLBACK")

@@ -29,7 +29,10 @@ DEFAULT_LEDGER = Path.home() / ".local/state/recall-gate/ledger.jsonl"
 DEFAULT_TRANSCRIPT_ROOTS = (
     Path.home() / ".claude/projects",
     Path.home() / ".codex/sessions",
+    Path.home() / ".codex/archived_sessions",
 )
+DEFAULT_LIMIT_ROWS = 20_000
+MAX_RAW_TRANSCRIPT_BYTES = 512_000_000
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_./:-]{4,}")
 _STOP = frozenset(
@@ -74,24 +77,39 @@ def extract_distinctive_tokens(name: str, observation: str = "") -> set[str]:
 
 
 def _assistant_turns_from_jsonl(
-    path: Path, max_bytes: int = 20_000_000
+    path: Path,
+    max_bytes: int = 20_000_000,
+    max_raw_bytes: int = MAX_RAW_TRANSCRIPT_BYTES,
 ) -> tuple[list[tuple[float | None, str]], bool]:
     """Extract (epoch_or_None, lowercase_text) for assistant turns; report truncation.
 
-    Marks `truncated=True` both when `max_bytes` is exceeded and when a non-empty
-    JSONL line cannot be parsed (e.g. a file ending mid-record).
+    Streams through large non-assistant lines (such as tool outputs and base64 images)
+    without prematurely truncating long sessions at 20 MB of raw file size. `max_bytes`
+    bounds assistant-candidate JSONL bytes, and `max_raw_bytes` bounds total file scan.
+    Marks `truncated=True` when either limit is exceeded or a non-empty JSONL line
+    cannot be parsed (including any cut-off final record without a trailing newline).
     """
     turns: list[tuple[float | None, str]] = []
-    seen = 0
+    assistant_seen = 0
+    raw_seen = 0
     truncated = False
     try:
         with path.open("r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
-                seen += len(line)
-                if seen > max_bytes:
+                line_len = len(line)
+                raw_seen += line_len
+                if raw_seen > max_raw_bytes:
                     truncated = True
                     break
                 if not line.strip():
+                    continue
+                has_assistant_marker = '"assistant"' in line or "'assistant'" in line
+                if not has_assistant_marker:
+                    if not line.endswith("\n"):
+                        try:
+                            json.loads(line)
+                        except ValueError:
+                            truncated = True
                     continue
                 try:
                     obj = json.loads(line)
@@ -118,7 +136,14 @@ def _assistant_turns_from_jsonl(
                         if isinstance(item, dict) and isinstance(item.get("text"), str):
                             texts.append(item["text"])
                 if texts:
-                    turns.append((turn_ts, "\n".join(texts).lower()))
+                    joined = "\n".join(texts).lower()
+                    # Bound extracted assistant text (plus per-turn framing overhead) rather
+                    # than raw tool_use/image JSONL bytes so long sessions are not cut short.
+                    assistant_seen += len(joined) + 32
+                    if assistant_seen > max_bytes:
+                        truncated = True
+                        break
+                    turns.append((turn_ts, joined))
     except OSError:
         return [], False
     return turns, truncated
@@ -192,13 +217,14 @@ def evaluate_ledger(
     ledger_path: Path = DEFAULT_LEDGER,
     transcript_roots: tuple[Path, ...] = DEFAULT_TRANSCRIPT_ROOTS,
     apply: bool = False,
-    limit_rows: int = 2000,
+    limit_rows: int = DEFAULT_LIMIT_ROWS,
 ) -> dict[str, Any]:
     """Evaluate injected ledger rows against post-injection turns in matching transcripts."""
     if not ledger_path.is_file():
         return {"ok": False, "error": f"ledger missing: {ledger_path}"}
     earliest_inject: dict[tuple[str, str], float | None] = {}
-    lines = ledger_path.read_text(encoding="utf-8", errors="replace").splitlines()[-limit_rows:]
+    all_lines = ledger_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    lines = all_lines[-limit_rows:] if limit_rows and limit_rows > 0 else all_lines
     for line in lines:
         try:
             d = json.loads(line)
@@ -247,6 +273,7 @@ def evaluate_ledger(
     missing_entity = 0
     written = 0
     log_updates = 0
+    gate_rows_inserted = 0
 
     if apply:
         init_schema(str(db_path))
@@ -279,6 +306,7 @@ def evaluate_ledger(
         if cited:
             cited_count += 1
         if apply:
+            inject_iso = datetime.fromtimestamp(inject_ep, tz=timezone.utc).isoformat()
             res = record_utility(
                 sid,
                 eid,
@@ -288,13 +316,17 @@ def evaluate_ledger(
                 evidence=evidence,
                 source="recall_gate_transcript",
                 db_path=str(db_path),
+                retrieved_at=inject_iso,
+                record_gate_retrieval=True,
             )
             written += 1
             log_updates += int(res.get("retrieval_log_updated", 0))
+            gate_rows_inserted += int(res.get("gate_row_inserted", 0))
 
     return {
         "ok": True,
         "mode": "apply" if apply else "dry-run",
+        "ledger_rows_scanned": len(lines),
         "pairs_in_ledger": len(injects),
         "sessions_with_transcript": len(transcripts),
         "evaluated": evaluated,
@@ -306,6 +338,7 @@ def evaluate_ledger(
         "missing_entity": missing_entity,
         "written": written,
         "retrieval_log_updated": log_updates,
+        "gate_rows_inserted": gate_rows_inserted,
     }
 
 
@@ -314,7 +347,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--db", default=str(get_db_path()))
     ap.add_argument("--ledger", default=str(DEFAULT_LEDGER))
     ap.add_argument("--apply", action="store_true")
-    ap.add_argument("--limit", type=int, default=2000)
+    ap.add_argument("--limit", type=int, default=DEFAULT_LIMIT_ROWS)
     args = ap.parse_args(argv)
     report = evaluate_ledger(
         db_path=Path(args.db).expanduser(),
