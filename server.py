@@ -1205,15 +1205,32 @@ async def search_nodes(
     """
     try:
         # Delegate to memory-db service for concurrent access
+        import inspect
         from ops.retrieval_log import resolve_session_id
 
         sid = resolve_session_id()
+        search_kwargs: dict = {}
+        try:
+            sig = inspect.signature(memory_client.search_nodes)
+        except (TypeError, ValueError):
+            sig = None
+        if sig is not None and any(
+            p.name == "session_id"
+            and p.kind
+            in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+            or p.kind == inspect.Parameter.VAR_KEYWORD
+            for p in sig.parameters.values()
+        ):
+            search_kwargs["session_id"] = None if sid == "unknown" else sid
         response = await memory_client.search_nodes(
             query,
             limit,
             viewer_agent,
             scope,
-            session_id=None if sid == "unknown" else sid,
+            **search_kwargs,
         )
 
         if response.get("success"):

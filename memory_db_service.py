@@ -1050,6 +1050,89 @@ class MemoryDatabase:
             has_viewer = bool(viewer_agent)
             full_cols = bool(self._has_archived_at and self._has_superseded_by)
 
+            # Explicit curated `relations.relation_type = 'supersedes'` edges (excluding
+            # noisy `graph_enrichment_nightly` heuristic edges, self-loops, and dead sources).
+            curated_sup_ids: set[int] = set()
+            if cursor.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'relations'"
+            ).fetchone():
+                rel_cols = {
+                    r[1].lower()
+                    for r in cursor.execute("PRAGMA table_info(relations)").fetchall()
+                }
+                has_rel_ctx = "context" in rel_cols
+                if full_cols and has_rel_ctx:
+                    curated_sup_ids = {
+                        int(r[0])
+                        for r in cursor.execute(
+                            """
+                            SELECT DISTINCT r.to_entity_id
+                            FROM relations r
+                            JOIN entities src ON src.id = r.from_entity_id
+                            WHERE r.relation_type = 'supersedes'
+                              AND COALESCE(r.context, '') != 'graph_enrichment_nightly'
+                              AND r.from_entity_id != r.to_entity_id
+                              AND src.archived_at IS NULL
+                              AND src.superseded_by IS NULL
+                              AND COALESCE(src.tier, '') NOT IN ('archive', 'quarantine')
+                            """
+                        ).fetchall()
+                    }
+                elif full_cols:
+                    curated_sup_ids = {
+                        int(r[0])
+                        for r in cursor.execute(
+                            """
+                            SELECT DISTINCT r.to_entity_id
+                            FROM relations r
+                            JOIN entities src ON src.id = r.from_entity_id
+                            WHERE r.relation_type = 'supersedes'
+                              AND r.from_entity_id != r.to_entity_id
+                              AND src.archived_at IS NULL
+                              AND src.superseded_by IS NULL
+                              AND COALESCE(src.tier, '') NOT IN ('archive', 'quarantine')
+                            """
+                        ).fetchall()
+                    }
+                elif has_rel_ctx:
+                    curated_sup_ids = {
+                        int(r[0])
+                        for r in cursor.execute(
+                            """
+                            SELECT DISTINCT r.to_entity_id
+                            FROM relations r
+                            JOIN entities src ON src.id = r.from_entity_id
+                            WHERE r.relation_type = 'supersedes'
+                              AND COALESCE(r.context, '') != 'graph_enrichment_nightly'
+                              AND r.from_entity_id != r.to_entity_id
+                              AND COALESCE(src.tier, '') NOT IN ('archive', 'quarantine')
+                            """
+                        ).fetchall()
+                    }
+                else:
+                    curated_sup_ids = {
+                        int(r[0])
+                        for r in cursor.execute(
+                            """
+                            SELECT DISTINCT r.to_entity_id
+                            FROM relations r
+                            JOIN entities src ON src.id = r.from_entity_id
+                            WHERE r.relation_type = 'supersedes'
+                              AND r.from_entity_id != r.to_entity_id
+                              AND COALESCE(src.tier, '') NOT IN ('archive', 'quarantine')
+                            """
+                        ).fetchall()
+                    }
+
+            fetch_limit = limit + len(curated_sup_ids)
+
+            def _drop_curated_superseded(
+                raw_rows: List[Tuple[Any, ...]],
+            ) -> List[Tuple[Any, ...]]:
+                if not curated_sup_ids or not raw_rows:
+                    return raw_rows[:limit]
+                return [rr for rr in raw_rows if rr[0] not in curated_sup_ids][:limit]
+
             def _legacy_filter(
                 raw_rows: List[Tuple[Any, ...]],
             ) -> List[Tuple[Any, ...]]:
@@ -1097,7 +1180,7 @@ class MemoryDatabase:
                     "q": fts_q,
                     "scope": scope,
                     "viewer": viewer_agent,
-                    "limit": limit,
+                    "limit": fetch_limit,
                 }
                 if full_cols:
                     if has_scope and has_viewer:
@@ -1295,7 +1378,7 @@ class MemoryDatabase:
                         """,
                         (fts_q,),
                     ).fetchall()
-                return _legacy_filter(raw)[:limit]
+                return _legacy_filter(raw)[:fetch_limit]
 
             def _run_exact() -> Optional[Tuple[Any, ...]]:
                 params = {"q": query, "scope": scope, "viewer": viewer_agent}
@@ -1436,7 +1519,7 @@ class MemoryDatabase:
                     "like_q": like_q,
                     "scope": scope,
                     "viewer": viewer_agent,
-                    "limit": limit,
+                    "limit": fetch_limit,
                 }
                 if full_cols:
                     if has_scope and has_viewer:
@@ -1580,7 +1663,7 @@ class MemoryDatabase:
                         """,
                         (like_q, like_q),
                     ).fetchall()
-                return _legacy_filter(raw)[:limit]
+                return _legacy_filter(raw)[:fetch_limit]
 
             # Phase 0 spine repair (2026-07-02): search observation TEXT via
             # FTS5, not just entity name/type. Before this, a query matching
@@ -1647,9 +1730,9 @@ class MemoryDatabase:
                     # to use function bm25 in the requested context", verified
                     # live); the FTS `rank` auxiliary column aggregated in a
                     # subquery is the working form.
-                    rows = _run_fts(fts_query)
+                    rows = _drop_curated_superseded(_run_fts(fts_query))
                     if not rows and fallback_query:
-                        rows = _run_fts(fallback_query)
+                        rows = _drop_curated_superseded(_run_fts(fallback_query))
                         if rows:
                             match_note = (
                                 "any-term (no single observation held every term)"
@@ -1661,14 +1744,16 @@ class MemoryDatabase:
             # An exact entity name is also a lookup key. Observation matches
             # can fill the page, including mentions of that key in other rows.
             exact = _run_exact()
-            if exact is not None:
+            if exact is not None and exact[0] not in curated_sup_ids:
                 # Preserve the FTS rank when the exact row also matched by text.
                 exact_match = next((row for row in rows if row[0] == exact[0]), exact)
                 rows = [exact_match] + [row for row in rows if row[0] != exact[0]]
 
             seen_ids = {r[0] for r in rows}
             if len(rows) < limit:
-                rows.extend(r for r in _run_like() if r[0] not in seen_ids)
+                rows.extend(
+                    r for r in _drop_curated_superseded(_run_like()) if r[0] not in seen_ids
+                )
             rows = rows[:limit]
 
             results = []
