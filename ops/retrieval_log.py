@@ -40,6 +40,8 @@ Env:
 from __future__ import annotations
 
 import argparse
+import functools
+import inspect
 import logging
 import os
 import re
@@ -47,6 +49,7 @@ import sqlite3
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +60,15 @@ from memory_paths import get_db_path  # noqa: E402
 
 _SENTINEL_SESSIONS = frozenset({"", "unknown", "none", "null"})
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,128}$")
-_SESSION_ENV_VARS = ("CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "MCP_SESSION_ID")
+_CHAT_SESSION_ENV_VARS = ("CLAUDE_SESSION_ID", "CODEX_THREAD_ID")
+_CONNECTION_SESSION_ENV_VARS = ("MCP_SESSION_ID",)
+
+SESSION_SOURCE_CHAT = "chat"
+SESSION_SOURCE_CONNECTION = "connection"
+SESSION_SOURCE_NONE = "none"
+SESSION_ID_SOURCES = frozenset(
+    {SESSION_SOURCE_CHAT, SESSION_SOURCE_CONNECTION, SESSION_SOURCE_NONE}
+)
 
 
 def _clean_session_id(raw: object) -> str | None:
@@ -71,14 +82,31 @@ def _clean_session_id(raw: object) -> str | None:
     return s
 
 
-def resolve_session_id(explicit: str | None = None) -> str:
-    """Resolve the active caller session_id from explicit arg, FastMCP Context, or env.
+def resolve_session_identity(
+    explicit: str | None = None,
+    explicit_source: str | None = None,
+) -> tuple[str, str]:
+    """Resolve `(session_id, session_id_source)` distinguishing chat vs connection IDs.
 
-    Returns 'unknown' only when no valid non-sentinel session identifier is available.
+    Sources:
+      - 'chat': explicit caller chat ID or Claude/Codex chat env var
+        (`CLAUDE_SESSION_ID`, `CODEX_THREAD_ID`). Matches transcript filenames.
+      - 'connection': FastMCP transport `Context.session_id` (HTTP `mcp-session-id`
+        header or random uuid4) or `MCP_SESSION_ID`. Identifies one MCP connection,
+        NOT a Claude/Codex chat transcript, so observability must not count it as a
+        resolved chat session.
+      - 'none': no valid non-sentinel session identifier available (`session_id='unknown'`).
     """
     cleaned = _clean_session_id(explicit)
     if cleaned is not None:
-        return cleaned
+        if explicit_source in (SESSION_SOURCE_CHAT, SESSION_SOURCE_CONNECTION):
+            return cleaned, explicit_source
+        return cleaned, SESSION_SOURCE_CHAT
+
+    for var in _CHAT_SESSION_ENV_VARS:
+        env_sid = _clean_session_id(os.environ.get(var))
+        if env_sid is not None:
+            return env_sid, SESSION_SOURCE_CHAT
 
     try:
         from fastmcp.server.dependencies import get_context
@@ -86,16 +114,80 @@ def resolve_session_id(explicit: str | None = None) -> str:
         ctx = get_context()
         ctx_sid = _clean_session_id(getattr(ctx, "session_id", None))
         if ctx_sid is not None:
-            return ctx_sid
+            return ctx_sid, SESSION_SOURCE_CONNECTION
     except (ImportError, RuntimeError, AttributeError) as exc:
         logger.debug("FastMCP request session_id unavailable (%s)", type(exc).__name__)
 
-    for var in _SESSION_ENV_VARS:
+    for var in _CONNECTION_SESSION_ENV_VARS:
         env_sid = _clean_session_id(os.environ.get(var))
         if env_sid is not None:
-            return env_sid
+            return env_sid, SESSION_SOURCE_CONNECTION
 
-    return "unknown"
+    return "unknown", SESSION_SOURCE_NONE
+
+
+def resolve_session_id(explicit: str | None = None) -> str:
+    """Resolve only the session_id string; prefer `resolve_session_identity()`."""
+    return resolve_session_identity(explicit)[0]
+
+
+@functools.lru_cache(maxsize=128)
+def _accepted_session_params(fn: Any) -> tuple[bool, bool]:
+    """Cached signature probe returning `(accepts_session_id, accepts_session_id_source)`."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False, False
+    has_var_kw = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+    if has_var_kw:
+        return True, True
+    kw_kinds = (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+    accepts_sid = any(
+        p.name == "session_id" and p.kind in kw_kinds for p in sig.parameters.values()
+    )
+    accepts_src = any(
+        p.name == "session_id_source" and p.kind in kw_kinds
+        for p in sig.parameters.values()
+    )
+    return accepts_sid, accepts_src
+
+
+def session_kwargs_for(
+    fn: Any,
+    session_id: str | None,
+    session_id_source: str | None = None,
+) -> dict[str, Any]:
+    """Build session telemetry kwargs accepted by `fn` with cached signature lookup.
+
+    Logs explicitly (never silently drops without trace) when a legacy test stand-in
+    omits `session_id` or `session_id_source`.
+    """
+    if session_id is None and session_id_source is None:
+        return {}
+    accepts_sid, accepts_src = _accepted_session_params(fn)
+    out: dict[str, Any] = {}
+    if session_id is not None:
+        if accepts_sid:
+            out["session_id"] = session_id
+        else:
+            logger.debug(
+                "telemetry: %s does not accept session_id; omitting kwarg",
+                getattr(fn, "__qualname__", repr(fn)),
+            )
+    if session_id_source is not None:
+        if accepts_src:
+            out["session_id_source"] = session_id_source
+        else:
+            logger.debug(
+                "telemetry: %s does not accept session_id_source; omitting kwarg",
+                getattr(fn, "__qualname__", repr(fn)),
+            )
+    return out
 
 
 def _db_path(override: str | None = None) -> Path:
@@ -115,14 +207,15 @@ def _connect(db_path: str | None = None) -> sqlite3.Connection:
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS retrieval_log (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id   TEXT NOT NULL,
-    query        TEXT,
-    entity_id    INTEGER NOT NULL,
-    rank         INTEGER,
-    source       TEXT,
-    retrieved_at TIMESTAMP NOT NULL,
-    cited        INTEGER NOT NULL DEFAULT 0
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id        TEXT NOT NULL,
+    session_id_source TEXT,
+    query             TEXT,
+    entity_id         INTEGER NOT NULL,
+    rank              INTEGER,
+    source            TEXT,
+    retrieved_at      TIMESTAMP NOT NULL,
+    cited             INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_retrieval_log_entity  ON retrieval_log(entity_id);
 CREATE INDEX IF NOT EXISTS idx_retrieval_log_session ON retrieval_log(session_id);
@@ -159,10 +252,21 @@ def is_canary_query(query: str | None) -> bool:
     return any(m in q for m in CANARY_QUERY_MARKERS)
 
 
+def _ensure_session_source_column(conn: sqlite3.Connection) -> None:
+    cols = {r[1].lower() for r in conn.execute("PRAGMA table_info(retrieval_log)")}
+    if cols and "session_id_source" not in cols:
+        try:
+            conn.execute("ALTER TABLE retrieval_log ADD COLUMN session_id_source TEXT")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" not in str(exc).lower():
+                raise
+
+
 def init_schema(db_path: str | None = None) -> None:
     conn = _connect(db_path)
     try:
         conn.executescript(SCHEMA)
+        _ensure_session_source_column(conn)
         conn.commit()
     finally:
         conn.close()
@@ -180,6 +284,7 @@ def log_retrieval(
     db_path: str | None = None,
     *,
     skip_canary: bool = True,
+    session_id_source: str | None = None,
 ) -> int:
     """Append one row per returned entity. Returns rows written.
 
@@ -196,13 +301,28 @@ def log_retrieval(
     ids = [int(e) for e in (entity_ids or [])]
     if not ids:
         return 0
+    cleaned_sid = _clean_session_id(session_id)
+    if cleaned_sid is None:
+        eff_sid = "unknown"
+        eff_src = SESSION_SOURCE_NONE
+    elif session_id_source in (SESSION_SOURCE_CHAT, SESSION_SOURCE_CONNECTION):
+        eff_sid = cleaned_sid
+        eff_src = session_id_source
+    elif session_id_source is None:
+        eff_sid = cleaned_sid
+        eff_src = SESSION_SOURCE_CHAT
+    else:
+        eff_sid = "unknown"
+        eff_src = SESSION_SOURCE_NONE
     ts = _now()
-    rows = [(session_id, query, eid, rank, source, ts) for rank, eid in enumerate(ids)]
+    rows = [(eff_sid, eff_src, query, eid, rank, source, ts) for rank, eid in enumerate(ids)]
     conn = _connect(db_path)
     try:
+        _ensure_session_source_column(conn)
         conn.executemany(
-            "INSERT INTO retrieval_log (session_id, query, entity_id, rank, source, retrieved_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO retrieval_log "
+            "(session_id, session_id_source, query, entity_id, rank, source, retrieved_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
             rows,
         )
         conn.commit()
@@ -268,7 +388,9 @@ def record_utility(
             if c_int and not already_cited:
                 cur = conn.execute(
                     "UPDATE retrieval_log SET cited=1 WHERE id = ("
-                    "  SELECT id FROM retrieval_log WHERE session_id=? AND entity_id=? AND cited=0 "
+                    "  SELECT id FROM retrieval_log "
+                    "  WHERE session_id=? AND entity_id=? AND cited=0 "
+                    "    AND COALESCE(session_id_source, 'chat') = 'chat' "
                     "  ORDER BY retrieved_at DESC LIMIT 1)",
                     (sid_clean, eid_int),
                 )
@@ -277,6 +399,7 @@ def record_utility(
                 existing_any = conn.execute(
                     "SELECT id, cited FROM retrieval_log "
                     "WHERE session_id=? AND entity_id=? "
+                    "  AND COALESCE(session_id_source, 'chat') = 'chat' "
                     "ORDER BY retrieved_at DESC LIMIT 1",
                     (sid_clean, eid_int),
                 ).fetchone()
@@ -284,8 +407,8 @@ def record_utility(
                     ret_ts = (retrieved_at or "").strip() or ts
                     conn.execute(
                         "INSERT INTO retrieval_log "
-                        "(session_id, query, entity_id, rank, source, retrieved_at, cited) "
-                        "VALUES (?, '', ?, 0, 'recall_gate', ?, ?)",
+                        "(session_id, session_id_source, query, entity_id, rank, source, retrieved_at, cited) "
+                        "VALUES (?, 'chat', '', ?, 0, 'recall_gate', ?, ?)",
                         (sid_clean, eid_int, ret_ts, c_int),
                     )
                     gate_row_inserted = 1

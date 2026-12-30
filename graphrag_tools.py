@@ -310,14 +310,46 @@ def register_graphrag_tools(app, db_path: Path = None):
             # Validate weight
             weight = max(0.0, min(1.0, weight))
 
+            # Enforce writer authorization before allowing a `supersedes` relation
+            # (same trust-rank rule as `superseded_by`, plus hard auto_memory protection).
+            rel_type_clean = (relation_type or "").strip()
+            eff_context = dict(context) if isinstance(context, dict) else context
+            if rel_type_clean.lower() == "supersedes":
+                import sqlite3
+                import supersession_filter
+
+                auth_conn = sqlite3.connect(str(db_path), timeout=10.0)
+                try:
+                    allowed, refusal, writer_rank = (
+                        supersession_filter.authorize_supersedes_relation(
+                            auth_conn, source_id, target_id
+                        )
+                    )
+                finally:
+                    auth_conn.close()
+                if not allowed:
+                    return {
+                        "success": False,
+                        "error": refusal or "supersedes relation not authorized",
+                        "source_id": source_id,
+                        "target_id": target_id,
+                        "relation_type": rel_type_clean,
+                    }
+                rel_type_clean = "supersedes"
+                if eff_context is None:
+                    eff_context = {}
+                if isinstance(eff_context, dict):
+                    eff_context["authorized_supersedes"] = True
+                    eff_context["writer_rank"] = writer_rank
+
             # Add relationship
             rel_id = rag.add_relationship(
                 source_id=source_id,
                 target_id=target_id,
-                rel_type=relation_type,
+                rel_type=rel_type_clean,
                 weight=weight,
                 is_causal=is_causal,
-                context=context,
+                context=eff_context,
             )
 
             return {
@@ -325,7 +357,7 @@ def register_graphrag_tools(app, db_path: Path = None):
                 "relationship_id": rel_id,
                 "source_id": source_id,
                 "target_id": target_id,
-                "relation_type": relation_type,
+                "relation_type": rel_type_clean,
                 "weight": weight,
                 "is_causal": is_causal,
             }

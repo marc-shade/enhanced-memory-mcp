@@ -37,12 +37,15 @@ through this daemon get a fingerprint; older family members are fingerprinted
 lazily on first gate use, GATE_BACKFILL_BATCH per write.
 """
 
+import logging
 import os
 import re
 import sqlite3
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from simhash_dedup import hamming, simhash64
+
+logger = logging.getLogger("enhanced-memory")
 
 PREFIXES_ENV = "ENHANCED_MEMORY_GATE_TYPE_PREFIXES"
 DISTANCE_ENV = "ENHANCED_MEMORY_GATE_MAX_DISTANCE"
@@ -335,6 +338,42 @@ def reinforce(cursor, entity_id: int) -> int:
     return cursor.execute(
         "SELECT count FROM entity_reinforcement WHERE entity_id = ?", (entity_id,)
     ).fetchone()[0]
+
+
+def _marks(cursor, entity_id: int) -> List[str]:
+    """What keeps an entry out of search_nodes."""
+    row = cursor.execute(
+        """SELECT e.archived_at, e.superseded_by,
+                  COALESCE(newer.name, CASE WHEN typeof(e.superseded_by) = 'text' AND trim(e.superseded_by) != '' THEN e.superseded_by END),
+                  e.tier
+           FROM entities e LEFT JOIN entities newer ON newer.id = e.superseded_by
+           WHERE e.id = ?""",
+        (entity_id,),
+    ).fetchone()
+    archived_at, superseded_by, newer, tier = row or (None, None, None, None)
+    marks = []
+    if archived_at is not None:
+        marks.append(f"archived at {archived_at}")
+    if superseded_by is not None:
+        marks.append(f"replaced by '{newer or superseded_by}'")
+    if tier == "quarantine":
+        marks.append("in quarantine")
+    try:
+        import supersession_filter
+
+        rel_sup = supersession_filter.load_authorized_supersedes_for_id(cursor, entity_id)
+        if rel_sup is not None:
+            _, src_name, _ = rel_sup
+            marks.append(f"superseded via relation by '{src_name}'")
+    except Exception as exc:
+        logger.debug("relation supersession mark lookup skipped (%s)", type(exc).__name__)
+    return marks
+
+
+def hidden_reason(cursor, entity_id: int) -> Optional[str]:
+    """Why search_nodes does not show an entry, or None."""
+    marks = _marks(cursor, entity_id)
+    return f"not shown by search_nodes: {' and '.join(marks)}" if marks else None
 
 
 def counters(conn: sqlite3.Connection) -> Dict[str, int]:

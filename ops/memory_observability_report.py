@@ -790,103 +790,168 @@ def _inspect_sqlite_store(
                         "reason": "retrieval_log has 0 rows",
                     }
                 else:
-                    unknown_sid = (
-                        int(conn.execute("SELECT COUNT(*) FROM retrieval_log WHERE session_id = 'unknown'").fetchone()[0])
-                        if "session_id" in rl_cols
+                    has_sid = "session_id" in rl_cols
+                    has_sid_src = "session_id_source" in rl_cols
+                    has_cited = "cited" in rl_cols
+                    has_src = "source" in rl_cols
+                    has_query = "query" in rl_cols
+                    has_ret_at = "retrieved_at" in rl_cols
+                    cutoff_7d_dt = (
+                        _now_utc() - timedelta(days=RECENT_WINDOW_DAYS)
+                        if has_ret_at
                         else None
                     )
-                    cited_all = (
-                        int(conn.execute("SELECT COUNT(*) FROM retrieval_log WHERE cited = 1").fetchone()[0])
-                        if "cited" in rl_cols
-                        else None
-                    )
-                    if "query" in rl_cols:
-                        canary = int(
-                            conn.execute(
-                                "SELECT COUNT(*) FROM retrieval_log "
-                                "WHERE LOWER(COALESCE(query,'')) LIKE '%who recalibrates the copper kettle in the lighthouse annex%' "
-                                "   OR LOWER(COALESCE(query,'')) LIKE '%canary:memory-pipeline-probe%' "
-                                "   OR LOWER(COALESCE(query,'')) LIKE '%canary-nonce:%'"
-                            ).fetchone()[0]
-                        )
-                    else:
-                        canary = None
+
+                    def _new_bucket() -> dict[str, int]:
+                        return {
+                            "total": 0,
+                            "canary": 0,
+                            "gate": 0,
+                            "search": 0,
+                            "chat": 0,
+                            "connection": 0,
+                            "none": 0,
+                            "search_chat": 0,
+                            "cited": 0,
+                            "cited_gate": 0,
+                            "cited_search": 0,
+                        }
+
+                    all_b = _new_bucket()
+                    r7_b = _new_bucket()
                     by_src: Counter[str] = Counter()
-                    if "source" in rl_cols:
-                        for r in conn.execute("SELECT source, COUNT(*) FROM retrieval_log GROUP BY source"):
-                            src_key = _safe_identifier(r[0], fallback="<other>") or "<other>"
-                            by_src[src_key] += int(r[1])
-                    recent_7d_rl: dict[str, Any] | None = None
-                    if "retrieved_at" in rl_cols:
-                        cutoff_7d_iso = (_now_utc() - timedelta(days=RECENT_WINDOW_DAYS)).isoformat()
-                        r7_total = int(
-                            conn.execute(
-                                "SELECT COUNT(*) FROM retrieval_log WHERE retrieved_at >= ?",
-                                (cutoff_7d_iso,),
-                            ).fetchone()[0]
+
+                    # Single read-only streaming scan over retrieval_log using static SQL
+                    # (schema-compat across full and minimal test schemas).
+                    cur_rl = conn.execute("SELECT * FROM retrieval_log")
+                    rl_idx = {d[0].lower(): pos for pos, d in enumerate(cur_rl.description or ())}
+                    p_sid = rl_idx.get("session_id")
+                    p_ssrc = rl_idx.get("session_id_source")
+                    p_q = rl_idx.get("query")
+                    p_c = rl_idx.get("cited")
+                    p_src = rl_idx.get("source")
+                    p_ts = rl_idx.get("retrieved_at")
+
+                    for row in cur_rl:
+                        sid_val = str(row[p_sid] or "") if p_sid is not None else ""
+                        ssrc_raw = row[p_ssrc] if p_ssrc is not None else None
+                        q_low = str(row[p_q] or "").lower() if p_q is not None else ""
+                        c_flag = int(row[p_c] or 0) == 1 if p_c is not None else False
+                        src_raw = row[p_src] if p_src is not None else None
+                        ts_val = str(row[p_ts] or "") if p_ts is not None else ""
+
+                        if has_src:
+                            src_key = _safe_identifier(src_raw, fallback="<other>") or "<other>"
+                            by_src[src_key] += 1
+
+                        is_can = (
+                            has_query
+                            and (
+                                "who recalibrates the copper kettle in the lighthouse annex" in q_low
+                                or "canary:memory-pipeline-probe" in q_low
+                                or "canary-nonce:" in q_low
+                            )
                         )
-                        if r7_total > 0:
-                            r7_unknown = (
-                                int(
-                                    conn.execute(
-                                        "SELECT COUNT(*) FROM retrieval_log "
-                                        "WHERE retrieved_at >= ? AND session_id = 'unknown'",
-                                        (cutoff_7d_iso,),
-                                    ).fetchone()[0]
-                                )
-                                if "session_id" in rl_cols
-                                else None
-                            )
-                            r7_cited = (
-                                int(
-                                    conn.execute(
-                                        "SELECT COUNT(*) FROM retrieval_log "
-                                        "WHERE retrieved_at >= ? AND cited = 1",
-                                        (cutoff_7d_iso,),
-                                    ).fetchone()[0]
-                                )
-                                if "cited" in rl_cols
-                                else None
-                            )
-                            r7_canary = (
-                                int(
-                                    conn.execute(
-                                        "SELECT COUNT(*) FROM retrieval_log "
-                                        "WHERE retrieved_at >= ? AND ("
-                                        "LOWER(COALESCE(query,'')) LIKE '%who recalibrates the copper kettle in the lighthouse annex%' "
-                                        "OR LOWER(COALESCE(query,'')) LIKE '%canary:memory-pipeline-probe%' "
-                                        "OR LOWER(COALESCE(query,'')) LIKE '%canary-nonce:%')",
-                                        (cutoff_7d_iso,),
-                                    ).fetchone()[0]
-                                )
-                                if "query" in rl_cols
-                                else None
-                            )
-                            recent_7d_rl = {
-                                "window_days": RECENT_WINDOW_DAYS,
-                                "total_rows": r7_total,
-                                "real_rows": max(0, r7_total - r7_canary) if r7_canary is not None else None,
-                                "unknown_session_pct": round(100.0 * r7_unknown / r7_total, 1)
-                                if r7_unknown is not None
-                                else None,
-                                "cited_rows": r7_cited,
-                            }
+                        is_gate = has_src and src_raw == "recall_gate"
+                        is_search = (not is_can) and (not is_gate)
+
+                        # Only explicit/chat session IDs count as known for transcript attribution.
+                        # FastMCP transport UUIDs (`session_id_source='connection'`) do NOT match
+                        # Claude/Codex transcripts and must stay counted as unknown.
+                        if not has_sid:
+                            sid_kind = "none"
+                        elif sid_val.strip().lower() in ("", "unknown", "none", "null"):
+                            sid_kind = "none"
+                        elif has_sid_src and ssrc_raw == "connection":
+                            sid_kind = "connection"
+                        elif has_sid_src and ssrc_raw == "none":
+                            sid_kind = "none"
+                        elif has_sid_src and ssrc_raw not in (None, "chat"):
+                            sid_kind = "none"
                         else:
-                            recent_7d_rl = {
-                                "window_days": RECENT_WINDOW_DAYS,
+                            sid_kind = "chat"
+
+                        dt_val = _parse_iso(ts_val) if cutoff_7d_dt is not None else None
+                        targets = (all_b, r7_b) if (dt_val is not None and cutoff_7d_dt is not None and dt_val >= cutoff_7d_dt) else (all_b,)
+                        for b in targets:
+                            b["total"] += 1
+                            if is_can:
+                                b["canary"] += 1
+                            if is_gate:
+                                b["gate"] += 1
+                            if is_search:
+                                b["search"] += 1
+                            b[sid_kind] += 1
+                            if is_search and sid_kind == "chat":
+                                b["search_chat"] += 1
+                            if c_flag:
+                                b["cited"] += 1
+                                if is_gate:
+                                    b["cited_gate"] += 1
+                                else:
+                                    b["cited_search"] += 1
+
+                    def _bucket_summary(b: dict[str, int]) -> dict[str, Any]:
+                        tot = b["total"]
+                        if tot == 0:
+                            return {
                                 "total_rows": 0,
-                                "real_rows": 0,
+                                "real_rows": 0 if has_query else None,
+                                "search_rows": 0,
+                                "recall_gate_rows": 0,
+                                "canary_rows": 0 if has_query else None,
                                 "unknown_session_pct": None,
-                                "cited_rows": 0,
+                                "search_unknown_session_pct": None,
+                                "session_id_sources": {"chat": 0, "connection": 0, "none": 0} if has_sid else None,
+                                "cited_rows": 0 if has_cited else None,
+                                "cited_search_rows": 0 if (has_cited and has_src) else None,
+                                "cited_recall_gate_rows": 0 if (has_cited and has_src) else None,
                             }
+                        non_chat = tot - b["chat"]
+                        s_tot = b["search"]
+                        return {
+                            "total_rows": tot,
+                            "real_rows": max(0, tot - b["canary"]) if has_query else None,
+                            "search_rows": s_tot,
+                            "recall_gate_rows": b["gate"],
+                            "canary_rows": b["canary"] if has_query else None,
+                            "unknown_session_pct": round(100.0 * non_chat / tot, 1) if has_sid else None,
+                            "search_unknown_session_pct": (
+                                round(100.0 * max(0, s_tot - b["search_chat"]) / s_tot, 1)
+                                if (has_sid and has_src and s_tot > 0)
+                                else None
+                            ),
+                            "session_id_sources": (
+                                {"chat": b["chat"], "connection": b["connection"], "none": b["none"]}
+                                if has_sid
+                                else None
+                            ),
+                            "cited_rows": b["cited"] if has_cited else None,
+                            "cited_search_rows": b["cited_search"] if (has_cited and has_src) else None,
+                            "cited_recall_gate_rows": b["cited_gate"] if (has_cited and has_src) else None,
+                        }
+
+                    all_s = _bucket_summary(all_b)
+                    recent_7d_rl = (
+                        {"window_days": RECENT_WINDOW_DAYS, **_bucket_summary(r7_b)}
+                        if has_ret_at
+                        else None
+                    )
+                    canary = all_s["canary_rows"]
                     ret_log = {
                         "status": "ok",
-                        "total_rows": rows_all,
-                        "real_rows": max(0, rows_all - canary) if canary is not None else None,
+                        "total_rows": all_s["total_rows"],
+                        "real_rows": all_s["real_rows"],
+                        "search_rows": all_s["search_rows"],
+                        "recall_gate_rows": all_s["recall_gate_rows"],
                         "canary_rows": canary,
                         "canary_pct": round(100.0 * canary / rows_all, 1) if canary is not None else None,
-                        "unknown_session_pct": round(100.0 * unknown_sid / rows_all, 1) if unknown_sid is not None else None,
-                        "cited_rows": cited_all,
+                        "unknown_session_pct": all_s["unknown_session_pct"],
+                        "search_unknown_session_pct": all_s["search_unknown_session_pct"],
+                        "session_id_sources": all_s["session_id_sources"],
+                        "cited_rows": all_s["cited_rows"],
+                        "cited_search_rows": all_s["cited_search_rows"],
+                        "cited_recall_gate_rows": all_s["cited_recall_gate_rows"],
                         "by_source": dict(by_src),
                         "recent_7d": recent_7d_rl,
                     }
@@ -2099,22 +2164,48 @@ def compute_alerts(report: dict[str, Any]) -> list[dict[str, str]]:
 
     if rl.get("status") == "ok":
         rl_recent = rl.get("recent_7d") if isinstance(rl.get("recent_7d"), dict) else None
+        recent_search_unk = (
+            _strict_float(rl_recent.get("search_unknown_session_pct"))
+            if rl_recent is not None
+            else None
+        )
+        all_search_unk = _strict_float(rl.get("search_unknown_session_pct"))
         use_recent_rl = (
             rl_recent is not None
             and _strict_nonneg_int(rl_recent.get("total_rows")) is not None
             and rl_recent["total_rows"] > 0
             and _strict_float(rl_recent.get("unknown_session_pct")) is not None
         )
-        rl_scope = rl_recent if use_recent_rl else rl
-        rl_window_label = f" (last {RECENT_WINDOW_DAYS}d)" if use_recent_rl else ""
-        unk_pct = _strict_float(rl_scope.get("unknown_session_pct"))
-        if unk_pct is not None and unk_pct >= 95.0:
+        # Evaluate direct search rows whenever they exist (preferring 7d direct searches
+        # over all-time direct searches) so backfilled recall_gate rows or FastMCP
+        # connection UUIDs cannot silence the alert while MCP searches lack chat IDs.
+        if recent_search_unk is not None:
+            rl_scope = rl_recent
+            rl_window_label = f" (last {RECENT_WINDOW_DAYS}d)"
+            eff_unk_pct = recent_search_unk
+        elif all_search_unk is not None:
+            rl_scope = rl
+            rl_window_label = ""
+            eff_unk_pct = all_search_unk
+        else:
+            rl_scope = rl_recent if use_recent_rl else rl
+            rl_window_label = f" (last {RECENT_WINDOW_DAYS}d)" if use_recent_rl else ""
+            eff_unk_pct = _strict_float(rl_scope.get("unknown_session_pct"))
+        if eff_unk_pct is not None and eff_unk_pct >= 95.0:
+            c_search = rl_scope.get("cited_search_rows")
+            c_gate = rl_scope.get("cited_recall_gate_rows")
+            cited_detail = (
+                f"cited_search={c_search}, cited_recall_gate={c_gate}"
+                if c_search is not None and c_gate is not None
+                else f"cited={rl_scope.get('cited_rows')}"
+            )
             alerts.append({
                 "severity": "high",
                 "surface": "retrieval_log",
                 "message": (
-                    f"{unk_pct}% of retrieval_log rows{rl_window_label} have session_id='unknown' "
-                    f"(cited={rl_scope.get('cited_rows')}); cross-session attribution is degenerate."
+                    f"{eff_unk_pct}% of retrieval_log search rows{rl_window_label} lack a chat session_id "
+                    f"(all_time_unknown={rl.get('unknown_session_pct')}%, {cited_detail}); "
+                    "cross-session transcript attribution is degenerate."
                 ),
             })
 
@@ -2340,11 +2431,33 @@ def render_report(rep: dict[str, Any]) -> str:
 
         rl = em["retrieval_log"]
         if rl.get("status") == "ok":
+            rl_r7 = rl.get("recent_7d") if isinstance(rl.get("recent_7d"), dict) else None
+            unk_str = f"unknown_chat_sid={_fmt_pct(rl['unknown_session_pct'], already_pct=True)}"
+            if rl_r7 is not None and rl_r7.get("unknown_session_pct") is not None:
+                unk_str += f" (7d={_fmt_pct(rl_r7['unknown_session_pct'], already_pct=True)})"
+            cited_str = f"cited={rl['cited_rows']}"
+            if rl.get("cited_search_rows") is not None and rl.get("cited_recall_gate_rows") is not None:
+                cited_str += (
+                    f" (search={rl['cited_search_rows']}, recall_gate={rl['cited_recall_gate_rows']})"
+                )
             lines.append(
                 f"  retrieval_log (ok): total={rl['total_rows']} real={rl['real_rows']} "
                 f"canary={rl['canary_rows']} ({_fmt_pct(rl['canary_pct'], already_pct=True)}) "
-                f"unknown_sid={_fmt_pct(rl['unknown_session_pct'], already_pct=True)} cited={rl['cited_rows']}"
+                f"{unk_str} {cited_str}"
             )
+            srcs = rl.get("session_id_sources")
+            if isinstance(srcs, dict):
+                src_line = (
+                    f"    session_sources all_time: chat={srcs.get('chat')} "
+                    f"connection={srcs.get('connection')} none={srcs.get('none')}"
+                )
+                if rl_r7 is not None and isinstance(rl_r7.get("session_id_sources"), dict):
+                    r7s = rl_r7["session_id_sources"]
+                    src_line += (
+                        f" | 7d: chat={r7s.get('chat')} connection={r7s.get('connection')} "
+                        f"none={r7s.get('none')} (search_unknown_7d={_fmt_pct(rl_r7.get('search_unknown_session_pct'), already_pct=True)})"
+                    )
+                lines.append(src_line)
         else:
             lines.append(f"  retrieval_log ({rl.get('status')}): {rl.get('reason')}")
 

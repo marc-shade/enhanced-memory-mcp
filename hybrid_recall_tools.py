@@ -27,7 +27,6 @@ set, not a guarantee.
 """
 
 import asyncio
-import inspect
 import json
 import logging
 import sqlite3
@@ -35,6 +34,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
 import memrl_utility
+from ops.retrieval_log import resolve_session_identity, session_kwargs_for
 
 logger = logging.getLogger("enhanced-memory")
 
@@ -336,42 +336,26 @@ async def hybrid_search(
     return out
 
 
-def _accepts_kwarg(fn, name: str) -> bool:
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return False
-    for param in sig.parameters.values():
-        if param.kind == inspect.Parameter.VAR_KEYWORD:
-            return True
-        if param.name == name and param.kind in (
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            inspect.Parameter.KEYWORD_ONLY,
-        ):
-            return True
-    return False
-
-
 def make_lexical_path(
     search_nodes_fn,
     viewer_agent=None,
     scope=None,
     match=None,
     session_id=None,
+    session_id_source=None,
 ) -> PathFn:
     """Adapt an async search_nodes(query, limit, viewer_agent, scope) -> dict.
 
     `match`, when given, is passed as a fifth argument ("any" = OR the content
     terms, for question-style queries); without it the call keeps the
     four-argument form every existing search_nodes_fn accepts. When `session_id`
-    is set and `search_nodes_fn` accepts a `session_id` keyword argument, it is
-    forwarded for retrieval_log attribution without breaking legacy fakes.
+    is set, `session_kwargs_for()` forwards accepted telemetry kwargs once using
+    a cached signature probe.
     """
-    pass_sid = session_id is not None and _accepts_kwarg(search_nodes_fn, "session_id")
+    kwargs = session_kwargs_for(search_nodes_fn, session_id, session_id_source)
 
     async def path(query: str, pool: int) -> PathResult:
         try:
-            kwargs = {"session_id": session_id} if pass_sid else {}
             if match:
                 resp = await search_nodes_fn(
                     query, pool, viewer_agent, scope, match, **kwargs
@@ -481,20 +465,25 @@ def register_hybrid_recall_tools(app, db_path, search_nodes_fn):
             rrf_score, lexical_rank, dense_rank, q_value?, q_updates?,
             memrl_score?}], memrl?, degraded?}
         """
-        from ops.retrieval_log import resolve_session_id
         from semantic_vector_tools import semantic_recall_json
 
-        sid = resolve_session_id()
+        sid, sid_src = resolve_session_identity()
         sid_arg = None if sid == "unknown" else sid
+        src_arg = None if sid == "unknown" else sid_src
 
         async def _dense(q, n, v, s):
-            return await semantic_recall_json(db_path, q, n, v, s, session_id=sid_arg)
+            dense_kw = session_kwargs_for(semantic_recall_json, sid_arg, src_arg)
+            return await semantic_recall_json(db_path, q, n, v, s, **dense_kw)
 
         return await hybrid_search(
             query,
             limit,
             make_lexical_path(
-                search_nodes_fn, viewer_agent, scope, session_id=sid_arg
+                search_nodes_fn,
+                viewer_agent,
+                scope,
+                session_id=sid_arg,
+                session_id_source=src_arg,
             ),
             make_dense_path(_dense, viewer_agent, scope),
             use_memrl=use_memrl,

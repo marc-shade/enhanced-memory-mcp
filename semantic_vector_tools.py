@@ -32,6 +32,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from supersession_filter import (
+    load_authorized_superseded_ids,
+    load_authorized_supersedes_by_name,
+)
+
 logger = logging.getLogger("enhanced-memory")
 
 
@@ -445,198 +450,6 @@ def _validate_and_load_scope(db_path, scope: str) -> tuple[list[int] | None, dic
         con.close()
 
 
-_NOISY_SUPERSEDES_CONTEXT = "graph_enrichment_nightly"
-
-
-def _load_curated_superseded_ids(
-    con: sqlite3.Connection,
-    candidate_ids: list[int] | None = None,
-) -> set[int]:
-    """Return entity IDs targeted by an explicit non-heuristic `supersedes` relation from a live entity.
-
-    Strictly ignores `context = 'graph_enrichment_nightly'` heuristic edges (which
-    historically mislabeled unrelated reference docs), self-loops, and edges whose
-    superseding source entity is archived, quarantined, or itself superseded.
-    Returns an empty set when the `relations` table does not exist.
-    """
-    has_rel = con.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'relations'"
-    ).fetchone()
-    if not has_rel:
-        return set()
-    rel_cols = {c[1].lower() for c in con.execute("PRAGMA table_xinfo(relations)")}
-    ent_cols = {c[1].lower() for c in con.execute("PRAGMA table_xinfo(entities)")}
-    has_ctx = "context" in rel_cols
-    has_arch = "archived_at" in ent_cols
-    has_sup = "superseded_by" in ent_cols
-    has_tier = "tier" in ent_cols
-
-    if has_ctx and has_arch and has_sup and has_tier:
-        if candidate_ids is None:
-            return {
-                int(r[0])
-                for r in con.execute(
-                    "SELECT DISTINCT r.to_entity_id "
-                    "FROM relations r "
-                    "JOIN entities src ON src.id = r.from_entity_id "
-                    "WHERE r.relation_type = 'supersedes' "
-                    "AND COALESCE(r.context, '') != ? "
-                    "AND r.from_entity_id != r.to_entity_id "
-                    "AND src.archived_at IS NULL "
-                    "AND src.superseded_by IS NULL "
-                    "AND COALESCE(src.tier, '') NOT IN ('archive', 'quarantine')",
-                    (_NOISY_SUPERSEDES_CONTEXT,),
-                )
-            }
-        unique_ids = list(dict.fromkeys(int(i) for i in candidate_ids))
-        if not unique_ids:
-            return set()
-        matched: set[int] = set()
-        for i in range(0, len(unique_ids), 500):
-            chunk = unique_ids[i : i + 500]
-            for r in con.execute(
-                "SELECT DISTINCT r.to_entity_id "
-                "FROM relations r "
-                "JOIN entities src ON src.id = r.from_entity_id "
-                "WHERE r.relation_type = 'supersedes' "
-                "AND COALESCE(r.context, '') != ? "
-                "AND r.from_entity_id != r.to_entity_id "
-                "AND src.archived_at IS NULL "
-                "AND src.superseded_by IS NULL "
-                "AND COALESCE(src.tier, '') NOT IN ('archive', 'quarantine') "
-                "AND r.to_entity_id IN (SELECT value FROM json_each(?))",
-                (_NOISY_SUPERSEDES_CONTEXT, json.dumps(chunk)),
-            ):
-                matched.add(int(r[0]))
-        return matched
-
-    # Schema-compat fallback for minimal test schemas missing optional columns.
-    if has_ctx:
-        rows = con.execute(
-            "SELECT r.from_entity_id, r.to_entity_id, COALESCE(r.context, '') "
-            "FROM relations r WHERE r.relation_type = 'supersedes' "
-            "AND r.from_entity_id != r.to_entity_id"
-        ).fetchall()
-        cand_edges = [(int(a), int(b)) for a, b, ctx in rows if ctx != _NOISY_SUPERSEDES_CONTEXT]
-    else:
-        rows = con.execute(
-            "SELECT r.from_entity_id, r.to_entity_id "
-            "FROM relations r WHERE r.relation_type = 'supersedes' "
-            "AND r.from_entity_id != r.to_entity_id"
-        ).fetchall()
-        cand_edges = [(int(a), int(b)) for a, b in rows]
-    if not cand_edges:
-        return set()
-    src_ids = sorted({a for a, _ in cand_edges})
-    live_srcs: set[int] = set()
-    for idx in range(0, len(src_ids), 500):
-        chunk = src_ids[idx : idx + 500]
-        cur = con.execute(
-            "SELECT * FROM entities WHERE id IN (SELECT value FROM json_each(?))",
-            (json.dumps(chunk),),
-        )
-        col_idx = {d[0].lower(): pos for pos, d in enumerate(cur.description or ())}
-        id_pos = col_idx["id"]
-        arch_pos = col_idx.get("archived_at")
-        sup_pos = col_idx.get("superseded_by")
-        tier_pos = col_idx.get("tier")
-        for srow in cur.fetchall():
-            if arch_pos is not None and srow[arch_pos] is not None:
-                continue
-            if sup_pos is not None and srow[sup_pos] is not None:
-                continue
-            if tier_pos is not None and (srow[tier_pos] or "") in ("archive", "quarantine"):
-                continue
-            live_srcs.add(int(srow[id_pos]))
-    out_ids = {b for a, b in cand_edges if a in live_srcs}
-    if candidate_ids is not None:
-        return out_ids & {int(i) for i in candidate_ids}
-    return out_ids
-
-
-def _load_curated_supersedes_by_name(
-    con: sqlite3.Connection,
-    names: list[str],
-) -> dict[str, tuple[int, str]]:
-    """Map target entity name -> (superseding_id, superseding_name) for curated `supersedes` edges."""
-    if not names:
-        return {}
-    has_rel = con.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'relations'"
-    ).fetchone()
-    if not has_rel:
-        return {}
-    rel_cols = {c[1].lower() for c in con.execute("PRAGMA table_xinfo(relations)")}
-    ent_cols = {c[1].lower() for c in con.execute("PRAGMA table_xinfo(entities)")}
-    has_ctx = "context" in rel_cols
-    has_arch = "archived_at" in ent_cols
-    has_sup = "superseded_by" in ent_cols
-    has_tier = "tier" in ent_cols
-
-    out: dict[str, tuple[int, str]] = {}
-    unique_names = list(dict.fromkeys(names))
-    if has_ctx and has_arch and has_sup and has_tier:
-        sql = (
-            "SELECT dst.name, src.id, src.name "
-            "FROM relations r "
-            "JOIN entities dst ON dst.id = r.to_entity_id "
-            "JOIN entities src ON src.id = r.from_entity_id "
-            "WHERE dst.name IN (SELECT value FROM json_each(?)) "
-            "AND r.relation_type = 'supersedes' "
-            "AND COALESCE(r.context, '') != ? "
-            "AND r.from_entity_id != r.to_entity_id "
-            "AND src.archived_at IS NULL "
-            "AND src.superseded_by IS NULL "
-            "AND COALESCE(src.tier, '') NOT IN ('archive', 'quarantine') "
-            "ORDER BY r.id DESC"
-        )
-        for i in range(0, len(unique_names), 500):
-            chunk = unique_names[i : i + 500]
-            for dst_name, src_id, src_name in con.execute(
-                sql, (json.dumps(chunk), _NOISY_SUPERSEDES_CONTEXT)
-            ):
-                out.setdefault(str(dst_name), (int(src_id), str(src_name)))
-        return out
-
-    # Schema-compat path for minimal test DBs without all optional columns.
-    live_sup_ids = _load_curated_superseded_ids(con)
-    if not live_sup_ids:
-        return {}
-    if has_ctx:
-        sql = (
-            "SELECT dst.name, dst.id, src.id, src.name, COALESCE(r.context, '') "
-            "FROM relations r "
-            "JOIN entities dst ON dst.id = r.to_entity_id "
-            "JOIN entities src ON src.id = r.from_entity_id "
-            "WHERE dst.name IN (SELECT value FROM json_each(?)) "
-            "AND r.relation_type = 'supersedes' "
-            "AND r.from_entity_id != r.to_entity_id "
-            "ORDER BY r.id DESC"
-        )
-        for i in range(0, len(unique_names), 500):
-            chunk = unique_names[i : i + 500]
-            for dst_name, dst_id, src_id, src_name, ctx in con.execute(sql, (json.dumps(chunk),)):
-                if ctx != _NOISY_SUPERSEDES_CONTEXT and int(dst_id) in live_sup_ids:
-                    out.setdefault(str(dst_name), (int(src_id), str(src_name)))
-    else:
-        sql = (
-            "SELECT dst.name, dst.id, src.id, src.name "
-            "FROM relations r "
-            "JOIN entities dst ON dst.id = r.to_entity_id "
-            "JOIN entities src ON src.id = r.from_entity_id "
-            "WHERE dst.name IN (SELECT value FROM json_each(?)) "
-            "AND r.relation_type = 'supersedes' "
-            "AND r.from_entity_id != r.to_entity_id "
-            "ORDER BY r.id DESC"
-        )
-        for i in range(0, len(unique_names), 500):
-            chunk = unique_names[i : i + 500]
-            for dst_name, dst_id, src_id, src_name in con.execute(sql, (json.dumps(chunk),)):
-                if int(dst_id) in live_sup_ids:
-                    out.setdefault(str(dst_name), (int(src_id), str(src_name)))
-    return out
-
-
 def _load_suppression_set(db_path, include_superseded: bool) -> set[int]:
     """Load suppressed entity IDs from SQLite; raises on DB failure (never fails open)."""
     con = _ro_sqlite_connect(db_path)
@@ -655,7 +468,7 @@ def _load_suppression_set(db_path, include_superseded: bool) -> set[int]:
             "OR tier IN ('archive', 'quarantine')"
         )
         sup_ids = {int(r[0]) for r in con.execute(sup_sql)}
-        sup_ids |= _load_curated_superseded_ids(con)
+        sup_ids |= load_authorized_superseded_ids(con)
         return sup_ids
     finally:
         con.close()
@@ -698,7 +511,7 @@ def _load_live_among_ids(
                 live.add(int(row[0]))
         if not include_superseded and live:
             _check_cancelled(cancel_event)
-            live -= _load_curated_superseded_ids(con, list(live))
+            live -= load_authorized_superseded_ids(con, list(live))
     finally:
         con.close()
     return live
@@ -732,6 +545,7 @@ async def semantic_recall_json(
     scope: str | None = None,
     include_superseded: bool = False,
     session_id: str | None = None,
+    session_id_source: str | None = None,
 ) -> str:
     """DENSE-only recall (Qdrant cosine), importable so other tools (hybrid_recall,
     the fused semantic_recall) reuse the exact dense path (suppression set, scope
@@ -948,14 +762,16 @@ async def semantic_recall_json(
         # ids are the entities-table ids (local_semantic_recall backfill).
         # Swallowed: telemetry must never break a retrieval.
         try:
-            from ops.retrieval_log import log_retrieval, resolve_session_id
+            from ops.retrieval_log import log_retrieval, resolve_session_identity
 
+            eff_sid, eff_src = resolve_session_identity(session_id, session_id_source)
             log_retrieval(
-                resolve_session_id(session_id),
+                eff_sid,
                 query,
                 [h.id for h in hits],
                 source="semantic_recall",
                 db_path=str(db_path),
+                session_id_source=eff_src,
             )
         except Exception as exc:
             logger.debug("semantic_recall telemetry skipped (%s)", type(exc).__name__)
@@ -1113,7 +929,7 @@ def _validity_by_name(db_path, names: list[str]) -> dict[str, dict]:
                 }
         unresolved = [nm for nm, info in out.items() if info.get("superseded_by") is None]
         if unresolved:
-            for nm, (src_id, src_name) in _load_curated_supersedes_by_name(con, unresolved).items():
+            for nm, (src_id, src_name, _ctx) in load_authorized_supersedes_by_name(con, unresolved).items():
                 out[nm]["superseded_by"] = src_id
                 out[nm]["superseded_by_name"] = src_name
     finally:
@@ -1187,6 +1003,7 @@ async def fused_recall_json(
     include_superseded: bool = False,
     deep_rerank: bool = False,
     session_id: str | None = None,
+    session_id_source: str | None = None,
 ) -> str:
     """Dense + lexical retrieval fused by RRF, with a curated-type prior and
     validity filtering. Degrades to whichever path works and says so.
@@ -1206,31 +1023,16 @@ async def fused_recall_json(
         make_lexical_path,
     )
 
-    from ops.retrieval_log import resolve_session_id
+    from ops.retrieval_log import resolve_session_identity, session_kwargs_for
 
-    eff_sid = resolve_session_id(session_id)
+    eff_sid, eff_src = resolve_session_identity(session_id, session_id_source)
     sid_arg = None if eff_sid == "unknown" else eff_sid
+    src_arg = None if eff_sid == "unknown" else eff_src
     seen: dict[str, Any] = {}
 
     async def _dense(q, n, v, s):
-        import inspect
-
         dense_kwargs: dict[str, Any] = {"include_superseded": include_superseded}
-        try:
-            sig = inspect.signature(semantic_recall_json)
-        except (TypeError, ValueError):
-            sig = None
-        if sig is not None and any(
-            p.name == "session_id"
-            and p.kind
-            in (
-                inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                inspect.Parameter.KEYWORD_ONLY,
-            )
-            or p.kind == inspect.Parameter.VAR_KEYWORD
-            for p in sig.parameters.values()
-        ):
-            dense_kwargs["session_id"] = sid_arg
+        dense_kwargs.update(session_kwargs_for(semantic_recall_json, sid_arg, src_arg))
         raw = await semantic_recall_json(
             db_path,
             q,
@@ -1264,6 +1066,7 @@ async def fused_recall_json(
             scope,
             "any",
             session_id=sid_arg,
+            session_id_source=src_arg,
         ),
         make_dense_path(_dense, viewer_agent, scope),
         pool=pool,
@@ -1539,9 +1342,9 @@ def register_semantic_vector_tools(app, db_path, search_nodes_fn=None):
                                      lexical_rank, dense_rank, deep_rerank_p?,
                                      superseded_by?, valid_until?}]}
         """
-        from ops.retrieval_log import resolve_session_id
+        from ops.retrieval_log import resolve_session_identity
 
-        sid = resolve_session_id()
+        eff_sid, eff_src = resolve_session_identity()
         return await fused_recall_json(
             db_path,
             query,
@@ -1551,5 +1354,6 @@ def register_semantic_vector_tools(app, db_path, search_nodes_fn=None):
             search_nodes_fn=search_nodes_fn,
             include_superseded=include_superseded,
             deep_rerank=deep_rerank,
-            session_id=None if sid == "unknown" else sid,
+            session_id=None if eff_sid == "unknown" else eff_sid,
+            session_id_source=None if eff_sid == "unknown" else eff_src,
         )

@@ -229,6 +229,7 @@ class MemoryClient:
         scope: Optional[str] = None,
         match: Optional[str] = None,
         session_id: Optional[str] = None,
+        session_id_source: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Search entities (async). scope restricts to one project folder.
 
@@ -246,6 +247,8 @@ class MemoryClient:
             params["match"] = match
         if session_id:
             params["session_id"] = session_id
+        if session_id_source:
+            params["session_id_source"] = session_id_source
         return await self._send_request("search_nodes", params)
 
     def search_nodes_sync(
@@ -255,6 +258,7 @@ class MemoryClient:
         viewer_agent: Optional[str] = None,
         scope: Optional[str] = None,
         session_id: Optional[str] = None,
+        session_id_source: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Search entities (sync). scope restricts to one project folder."""
         params: Dict[str, Any] = {
@@ -265,6 +269,8 @@ class MemoryClient:
         }
         if session_id:
             params["session_id"] = session_id
+        if session_id_source:
+            params["session_id_source"] = session_id_source
         return self._send_request_sync("search_nodes", params)
 
     async def get_memory_status(self) -> Dict[str, Any]:

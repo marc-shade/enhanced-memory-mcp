@@ -1205,26 +1205,14 @@ async def search_nodes(
     """
     try:
         # Delegate to memory-db service for concurrent access
-        import inspect
-        from ops.retrieval_log import resolve_session_id
+        from ops.retrieval_log import resolve_session_identity, session_kwargs_for
 
-        sid = resolve_session_id()
-        search_kwargs: dict = {}
-        try:
-            sig = inspect.signature(memory_client.search_nodes)
-        except (TypeError, ValueError):
-            sig = None
-        if sig is not None and any(
-            p.name == "session_id"
-            and p.kind
-            in (
-                inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                inspect.Parameter.KEYWORD_ONLY,
-            )
-            or p.kind == inspect.Parameter.VAR_KEYWORD
-            for p in sig.parameters.values()
-        ):
-            search_kwargs["session_id"] = None if sid == "unknown" else sid
+        sid, sid_src = resolve_session_identity()
+        sid_arg = None if sid == "unknown" else sid
+        src_arg = None if sid == "unknown" else sid_src
+        search_kwargs = session_kwargs_for(
+            memory_client.search_nodes, sid_arg, src_arg
+        )
         response = await memory_client.search_nodes(
             query,
             limit,
@@ -1266,6 +1254,33 @@ async def search_nodes(
             unreachable=isinstance(e, _UNREACHABLE_ERRORS),
             query=query,
         )
+
+
+@app.tool()
+async def list_hidden_entities(
+    limit: int = 100,
+    offset: int = 0,
+    reason_filter: str | None = None,
+) -> dict:
+    """List hidden memory entries together with the exact reason(s) each is excluded from search.
+
+    Read-only audit tool covering archived entries, archive/quarantine tiers,
+    direct `superseded_by` (integer ID or string name), expired `valid_until`,
+    and authorized `supersedes` graph relations.
+    """
+    try:
+        import supersession_filter
+
+        return await asyncio.to_thread(
+            supersession_filter.list_hidden_entities,
+            DB_PATH,
+            limit=limit,
+            offset=offset,
+            reason_filter=reason_filter,
+        )
+    except Exception as e:
+        logger.error(f"Error listing hidden entities: {e}")
+        return {"success": False, "error": str(e)}
 
 
 # NEW GIT-LIKE TOOLS

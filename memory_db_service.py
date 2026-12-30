@@ -929,6 +929,7 @@ class MemoryDatabase:
         match: str = "all",
         count_access: bool = False,
         session_id: Optional[str] = None,
+        session_id_source: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Search for entities matching the query.
 
@@ -1050,80 +1051,11 @@ class MemoryDatabase:
             has_viewer = bool(viewer_agent)
             full_cols = bool(self._has_archived_at and self._has_superseded_by)
 
-            # Explicit curated `relations.relation_type = 'supersedes'` edges (excluding
-            # noisy `graph_enrichment_nightly` heuristic edges, self-loops, and dead sources).
-            curated_sup_ids: set[int] = set()
-            if cursor.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'relations'"
-            ).fetchone():
-                rel_cols = {
-                    r[1].lower()
-                    for r in cursor.execute("PRAGMA table_info(relations)").fetchall()
-                }
-                has_rel_ctx = "context" in rel_cols
-                if full_cols and has_rel_ctx:
-                    curated_sup_ids = {
-                        int(r[0])
-                        for r in cursor.execute(
-                            """
-                            SELECT DISTINCT r.to_entity_id
-                            FROM relations r
-                            JOIN entities src ON src.id = r.from_entity_id
-                            WHERE r.relation_type = 'supersedes'
-                              AND COALESCE(r.context, '') != 'graph_enrichment_nightly'
-                              AND r.from_entity_id != r.to_entity_id
-                              AND src.archived_at IS NULL
-                              AND src.superseded_by IS NULL
-                              AND COALESCE(src.tier, '') NOT IN ('archive', 'quarantine')
-                            """
-                        ).fetchall()
-                    }
-                elif full_cols:
-                    curated_sup_ids = {
-                        int(r[0])
-                        for r in cursor.execute(
-                            """
-                            SELECT DISTINCT r.to_entity_id
-                            FROM relations r
-                            JOIN entities src ON src.id = r.from_entity_id
-                            WHERE r.relation_type = 'supersedes'
-                              AND r.from_entity_id != r.to_entity_id
-                              AND src.archived_at IS NULL
-                              AND src.superseded_by IS NULL
-                              AND COALESCE(src.tier, '') NOT IN ('archive', 'quarantine')
-                            """
-                        ).fetchall()
-                    }
-                elif has_rel_ctx:
-                    curated_sup_ids = {
-                        int(r[0])
-                        for r in cursor.execute(
-                            """
-                            SELECT DISTINCT r.to_entity_id
-                            FROM relations r
-                            JOIN entities src ON src.id = r.from_entity_id
-                            WHERE r.relation_type = 'supersedes'
-                              AND COALESCE(r.context, '') != 'graph_enrichment_nightly'
-                              AND r.from_entity_id != r.to_entity_id
-                              AND COALESCE(src.tier, '') NOT IN ('archive', 'quarantine')
-                            """
-                        ).fetchall()
-                    }
-                else:
-                    curated_sup_ids = {
-                        int(r[0])
-                        for r in cursor.execute(
-                            """
-                            SELECT DISTINCT r.to_entity_id
-                            FROM relations r
-                            JOIN entities src ON src.id = r.from_entity_id
-                            WHERE r.relation_type = 'supersedes'
-                              AND r.from_entity_id != r.to_entity_id
-                              AND COALESCE(src.tier, '') NOT IN ('archive', 'quarantine')
-                            """
-                        ).fetchall()
-                    }
+            # Single shared helper (one static SQL on standard schemas) enforcing
+            # writer-rank authorization, auto_memory immunity, and nightly-edge exclusion.
+            import supersession_filter
 
+            curated_sup_ids = supersession_filter.load_authorized_superseded_ids(cursor)
             fetch_limit = limit + len(curated_sup_ids)
 
             def _drop_curated_superseded(
@@ -1816,17 +1748,19 @@ class MemoryDatabase:
                 conn.commit()
 
             # Append-only retrieval telemetry. Swallowed: telemetry must never
-            # break a retrieval. Resolves caller session_id from request param,
-            # FastMCP Context, or session env vars, falling back to "unknown".
+            # break a retrieval. Records both session_id and session_id_source
+            # ('chat', 'connection', 'none') so connection UUIDs never mask missing chat IDs.
             try:
-                from ops.retrieval_log import log_retrieval, resolve_session_id
+                from ops.retrieval_log import log_retrieval, resolve_session_identity
 
+                eff_sid, eff_src = resolve_session_identity(session_id, session_id_source)
                 log_retrieval(
-                    resolve_session_id(session_id),
+                    eff_sid,
                     query,
                     [r["id"] for r in results],
                     source="search_nodes",
                     db_path=str(self.db_path),
+                    session_id_source=eff_src,
                 )
             except Exception as exc:
                 logger.debug("search_nodes telemetry skipped (%s)", type(exc).__name__)
@@ -2023,6 +1957,7 @@ class MemoryDBServer:
                 "any" if params.get("match") == "any" else "all",
                 count_access=params.get("count_access") is True,
                 session_id=params.get("session_id"),
+                session_id_source=params.get("session_id_source"),
             )
         if method == "get_memory_status":
             return self.db.get_memory_status()
