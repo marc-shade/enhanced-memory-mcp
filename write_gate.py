@@ -557,9 +557,10 @@ def rank_to_keep(existing_rank: int, former_type: str) -> int:
 
     The user's own entry stays the user's own. Its former type says so where the column does
     not: rows from before the column have the default there, and imported ones have no version
-    that remembers the type (all 1375 on macmini, 2026-12-30).
+    that remembers the type (all 1375 on macmini, 2026-12-30). That default is TRUST_TOOL; an
+    entry of an automatic job (TRUST_ASSISTANT) has its rank from its writer, whatever its type.
     """
-    if resolve_trust_rank(None, former_type) == TRUST_USER:
+    if existing_rank == TRUST_TOOL and resolve_trust_rank(None, former_type) == TRUST_USER:
         return TRUST_USER
     return existing_rank
 

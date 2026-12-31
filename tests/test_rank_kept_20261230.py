@@ -46,6 +46,14 @@ def test_a_write_raises_the_rank_of_no_other_entry(store, notes):  # noqa: F811
     assert store.sql("SELECT trust_rank FROM entities") == [(write_gate.TRUST_ASSISTANT,)]
 
 
+@pytest.mark.parametrize("kind", ["auto_memory/feedback", "user_profile"])
+def test_an_automatic_job_does_not_get_the_users_rank_by_writing_twice(store, notes, kind):  # noqa: F811
+    notes("dreamed", kind=kind, origin=DREAM)
+    for text in ("walnut dreamed again", "walnut dreamed a third time"):
+        store.write("dreamed", text, kind=kind, origin=DREAM)
+        assert store.sql("SELECT trust_rank FROM entities") == [(write_gate.TRUST_ASSISTANT,)]
+
+
 def test_a_tool_cannot_undo_what_the_user_did(store, notes, replace, tools):  # noqa: F811
     ids = notes("new", "old")
     assert replace(ids["new"], ids["old"], origin=USER)["success"]

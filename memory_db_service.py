@@ -265,6 +265,7 @@ class MemoryDatabase:
 
         conn.commit()
         conn.close()
+        self._ensure_search_log_tables()
         logger.info(f"Database initialized at {self.db_path}")
 
     # Columns the production store carries beyond the CREATE TABLE above, with
@@ -410,6 +411,25 @@ class MemoryDatabase:
                         logger.warning("could not add %s.%s: %s", name, col, exc)
         finally:
             scratch.close()
+
+    def _ensure_search_log_tables(self) -> None:
+        """Create the tables of the search log, so that the first search is logged too.
+
+        Until 2026-12-31 the service left that to `ops/retrieval_log.py` and the citation job. A
+        store on a node without them (music) answered searches and logged none of them.
+        A search does not need its log, so a failure here is told and does not stop the start.
+        It comes after the commit of the main tables: it uses a connection of its own.
+        """
+        try:
+            from ops.retrieval_log import init_schema
+
+            init_schema(str(self.db_path))
+        except Exception as exc:
+            logger.warning(
+                "search log not complete (%s: %s); searches answer, but may not be logged",
+                type(exc).__name__,
+                exc,
+            )
 
     def _ensure_version_tables(self, cursor) -> None:
         cursor.execute(
