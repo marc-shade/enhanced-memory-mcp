@@ -343,16 +343,22 @@ def make_lexical_path(
     match=None,
     session_id=None,
     session_id_source=None,
+    record_telemetry: bool = True,
 ) -> PathFn:
     """Adapt an async search_nodes(query, limit, viewer_agent, scope) -> dict.
 
     `match`, when given, is passed as a fifth argument ("any" = OR the content
     terms, for question-style queries); without it the call keeps the
     four-argument form every existing search_nodes_fn accepts. When `session_id`
-    is set, `session_kwargs_for()` forwards accepted telemetry kwargs once using
-    a cached signature probe.
+    or `record_telemetry=False` is set, `session_kwargs_for()` forwards accepted
+    telemetry kwargs once using a cached signature probe.
     """
-    kwargs = session_kwargs_for(search_nodes_fn, session_id, session_id_source)
+    kwargs = session_kwargs_for(
+        search_nodes_fn,
+        session_id,
+        session_id_source,
+        record_telemetry=record_telemetry,
+    )
 
     async def path(query: str, pool: int) -> PathResult:
         try:
@@ -436,6 +442,7 @@ def register_hybrid_recall_tools(app, db_path, search_nodes_fn):
         scope: str | None = None,
         use_memrl: bool | None = None,
         domain: str | None = None,
+        record_telemetry: bool = True,
     ) -> dict[str, Any]:
         """Lexical + semantic search fused by Reciprocal Rank Fusion (k=60).
 
@@ -459,6 +466,9 @@ def register_hybrid_recall_tools(app, db_path, search_nodes_fn):
                 Q-utility reranking (default follows
                 ENHANCED_MEMORY_MEMRL_PHASE_B, which defaults off).
             domain: Optional domain hint for domain-scoped Q-utility lookup.
+            record_telemetry: Append returned entity IDs to retrieval_log
+                (default True). Set False for offline/blind evaluations so
+                benchmark queries do not pollute live retrieval telemetry.
 
         Returns:
             {query, mode, fusion, count, results: [{name, entity_type,
@@ -472,7 +482,12 @@ def register_hybrid_recall_tools(app, db_path, search_nodes_fn):
         src_arg = None if sid == "unknown" else sid_src
 
         async def _dense(q, n, v, s):
-            dense_kw = session_kwargs_for(semantic_recall_json, sid_arg, src_arg)
+            dense_kw = session_kwargs_for(
+                semantic_recall_json,
+                sid_arg,
+                src_arg,
+                record_telemetry=record_telemetry,
+            )
             return await semantic_recall_json(db_path, q, n, v, s, **dense_kw)
 
         return await hybrid_search(
@@ -484,6 +499,7 @@ def register_hybrid_recall_tools(app, db_path, search_nodes_fn):
                 scope,
                 session_id=sid_arg,
                 session_id_source=src_arg,
+                record_telemetry=record_telemetry,
             ),
             make_dense_path(_dense, viewer_agent, scope),
             use_memrl=use_memrl,

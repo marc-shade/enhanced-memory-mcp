@@ -942,6 +942,7 @@ class MemoryDatabase:
         count_access: bool = False,
         session_id: Optional[str] = None,
         session_id_source: Optional[str] = None,
+        record_telemetry: bool = True,
     ) -> Dict[str, Any]:
         """Search for entities matching the query.
 
@@ -1759,19 +1760,22 @@ class MemoryDatabase:
             # ('chat', 'connection', 'none') so connection UUIDs never mask missing chat IDs.
             # This service is shared by all chats: it logs the id the caller sent, or
             # 'unknown'/'none', and never looks for one in its own environment.
-            try:
-                from ops.retrieval_log import log_retrieval
+            if record_telemetry:
+                try:
+                    from ops.retrieval_log import log_retrieval
 
-                log_retrieval(
-                    session_id,
-                    query,
-                    [r["id"] for r in results],
-                    source="search_nodes",
-                    db_path=str(self.db_path),
-                    session_id_source=session_id_source,
-                )
-            except Exception as exc:
-                logger.debug("search_nodes telemetry skipped (%s)", type(exc).__name__)
+                    log_retrieval(
+                        session_id,
+                        query,
+                        [r["id"] for r in results],
+                        source="search_nodes",
+                        db_path=str(self.db_path),
+                        session_id_source=session_id_source,
+                    )
+                except Exception as exc:
+                    logger.debug(
+                        "search_nodes telemetry skipped (%s)", type(exc).__name__
+                    )
 
             response = {
                 "success": True,
@@ -1966,6 +1970,7 @@ class MemoryDBServer:
                 count_access=params.get("count_access") is True,
                 session_id=params.get("session_id"),
                 session_id_source=params.get("session_id_source"),
+                record_telemetry=params.get("record_telemetry") is not False,
             )
         if method == "get_memory_status":
             return self.db.get_memory_status()
@@ -2066,10 +2071,11 @@ async def main():
 
     # Handle shutdown signals
     loop = asyncio.get_event_loop()
+    stops = []
 
     def signal_handler():
         logger.info("Received shutdown signal")
-        asyncio.create_task(server.stop())
+        stops.append(asyncio.create_task(server.stop()))
 
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, signal_handler)
@@ -2081,6 +2087,13 @@ async def main():
         # only symptom is that somebody else's memory store reads as empty.
         logger.error("%s", exc)
         return 2
+    except asyncio.CancelledError:
+        # Closing the server cancels serve_forever(). After a stop signal that
+        # is the normal end; without one, or when this task itself is cancelled,
+        # something else ended the service. A stop that failed raises here.
+        if not stops or asyncio.current_task().cancelling():
+            raise
+        await asyncio.gather(*stops)
     except KeyboardInterrupt:
         logger.info("Keyboard interrupt received")
     finally:

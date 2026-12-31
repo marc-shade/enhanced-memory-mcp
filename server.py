@@ -1303,6 +1303,7 @@ async def search_nodes(
     limit: int = 10,
     viewer_agent: Optional[str] = None,
     scope: Optional[str] = None,
+    record_telemetry: bool = True,
 ) -> dict[str, Any]:
     """
     Search for entities by name or type with automatic version history.
@@ -1322,6 +1323,9 @@ async def search_nodes(
             returns the top 10 WITHIN that project rather than whatever survives
             filtering a global top 10. Errors rather than silently returning
             everything if the scope table is missing.
+        record_telemetry: Append returned entity IDs to retrieval_log (default
+            True). Set False for offline/blind evaluations so benchmark queries
+            do not pollute live retrieval telemetry.
 
     Returns:
         List of matching entities with version information. On a node that
@@ -1336,7 +1340,10 @@ async def search_nodes(
         sid_arg = None if sid == "unknown" else sid
         src_arg = None if sid == "unknown" else sid_src
         search_kwargs = session_kwargs_for(
-            memory_client.search_nodes, sid_arg, src_arg
+            memory_client.search_nodes,
+            sid_arg,
+            src_arg,
+            record_telemetry=record_telemetry,
         )
         response = await memory_client.search_nodes(
             query,

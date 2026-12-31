@@ -146,17 +146,17 @@ def resolve_session_id(explicit: str | None = None) -> str:
 
 
 @functools.lru_cache(maxsize=128)
-def _accepted_session_params(fn: Any) -> tuple[bool, bool]:
-    """Cached signature probe returning `(accepts_session_id, accepts_session_id_source)`."""
+def _accepted_telemetry_params(fn: Any) -> tuple[bool, bool, bool]:
+    """Cached signature probe returning `(accepts_session_id, accepts_session_id_source, accepts_record_telemetry)`."""
     try:
         sig = inspect.signature(fn)
     except (TypeError, ValueError):
-        return False, False
+        return False, False, False
     has_var_kw = any(
         p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
     )
     if has_var_kw:
-        return True, True
+        return True, True, True
     kw_kinds = (
         inspect.Parameter.POSITIONAL_OR_KEYWORD,
         inspect.Parameter.KEYWORD_ONLY,
@@ -168,6 +168,16 @@ def _accepted_session_params(fn: Any) -> tuple[bool, bool]:
         p.name == "session_id_source" and p.kind in kw_kinds
         for p in sig.parameters.values()
     )
+    accepts_rec = any(
+        p.name == "record_telemetry" and p.kind in kw_kinds
+        for p in sig.parameters.values()
+    )
+    return accepts_sid, accepts_src, accepts_rec
+
+
+def _accepted_session_params(fn: Any) -> tuple[bool, bool]:
+    """Backward-compatible wrapper returning `(accepts_session_id, accepts_session_id_source)`."""
+    accepts_sid, accepts_src, _ = _accepted_telemetry_params(fn)
     return accepts_sid, accepts_src
 
 
@@ -175,15 +185,17 @@ def session_kwargs_for(
     fn: Any,
     session_id: str | None,
     session_id_source: str | None = None,
+    *,
+    record_telemetry: bool = True,
 ) -> dict[str, Any]:
-    """Build session telemetry kwargs accepted by `fn` with cached signature lookup.
+    """Build session/telemetry kwargs accepted by `fn` with cached signature lookup.
 
     Logs explicitly (never silently drops without trace) when a legacy test stand-in
-    omits `session_id` or `session_id_source`.
+    omits `session_id`, `session_id_source`, or `record_telemetry`.
     """
-    if session_id is None and session_id_source is None:
+    if session_id is None and session_id_source is None and record_telemetry is not False:
         return {}
-    accepts_sid, accepts_src = _accepted_session_params(fn)
+    accepts_sid, accepts_src, accepts_rec = _accepted_telemetry_params(fn)
     out: dict[str, Any] = {}
     if session_id is not None:
         if accepts_sid:
@@ -199,6 +211,14 @@ def session_kwargs_for(
         else:
             logger.debug(
                 "telemetry: %s does not accept session_id_source; omitting kwarg",
+                getattr(fn, "__qualname__", repr(fn)),
+            )
+    if record_telemetry is False:
+        if accepts_rec:
+            out["record_telemetry"] = False
+        else:
+            logger.debug(
+                "telemetry: %s does not accept record_telemetry; omitting kwarg",
                 getattr(fn, "__qualname__", repr(fn)),
             )
     return out

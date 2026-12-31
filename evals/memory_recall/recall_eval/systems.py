@@ -122,13 +122,14 @@ def _as_obj(raw: Any, tool: str) -> dict[str, Any]:
 
 class ServerSystem:
     def __init__(self, kind: str, call_tool: CallTool, allow_degraded: bool = False,
-                 aliases: dict[str, str] | None = None):
+                 aliases: dict[str, str] | None = None, record_telemetry: bool = False):
         if kind not in ("lexical", "dense", "fused"):
             raise ValueError(f"unknown server system kind {kind!r}")
         self.kind = kind
         self.name = f"server_{kind}"
         self._call = call_tool
         self._allow_degraded = allow_degraded
+        self._record_telemetry = bool(record_telemetry)
         # server entity name -> query-file id (file stem). Real memory entities are
         # named by their frontmatter name or a dashed stem, not the raw stem; names
         # not in the map pass through unchanged.
@@ -137,14 +138,20 @@ class ServerSystem:
     def _id(self, name: str) -> str:
         return self._aliases.get(name, name)
 
+    def _tool_args(self, query: str, pool: int) -> dict[str, Any]:
+        args: dict[str, Any] = {"query": query, "limit": pool}
+        if not self._record_telemetry:
+            args["record_telemetry"] = False
+        return args
+
     async def _lexical(self, query: str, pool: int) -> tuple[list[str], float]:
-        obj = _as_obj(await self._call("search_nodes", {"query": query, "limit": pool}), "search_nodes")
+        obj = _as_obj(await self._call("search_nodes", self._tool_args(query, pool)), "search_nodes")
         rows = [r for r in obj.get("results", []) if isinstance(r, dict) and r.get("name")]
         top = max((float(r.get("confidence") or 0.0) for r in rows), default=0.0)
         return [self._id(r["name"]) for r in rows], top
 
     async def _dense(self, query: str, pool: int) -> tuple[list[str], float]:
-        obj = _as_obj(await self._call("semantic_recall", {"query": query, "limit": pool}), "semantic_recall")
+        obj = _as_obj(await self._call("semantic_recall", self._tool_args(query, pool)), "semantic_recall")
         rows = [r for r in obj.get("results", []) if isinstance(r, dict) and r.get("name")]
         top = max((float(r.get("score") or 0.0) for r in rows), default=0.0)
         return [self._id(r["name"]) for r in rows], top
@@ -156,7 +163,7 @@ class ServerSystem:
         if self.kind == "dense":
             ids, top = await self._dense(query, pool)
             return Retrieval(tuple(ids), top)
-        obj = _as_obj(await self._call("hybrid_recall", {"query": query, "limit": pool}), "hybrid_recall")
+        obj = _as_obj(await self._call("hybrid_recall", self._tool_args(query, pool)), "hybrid_recall")
         if obj.get("mode") != "hybrid" and not self._allow_degraded:
             raise ServerError(f"hybrid_recall degraded to {obj.get('mode')!r}: {obj.get('degraded')}")
         ids = [self._id(r["name"]) for r in obj.get("results", []) if isinstance(r, dict) and r.get("name")]

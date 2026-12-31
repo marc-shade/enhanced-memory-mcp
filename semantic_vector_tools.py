@@ -536,6 +536,7 @@ async def semantic_recall_json(
     include_superseded: bool = False,
     session_id: str | None = None,
     session_id_source: str | None = None,
+    record_telemetry: bool = True,
 ) -> str:
     """DENSE-only recall (Qdrant cosine), importable so other tools (hybrid_recall,
     the fused semantic_recall) reuse the exact dense path (suppression set, scope
@@ -751,20 +752,25 @@ async def semantic_recall_json(
         # Append-only retrieval telemetry for the vector path. Qdrant point
         # ids are the entities-table ids (local_semantic_recall backfill).
         # Swallowed: telemetry must never break a retrieval.
-        try:
-            from ops.retrieval_log import log_retrieval, resolve_session_identity
+        if record_telemetry:
+            try:
+                from ops.retrieval_log import log_retrieval, resolve_session_identity
 
-            eff_sid, eff_src = resolve_session_identity(session_id, session_id_source)
-            log_retrieval(
-                eff_sid,
-                query,
-                [h.id for h in hits],
-                source="semantic_recall",
-                db_path=str(db_path),
-                session_id_source=eff_src,
-            )
-        except Exception as exc:
-            logger.debug("semantic_recall telemetry skipped (%s)", type(exc).__name__)
+                eff_sid, eff_src = resolve_session_identity(
+                    session_id, session_id_source
+                )
+                log_retrieval(
+                    eff_sid,
+                    query,
+                    [h.id for h in hits],
+                    source="semantic_recall",
+                    db_path=str(db_path),
+                    session_id_source=eff_src,
+                )
+            except Exception as exc:
+                logger.debug(
+                    "semantic_recall telemetry skipped (%s)", type(exc).__name__
+                )
         payload = {
             "query": query,
             "count": len(results),
@@ -989,6 +995,7 @@ async def fused_recall_json(
     deep_rerank: bool = False,
     session_id: str | None = None,
     session_id_source: str | None = None,
+    record_telemetry: bool = True,
 ) -> str:
     """Dense + lexical retrieval fused by RRF, with a curated-type prior and
     validity filtering. Degrades to whichever path works and says so.
@@ -1017,7 +1024,14 @@ async def fused_recall_json(
 
     async def _dense(q, n, v, s):
         dense_kwargs: dict[str, Any] = {"include_superseded": include_superseded}
-        dense_kwargs.update(session_kwargs_for(semantic_recall_json, sid_arg, src_arg))
+        dense_kwargs.update(
+            session_kwargs_for(
+                semantic_recall_json,
+                sid_arg,
+                src_arg,
+                record_telemetry=record_telemetry,
+            )
+        )
         raw = await semantic_recall_json(
             db_path,
             q,
@@ -1052,6 +1066,7 @@ async def fused_recall_json(
             "any",
             session_id=sid_arg,
             session_id_source=src_arg,
+            record_telemetry=record_telemetry,
         ),
         make_dense_path(_dense, viewer_agent, scope),
         pool=pool,
@@ -1220,16 +1235,17 @@ async def fused_recall_json(
         s1_hits = sum(1 for r in results if r.get("lexical_rank") is not None)
         s2_hits = len(results)
         top_rrf = float(results[0].get("rrf_score", 0.0)) if results else 0.0
-        await asyncio.to_thread(
-            record_substrate_outcome,
-            query,
-            neural_routing,
-            s1_hits=s1_hits,
-            s2_hits=s2_hits,
-            s3_hits=len(graph_neighbors),
-            s4_hit=distilled_strategy is not None,
-            top_rrf=top_rrf,
-        )
+        if record_telemetry:
+            await asyncio.to_thread(
+                record_substrate_outcome,
+                query,
+                neural_routing,
+                s1_hits=s1_hits,
+                s2_hits=s2_hits,
+                s3_hits=len(graph_neighbors),
+                s4_hit=distilled_strategy is not None,
+                top_rrf=top_rrf,
+            )
     except Exception as exc:
         logger.warning("semantic_recall: neural live serving skipped (%s)", exc)
         neural_routing = {
@@ -1288,6 +1304,7 @@ def register_semantic_vector_tools(app, db_path, search_nodes_fn=None):
         scope: str | None = None,
         include_superseded: bool = False,
         deep_rerank: bool = False,
+        record_telemetry: bool = True,
     ) -> str:
         """Memory recall by meaning AND wording: dense vector search fused with
         lexical (FTS5) search by Reciprocal Rank Fusion (k=60).
@@ -1319,6 +1336,10 @@ def register_semantic_vector_tools(app, db_path, search_nodes_fn=None):
             deep_rerank: Optional single-pass SystemOne neural reranking (default
                 False; uses local `nemotron-3.5-decision:latest` `/v1/systemone`
                 when installed, fail-soft otherwise).
+            record_telemetry: Append returned entity IDs to retrieval_log and
+                record neural substrate outcomes (default True). Set False for
+                offline/blind evaluations so benchmark queries do not pollute
+                live telemetry.
 
         Returns:
             JSON string: {query, count, confidence, low_confidence, mode, fusion,
@@ -1341,4 +1362,5 @@ def register_semantic_vector_tools(app, db_path, search_nodes_fn=None):
             deep_rerank=deep_rerank,
             session_id=None if eff_sid == "unknown" else eff_sid,
             session_id_source=None if eff_sid == "unknown" else eff_src,
+            record_telemetry=record_telemetry,
         )

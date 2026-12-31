@@ -75,10 +75,10 @@ async def main() -> None:
     mdb = MemoryDatabase(Path(db))
 
     async def search_nodes(q, n, v, s):
-        return mdb.search_nodes(q, n, v, s)
+        return mdb.search_nodes(q, n, v, s, record_telemetry=False)
 
     async def dense_json(q, n, v, s):
-        return await semantic_recall_json(Path(db), q, n, v, s)
+        return await semantic_recall_json(Path(db), q, n, v, s, record_telemetry=False)
 
     lex = make_lexical_path(search_nodes)
     den = make_dense_path(dense_json)

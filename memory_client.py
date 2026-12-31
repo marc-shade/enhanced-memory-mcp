@@ -230,12 +230,14 @@ class MemoryClient:
         match: Optional[str] = None,
         session_id: Optional[str] = None,
         session_id_source: Optional[str] = None,
+        record_telemetry: bool = True,
     ) -> Dict[str, Any]:
         """Search entities (async). scope restricts to one project folder.
 
         match="any" ORs the content terms (for natural-language questions);
         the default requires all terms. A service that predates the parameter
-        ignores it and answers with all-terms matching.
+        ignores it and answers with all-terms matching. Set record_telemetry=False
+        for offline evaluations so benchmark queries do not write to retrieval_log.
         """
         params: Dict[str, Any] = {
             "query": query,
@@ -249,6 +251,8 @@ class MemoryClient:
             params["session_id"] = session_id
         if session_id_source:
             params["session_id_source"] = session_id_source
+        if record_telemetry is False:
+            params["record_telemetry"] = False
         return await self._send_request("search_nodes", params)
 
     def search_nodes_sync(
@@ -259,6 +263,7 @@ class MemoryClient:
         scope: Optional[str] = None,
         session_id: Optional[str] = None,
         session_id_source: Optional[str] = None,
+        record_telemetry: bool = True,
     ) -> Dict[str, Any]:
         """Search entities (sync). scope restricts to one project folder."""
         params: Dict[str, Any] = {
@@ -271,6 +276,8 @@ class MemoryClient:
             params["session_id"] = session_id
         if session_id_source:
             params["session_id_source"] = session_id_source
+        if record_telemetry is False:
+            params["record_telemetry"] = False
         return self._send_request_sync("search_nodes", params)
 
     async def get_memory_status(self) -> Dict[str, Any]:
