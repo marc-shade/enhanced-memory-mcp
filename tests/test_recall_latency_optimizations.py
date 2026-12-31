@@ -9,7 +9,7 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -21,8 +21,39 @@ import embedding_providers as ep  # noqa: E402
 import hybrid_recall_tools as hrt  # noqa: E402
 import memory_db_service as mds  # noqa: E402
 import ops.retrieval_log as rl  # noqa: E402
-import qdrant_client  # noqa: E402
 import semantic_vector_tools as svt  # noqa: E402
+
+try:
+    import qdrant_client as _real_qdrant_client  # noqa: E402
+except ModuleNotFoundError:
+    _real_qdrant_client = None
+
+
+def _patch_qdrant_client(monkeypatch: pytest.MonkeyPatch, client_cls: type) -> None:
+    """Bind `qdrant_client.QdrantClient` whether or not optional `qdrant-client` is installed."""
+    if _real_qdrant_client is not None:
+        monkeypatch.setattr(_real_qdrant_client, "QdrantClient", client_cls)
+        return
+
+    models_mod = ModuleType("qdrant_client.models")
+
+    class HasIdCondition:
+        def __init__(self, *, has_id):
+            self.has_id = list(has_id)
+
+    class Filter:
+        def __init__(self, *, must=None, must_not=None):
+            self.must = must
+            self.must_not = must_not
+
+    models_mod.HasIdCondition = HasIdCondition  # type: ignore[attr-defined]
+    models_mod.Filter = Filter  # type: ignore[attr-defined]
+
+    qc_mod = ModuleType("qdrant_client")
+    qc_mod.QdrantClient = client_cls  # type: ignore[attr-defined]
+    qc_mod.models = models_mod  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "qdrant_client", qc_mod)
+    monkeypatch.setitem(sys.modules, "qdrant_client.models", models_mod)
 
 
 class _MiniApp:
@@ -104,7 +135,7 @@ def test_semantic_recall_caches_qdrant_scroll_and_client_and_respects_ttl_zero(
             kept.sort(key=lambda p: -p.score)
             return SimpleNamespace(points=kept[:limit])
 
-    monkeypatch.setattr(qdrant_client, "QdrantClient", FakeQdrant)
+    _patch_qdrant_client(monkeypatch, FakeQdrant)
     monkeypatch.setenv("MEMORY_QDRANT_INDEXED_IDS_TTL_S", "60")
 
     for _ in range(3):
@@ -159,7 +190,7 @@ def test_semantic_recall_fail_closed_refreshes_cache_when_new_point_retired_mid_
             kept.sort(key=lambda p: -p.score)
             return SimpleNamespace(points=kept[:limit])
 
-    monkeypatch.setattr(qdrant_client, "QdrantClient", FakeQdrant)
+    _patch_qdrant_client(monkeypatch, FakeQdrant)
     monkeypatch.setenv("MEMORY_QDRANT_INDEXED_IDS_TTL_S", "60")
 
     out1 = json.loads(asyncio.run(svt.semantic_recall_json(db_path, "q", limit=2)))
@@ -225,7 +256,7 @@ def test_failed_suppression_read_fails_closed_and_hybrid_degrades_to_lexical(
             qdrant_counts["queries"] += 1
             return SimpleNamespace(points=points[:limit])
 
-    monkeypatch.setattr(qdrant_client, "QdrantClient", FakeQdrant)
+    _patch_qdrant_client(monkeypatch, FakeQdrant)
 
     # Direct dense call must fail closed BEFORE touching Qdrant.
     dense_out = json.loads(asyncio.run(svt.semantic_recall_json(db_path, "q", limit=2)))
@@ -318,7 +349,7 @@ def test_mid_flight_quarantine_during_embedding_is_dropped_and_refilled(
                 return SimpleNamespace(points=kept[:limit])
 
         monkeypatch.setattr(ep, "embed_with_fallback", slow_embed)
-        monkeypatch.setattr(qdrant_client, "QdrantClient", FakeQdrant)
+        _patch_qdrant_client(monkeypatch, FakeQdrant)
 
         async def lex_search_nodes(query, limit, viewer=None, scope=None, match=None):
             # Lexical ran BEFORE quarantine and legitimately returned live_alpha at rank 1.
@@ -485,7 +516,7 @@ def test_archive_tier_with_null_archived_at_is_excluded(
             kept.sort(key=lambda p: -p.score)
             return SimpleNamespace(points=kept[:limit])
 
-    monkeypatch.setattr(qdrant_client, "QdrantClient", FakeQdrant)
+    _patch_qdrant_client(monkeypatch, FakeQdrant)
     monkeypatch.setattr(
         ep,
         "embed_with_fallback",
@@ -631,7 +662,7 @@ def test_qdrant_client_replacement_evicts_closes_and_retries_once(
             kept.sort(key=lambda p: -p.score)
             return SimpleNamespace(points=kept[:limit])
 
-    monkeypatch.setattr(qdrant_client, "QdrantClient", FakeQdrant)
+    _patch_qdrant_client(monkeypatch, FakeQdrant)
     monkeypatch.setenv("MEMORY_QDRANT_INDEXED_IDS_TTL_S", "60")
 
     out1 = json.loads(asyncio.run(svt.semantic_recall_json(db_path, "q", limit=2)))
@@ -795,7 +826,7 @@ def test_over_cap_suppression_refills_live_hits_ranked_below_initial_limit(
             assert query_filter is None or not query_filter.must_not
             return SimpleNamespace(points=points[:limit])
 
-    monkeypatch.setattr(qdrant_client, "QdrantClient", OverCapQdrant)
+    _patch_qdrant_client(monkeypatch, OverCapQdrant)
 
     out = json.loads(asyncio.run(svt.semantic_recall_json(db_path, "q", limit=2)))
     assert [r["name"] for r in out["results"]] == ["live_alpha", "live_beta"]
@@ -1019,7 +1050,7 @@ def test_eviction_defers_closing_retired_client_until_overlapping_borrower_finis
                 raise ConnectionError("request A transient failure")
             return SimpleNamespace(points=points[:limit])
 
-    monkeypatch.setattr(qdrant_client, "QdrantClient", LeaseQdrant)
+    _patch_qdrant_client(monkeypatch, LeaseQdrant)
     monkeypatch.setenv("MEMORY_QDRANT_INDEXED_IDS_TTL_S", "60")
 
     def _run_recall(label: str):
@@ -1094,7 +1125,7 @@ def test_cancelling_semantic_recall_stops_worker_after_blocked_qdrant_call(
             assert release_query.wait(timeout=3.0)
             return SimpleNamespace(points=points[:limit])
 
-    monkeypatch.setattr(qdrant_client, "QdrantClient", BlockingQueryQdrant)
+    _patch_qdrant_client(monkeypatch, BlockingQueryQdrant)
 
     async def _scenario_query_cancel():
         task = asyncio.create_task(svt.semantic_recall_json(db_path, "q", limit=2))
@@ -1135,7 +1166,7 @@ def test_cancelling_semantic_recall_stops_worker_after_blocked_qdrant_call(
             page_counts["queries"] += 1
             return SimpleNamespace(points=points[:limit])
 
-    monkeypatch.setattr(qdrant_client, "QdrantClient", BlockingScrollQdrant)
+    _patch_qdrant_client(monkeypatch, BlockingScrollQdrant)
 
     async def _scenario_scroll_cancel():
         task = asyncio.create_task(svt.semantic_recall_json(db_path, "q", limit=2))
@@ -1200,7 +1231,7 @@ def test_refill_limit_reached_explicitly_reports_truncation(
         def query_points(self, collection_name, *, query, limit, query_filter=None):
             return SimpleNamespace(points=points[:limit])
 
-    monkeypatch.setattr(qdrant_client, "QdrantClient", TruncQdrant)
+    _patch_qdrant_client(monkeypatch, TruncQdrant)
     monkeypatch.setenv("MEMORY_QDRANT_MAX_REFILL_LIMIT", "4")
 
     dense_trunc = json.loads(asyncio.run(svt.semantic_recall_json(db_path, "q", limit=2)))

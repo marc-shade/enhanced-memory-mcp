@@ -555,15 +555,14 @@ async def semantic_recall_json(
             DEFAULT_MODEL,
             collection_for,
         )
-        from qdrant_client import QdrantClient
         from retrieval_quality import vector_low_confidence
 
         collection = collection_for(DEFAULT_MODEL)
         suppress_cap = DEFAULT_SUPPRESS_CAP
 
-        # Validate scoped requests BEFORE invoking any embedding backend so
-        # invalid/unknown scopes return immediately and never lose their error
-        # when the embedder is down.
+        # Validate scoped requests BEFORE requiring Qdrant or invoking any embedding
+        # backend so invalid/unknown scopes return immediately and never lose their
+        # error when optional vector backends or the embedder are absent/down.
         scope_ids: list[int] | None = None
         if scope is not None:
             scope_ids, scope_err = await asyncio.to_thread(
@@ -571,6 +570,8 @@ async def semantic_recall_json(
             )
             if scope_err is not None:
                 return json.dumps(scope_err)
+
+        from qdrant_client import QdrantClient
 
         # Overlap SQLite suppression load with query embedding. If SQLite fails,
         # propagate the error (fail closed) so retired memories never leak.

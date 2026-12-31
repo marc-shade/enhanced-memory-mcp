@@ -44,18 +44,32 @@ from memory_paths import get_db_path  # noqa: E402
 from ops.citation_feedback import MARK_PREFIX  # noqa: E402
 
 _ARGS = {"n": len(MARK_PREFIX), "prefix": MARK_PREFIX}
-_UTILITY = (
-    "source = 'recall_gate_transcript' AND substr(COALESCE(evidence, ''), 1, :n) <> :prefix"
+_COUNT_UTILITY = (
+    "SELECT COUNT(*), COALESCE(SUM(cited), 0) FROM retrieval_utility "
+    "WHERE source = 'recall_gate_transcript' "
+    "AND substr(COALESCE(evidence, ''), 1, :n) <> :prefix"
 )
-_LOG = (
-    "source = 'recall_gate' AND NOT EXISTS (SELECT 1 FROM retrieval_utility u "
+_COUNT_LOG = (
+    "SELECT COUNT(*), COALESCE(SUM(cited), 0) FROM retrieval_log "
+    "WHERE source = 'recall_gate' AND NOT EXISTS ("
+    "SELECT 1 FROM retrieval_utility u "
     "WHERE u.session_id = retrieval_log.session_id AND u.entity_id = retrieval_log.entity_id "
-    "AND u.source = 'recall_gate_transcript' AND substr(COALESCE(u.evidence, ''), 1, :n) = :prefix)"
+    "AND u.source = 'recall_gate_transcript' "
+    "AND substr(COALESCE(u.evidence, ''), 1, :n) = :prefix)"
 )
-_COUNT_UTILITY = "SELECT COUNT(*), COALESCE(SUM(cited), 0) FROM retrieval_utility WHERE " + _UTILITY
-_COUNT_LOG = "SELECT COUNT(*), COALESCE(SUM(cited), 0) FROM retrieval_log WHERE " + _LOG
-_DELETE_UTILITY = "DELETE FROM retrieval_utility WHERE " + _UTILITY
-_DELETE_LOG = "DELETE FROM retrieval_log WHERE " + _LOG
+_DELETE_UTILITY = (
+    "DELETE FROM retrieval_utility "
+    "WHERE source = 'recall_gate_transcript' "
+    "AND substr(COALESCE(evidence, ''), 1, :n) <> :prefix"
+)
+_DELETE_LOG = (
+    "DELETE FROM retrieval_log "
+    "WHERE source = 'recall_gate' AND NOT EXISTS ("
+    "SELECT 1 FROM retrieval_utility u "
+    "WHERE u.session_id = retrieval_log.session_id AND u.entity_id = retrieval_log.entity_id "
+    "AND u.source = 'recall_gate_transcript' "
+    "AND substr(COALESCE(u.evidence, ''), 1, :n) = :prefix)"
+)
 
 
 def old_marks(conn: sqlite3.Connection) -> dict[str, int]:
