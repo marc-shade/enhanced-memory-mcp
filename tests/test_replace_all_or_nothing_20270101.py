@@ -571,7 +571,9 @@ def test_the_answer_names_what_was_kept_also_beside_a_failure(store, service, mo
         store.write("e", text, kind=CURATED)
     hide(store, "archived")
     entity = {"name": "e", "entityType": CURATED, "observations": ["text F"]}
-    entity["replace_observations"] = "if_new"
+    entity.update(replace_observations="if_new", replace_ticket="of the job")
+    reconcile.rw_connect(store.path).close()
+    store.sql("INSERT INTO file_job_tickets (ticket) VALUES ('of the job')")
     write, spawn, enriched = server.create_entities.fn, server._spawn_post_write, []
 
     def watched(entities, ids):

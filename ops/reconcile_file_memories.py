@@ -66,8 +66,9 @@ _scratch/ _probe_scope/ directories never promote.
 Writes: new/changed content goes through the server's real write path
 (create_entities over MCP, so it is enriched and vector-indexed). create_entities
 APPENDS observations to an existing name, so each write asks the memory service to
-replace them (`replace_observations`). The service does that in the transaction of the
-write: when a write fails or is refused, the entity keeps all that it had, and its
+replace them (`replace_observations`). Nobody else can: the service looks for a ticket that
+the job puts into the database file for the time of its call. It replaces in the transaction
+of the write: when a write fails or is refused, the entity keeps all that it had, and its
 visibility is not widened. Only a confirmed write revives an entity (--revive).
 
 The plan can be old when its write comes. So the service looks once more, under its write
@@ -115,8 +116,11 @@ import json
 import math
 import os
 import re
+import secrets
 import sqlite3
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -602,7 +606,27 @@ def rw_connect(path: Path) -> sqlite3.Connection:
                set_by TEXT DEFAULT 'system',
                owner_agent TEXT)"""
     )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS file_job_tickets (
+               ticket TEXT PRIMARY KEY, issued_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"""
+    )
     return conn
+
+
+@contextmanager
+def _ticket(conn: sqlite3.Connection) -> Iterator[str]:
+    """Shows the service that this job asks for a replacement, and not any caller of its tools:
+    only a program that can write the database file can put a ticket there. It is valid for
+    one call. One that a killed job left goes after a day."""
+    ticket = secrets.token_hex(16)
+    conn.execute("DELETE FROM file_job_tickets WHERE issued_at < datetime('now', '-1 day')")
+    conn.execute("INSERT INTO file_job_tickets (ticket) VALUES (?)", (ticket,))
+    conn.commit()
+    try:
+        yield ticket
+    finally:
+        conn.execute("DELETE FROM file_job_tickets WHERE ticket = ?", (ticket,))
+        conn.commit()
 
 
 def _entities_now(conn: sqlite3.Connection, names: list[str]) -> dict[str, dict[str, Any]]:
@@ -790,7 +814,9 @@ def apply_plan(
                 for n in names
             ]
             try:
-                res = asyncio.run(writer.create_entities(payload))
+                with _ticket(conn) as ticket:
+                    signed = [{**entity, "replace_ticket": ticket} for entity in payload]
+                    res = asyncio.run(writer.create_entities(signed))
                 missing = _check_create_result(res, names)
             except Exception as exc:  # reported, never swallowed
                 out["write_failures"].append({"names": names, "error": str(exc)[:300]})
