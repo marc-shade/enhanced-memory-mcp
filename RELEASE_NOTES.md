@@ -1,5 +1,58 @@
 # Release Notes
 
+## Unreleased
+
+Repairs of versions, hidden entries, visibility and locks, and a stricter way to
+call language models.
+
+### Behavior that changes
+
+- **Ollama calls of `atommem` and `model_router.py`** go through the new
+  `local_ollama.py`. It calls local servers and installed local models only. It
+  does not download a missing model, as `ollama run` did, and it refuses `https`
+  and addresses that are neither loopback nor private. Several servers can be
+  named in `MEMORY_OLLAMA_ENDPOINTS`; the next one is tried when one fails.
+- **`atommem` leaves `claude` out where managed Claude Code policy exists**,
+  because hooks of that policy would run on text from stored memories. It checks
+  this again before each call, and a note on stderr says so.
+- **`memory_revert` and the version API** write the old text back through the
+  same path as a normal write: a new version is added, the history stays, and the
+  search finds the text that is now valid.
+- **`omnimem_nhop_retrieve` and `omnimem_hybrid_graph_search`** take an optional
+  `viewer_agent` and apply the visibility rules of `search_nodes`. Hidden,
+  replaced and quarantined entries are neither returned nor walked through.
+
+### Repairs
+
+- The database is locked for writing before a version number is read, so two
+  writers at the same time cannot take the same number. Connections are closed
+  on every path.
+- One entry that fails inside a `create_entities` call leaves nothing half
+  stored; the other entries of the call are kept.
+- The `atommem` graph tools read the text that a search shows, not texts that a
+  later write replaced, and take the entries that were written last.
+- The descriptions of `create_entities` and `store_fact_versioned` name all the
+  answers that a caller can get (`shown_again`, `hidden`, `STORED_HIDDEN`).
+- `ops/reconcile_file_memories.py`: a new text wins, whoever wrote it. An entry
+  with a newer text than its file is reported as `kept_new_text` and is neither
+  retired nor replaced, and a hidden entry whose file changed is updated.
+- The pattern entries of the consolidation get a text that a search can find.
+  `ops/fill_pattern_texts.py` adds it to entries that were made without one
+  (`look` only counts, `apply` makes a copy of the store first, `undo` takes the
+  texts out again).
+- The tests point every model server and vector store that the program takes from
+  the environment at a closed port, so they do not use those of your computer.
+
+### New, off by default
+
+- `EM_SYNTHESIS_GUARD=1` compares what a model writes about stored records with
+  those records: exact values and plain negations, not the meaning.
+
+### Not covered
+
+- No test calls a real model. The known faults of the synthesis check are listed
+  in `synthesis_verifier.py`.
+
 ## v2.1 (2026-12-26) - SQL Parameterization, Loopback HTTP/Worktree Hardening, and Opt-In Write Trust Lock
 
 Builds on v2.0 with static SQL parameterization (`Bandit B608: 51 -> 0`),
