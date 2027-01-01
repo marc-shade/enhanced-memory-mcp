@@ -7,6 +7,7 @@ not have, a claim made of new words, and a "not" that was lost or added. It does
 made of the records' own words.
 
   check_grounding(candidate, sources)    Is every value, and each claim, in the sources, and no "not" reversed?
+                                         Other texts can give names; they are no source for a value.
   check_freshness(candidate, timed)      Can the text be shown to say what the newest record says?
   check_merge(merged, sources)           Is each clause of the sources still there, with its values and words?
 
@@ -24,7 +25,8 @@ sentences and clauses, and each word becomes one of three things:
   fact   a value that must be exact: number with unit, time, date, address, path, flag, version, or name (an
          identifier, a capitalised word inside a sentence, an acronym, a hyphenated word that is not ordinary
          English). Facts are compared by value: 1,024 = 1024, 5 s = 5 seconds, 2 PM = 14:00, Aug 1, 2026 =
-         2026-08-01.
+         2026-08-01. Numbers are never rounded. A unit needs a source with a unit; in "2, 4 and 8 seconds" it is
+         the unit of all three. The case of letters counts in a flag and in a path, and nowhere else.
   term   any other content word, compared by its stem.
   small  words such as "the" or "must". The grounding ignores them; the strict checks compare those that change
          what is said ("only", "all", "until", "must", "not").
@@ -35,7 +37,8 @@ What is reported.
                   UNKNOWN_WORDS of them: a claim that comes from nowhere, even if it holds no fact.
   contradicts     the text affirms what a source negates, or the other way round. "Disabled", "off" and
                   "forbidden" are read as "not enabled". Two negations cancel out. A ban with a condition
-                  ("not X unless Y") is only compared with a statement that has the same condition.
+                  ("not X unless Y") is only compared with a statement that has the same condition. A condition
+                  may be reversed as well: "if the disk is mounted, X" for "if the disk is not mounted, X".
   outdated        a word or value that only older records have, or one of the newest record that is missing.
   dropped         a value, or a clause, of a source that is not in the merged text.
 
@@ -43,7 +46,8 @@ Constants.
   UNKNOWN_WORDS = 3   With 1 or 2, ordinary paraphrases are refused.
   COVERED = 2/3       Share of the negated words that must be affirmed for a contradiction.
   LONGEST, MOST_PAIRS The time grows with the characters and with the pairs of clauses that are compared. Within
-                      these limits the slowest of eleven shapes of input took 1.1 s and 64 MB.
+                      these limits the slowest of eleven shapes of input took 1.1 s and 64 MB. Words with the same
+                      first four letters are compared one by one: 4,000 different ones in a clause took 6 s.
 
 Measured on 2026-12-27.
   New sentences, written by hand for 20 records, judged once, and no rule changed after that: 39 of 40 faithful
@@ -53,6 +57,9 @@ Measured on 2026-12-27.
   with another number, name, path or flag, 15 of 18 with a "not" lost or added, and 1 of the other 35 false ones.
   Texts about a record that later records changed, of the same reviewer: all 14 outdated ones were not ok, and
   neither were 19 of the 20 that were still true.
+  On 2027-01-01 the rules for units, exact numbers, case, switches behind a label and conditions became stricter. The
+  sentences above were not judged again. Of 341,248 checks of a text from tests/synthesis_cases.py against the
+  records there, 28 came out different, all for a number with a unit that the record has only without one.
 
 Gaps / not covered: this reads words, it does not understand them. Pass although false, if made of the
 records' own words and values: exchanged values ("8 daily and 14 weekly" for "14 daily and 8 weekly") and
@@ -60,17 +67,10 @@ subjects, a change told the wrong way round, "above" for "below", an opposite th
 ("started" for "stopped", "open" for "closed", "starts" for "fails to start"), "all" for "some", a false detail
 of one or two ordinary words ("weekly" for "daily"). Refused although true: a number computed from the sources,
 a name from general knowledge ("Node.js" for "npm"), a short form of a commit hash, a list of values that the
-sources give one by one. The strict checks take other words for the same thing as a difference. They compare the
-words of a sentence, not their order. The stems are crude: "station" and "state" are one word. English only.
-
-Repair these before anybody switches the check on (found by a review on 2026-12-28, each one reproduced). Accepted
-although false:
-  - a unit that the source does not have: "Timeout: 30 minutes." for "Timeout: 30."
-  - a "not" lost or added inside a condition: "If the disk is mounted, ..." for "If the disk is not mounted, ..."
-  - a switch behind a label: "Telemetry: off." for "Telemetry: on.", in the grounding and in the merge
-  - another case in a flag or path: "curl -O" for "curl -o", "/srv/Prod" for "/srv/prod"
-  - in living_pages, a value that only the question of the page has; and an old state that a later record repeated
-    before the newest one reversed it, because that caller gives all later records the same time
+sources give one by one. A switch in a table ("| Telemetry | off |") is not read. The merge does not report what
+the merged text adds, such as a unit. What only the `name_texts` have passes when it is a name or an ordinary
+word. The strict checks take other words for the same thing as a difference. They compare the words of a sentence,
+not their order. The stems are crude: "station" and "state" are one word. English only.
 """
 
 from __future__ import annotations
@@ -79,7 +79,7 @@ import os
 import re
 import unicodedata
 from collections.abc import Collection, Iterable, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
 from typing import Any
 
@@ -189,35 +189,38 @@ def _same_word(a: str, b: str) -> bool:
 
 
 def _common(terms: Iterable[str], others: Iterable[str]) -> list[str]:
-    others = set(others)
-    return [t for t in terms if t in others or any(_same_word(t, o) for o in others)]
+    near: dict[str, set[str]] = {}  # only words with the same first four letters can be the same word
+    for other in others:
+        near.setdefault(other[:4], set()).add(other)
+    return [t for t in terms if (own := near.get(t[:4])) and (t in own or any(_same_word(t, o) for o in own))]
 
 
 _ENABLED = _stem("enable")
 _STATES = {_stem(w): 1 for w in _ALLOWED} | {_stem(w): -1 for w in _DENIED}
 _LIGHT = {_ENABLED, *map(_stem, _words("use run get make work go need"))}  # say too little to tell statements apart
 
-_UNITS: dict[str, tuple[str, float]] = {
+_UNITS: dict[str, tuple[str, int]] = {  # kind of unit, and how many of the smallest unit of that kind it is
     name: (family, factor)
     for family, units in {
         "time": {
-            "ms milliseconds millisecond": 0.001, "s sec secs second seconds": 1, "min mins minute minutes": 60,
-            "h hr hrs hour hours": 3600, "d day days": 86400, "week weeks": 604800,
+            "ms milliseconds millisecond": 1, "s sec secs second seconds": 1000, "min mins minute minutes": 60_000,
+            "h hr hrs hour hours": 3_600_000, "d day days": 86_400_000, "week weeks": 604_800_000,
         },
         "months": {"month months": 1, "year years": 12},
         "size": {
-            "KB kB": 1e3, "MB": 1e6, "GB": 1e9, "TB": 1e12, "KiB": 2**10, "MiB": 2**20, "GiB": 2**30, "TiB": 2**40,
+            "KB kB": 10**3, "MB": 10**6, "GB": 10**9, "TB": 10**12,
+            "KiB": 2**10, "MiB": 2**20, "GiB": 2**30, "TiB": 2**40,
         },
-        "rate": {"kbit/s kbps": 1e3, "Mbit/s Mbps": 1e6, "Gbit/s Gbps": 1e9},
-        "bytes per second": {"KB/s kB/s": 1e3, "MB/s": 1e6, "GB/s": 1e9},
-        "power": {"W watt watts": 1, "kW": 1e3},
-        "energy": {"Wh": 1, "kWh": 1e3},
+        "rate": {"kbit/s kbps": 10**3, "Mbit/s Mbps": 10**6, "Gbit/s Gbps": 10**9},
+        "bytes per second": {"KB/s kB/s": 10**3, "MB/s": 10**6, "GB/s": 10**9},
+        "power": {"W watt watts": 1, "kW": 10**3},
+        "energy": {"Wh": 1, "kWh": 10**3},
         "voltage": {"V volt volts": 1},
-        "frequency": {"Hz": 1, "kHz": 1e3, "MHz": 1e6, "GHz": 1e9},
+        "frequency": {"Hz": 1, "kHz": 10**3, "MHz": 10**6, "GHz": 10**9},
         "degrees C": {"C \u00b0C celsius": 1},
         "degrees F": {"F \u00b0F fahrenheit": 1},
-        "share": {"% percent pct": 0.01},
-        "count": {"k thousand": 1e3, "million": 1e6, "billion": 1e9},
+        "share": {"% percent pct": 1},
+        "count": {"k thousand": 10**3, "million": 10**6, "billion": 10**9},
         "dollar": {"$ USD dollars dollar": 1},
         "euro": {"\u20ac EUR euros euro": 1},
     }.items()
@@ -244,6 +247,7 @@ class _Fact:
     kind: str
     value: Any
     shown: str
+    shared: str | None = None  # the unit that a later number of the same list has: seconds for the 2 of "2, 4 and 8 seconds"
 
 
 @dataclass(frozen=True)
@@ -361,10 +365,20 @@ _VERSION = re.compile(
 _NAME = re.compile(r"\d|[^\W_][_.@:\\]+[^\W_]|[a-z][A-Z]|^\.[a-z]")
 
 
+def _times(digits: str, factor: int) -> str:
+    """digits * factor written out, without rounding and without zeros at the end of a fraction."""
+    whole, _, fraction = digits.partition(".")
+    product = int(whole + fraction) * factor
+    if not fraction:
+        return str(product)
+    figures = str(abs(product)).zfill(len(fraction) + 1)
+    return "-" * (product < 0) + f"{figures[: -len(fraction)]}.{figures[-len(fraction) :]}".rstrip("0").rstrip(".")
+
+
 def _number(digits: str, unit: str | None) -> tuple[str, str | None]:
     """The value of a number and its unit; "10k" and "2 million" are plain numbers."""
     if unit in _UNITS and _UNITS[unit][0] == "count":
-        return f"{float(digits) * _UNITS[unit][1]:.12g}", None
+        return _times(digits, _UNITS[unit][1]), None
     return digits, unit if unit in _UNITS else None
 
 
@@ -388,10 +402,11 @@ def _values(core: str) -> list[tuple[str, Any]]:
         unit = m[4] or (m[2] if m[2] in _UNITS else None)
         if unit is None or unit in _UNITS:
             return [("number", _number(m[1] + m[3], unit))]
-    if re.fullmatch(r"--?[a-z][\w\-]*", low):
-        return [("flag", low)]
+    if re.fullmatch(r"--?[a-z][\w\-]*", low):  # -o and -O are two flags, /srv/Prod and /srv/prod two folders
+        return [("flag", core)]
     if "/" in core:
-        parts = tuple(p for p in low.split("/") if p)
+        site = re.match(r"[a-z][a-z0-9+.\-]*://[^/]*", low)  # the case of a server does not count
+        parts = tuple(p for p in (site[0] + core[site.end() :] if site else core).split("/") if p)
         if core[0] in "/~.$" or core.endswith("/") or len(parts) > 2 or re.search(r"[\d_.*]", core):
             return [("path", (core.startswith("/"), parts))]
         return []
@@ -407,8 +422,7 @@ def _values(core: str) -> list[tuple[str, Any]]:
 def _fact_token(kind: str, value: Any, word: str, shown: str) -> _Token:
     """A token for an exact value. Its term is the same for every way to write the same value."""
     if kind == "number" and value[1]:
-        family, factor = _UNITS[value[1]]
-        term = f"{family} {float(value[0]) * factor:.12g}"
+        term = " ".join(_amount(value))
     elif kind == "proper":
         term = _stem(word)
     else:
@@ -429,6 +443,9 @@ def _tokens(core: str, low: str, shown: str, first: bool) -> list[_Token]:
     if 1 < len(core) < 6 and core.isupper() or core[0].isupper() and not first and not core.isupper():
         return [_fact_token("proper", _squash(core), low, core)]
     return [_Token(low, _stem(low))]
+
+
+_IS = _Token("is")  # also in place of the sign in "Telemetry: off" and "Telemetry = off"
 
 
 def _state(tokens: list[_Token], i: int) -> int:
@@ -471,6 +488,19 @@ def _clause(tokens: list[_Token], shown: str) -> _Clause:
     return clause
 
 
+def _share_units(sentence: list[_Clause]) -> None:
+    """Note at each number of a list or range the unit that stands only behind the last one."""
+    unit = None
+    for clause in reversed(sentence):
+        for i, t in reversed(list(enumerate(clause.tokens))):
+            if not t.fact or t.fact.kind != "number":
+                unit = unit if t.word in ("and", "or", "to") else None
+            elif t.fact.value[1]:
+                unit = t.fact.value[1]
+            elif unit:
+                clause.tokens[i] = replace(t, fact=replace(t.fact, shared=unit))
+
+
 def _read(text: str) -> _Text:
     source, wording = _clean(text)
     out = _Text()
@@ -478,6 +508,7 @@ def _read(text: str) -> _Text:
     sentence: list[_Clause] = []
     tokens: list[_Token] = []
     quote: tuple[int, int] | None = None  # where the quote begins in `source` and in `letters`
+    label: tuple[list[_Token], int] | None = None  # the words before a colon, and where they begin in `source`
     started = 0
     first = True
 
@@ -485,13 +516,19 @@ def _read(text: str) -> _Text:
         shown = re.sub(rf"[\s{_OPEN}{_CLOSE}]+", " ", source[start:end])
         return re.sub(r"[\d:-]{5,}", lambda m: wording.get(m[0], m[0]), shown).strip(" ,;:([{")
 
-    def close(end: int, sentence_ends: bool = False) -> None:
-        nonlocal sentence, tokens, started
+    def close(end: int, sentence_ends: bool = False, colon: bool = False) -> None:
+        nonlocal sentence, tokens, started, label
+        if label and tokens and tokens[0].word in ("on", "off") and _state([_IS, *tokens], 1):
+            tokens, started = [*label[0], _IS, *tokens], label[1]  # "Telemetry: off" says "Telemetry is off"
+            sentence.pop()
+        label = None
         if any(t.term for t in tokens):
             sentence.append(_clause(tokens, original(started, end)))
+            label = (tokens, started) if colon else None
         tokens, started = [], end
         if sentence_ends:
             if sentence:
+                _share_units(sentence)
                 out.sentences.append(sentence)
             sentence = []
 
@@ -508,6 +545,9 @@ def _read(text: str) -> _Text:
                 word = tokens[-1].word
                 tokens[-1] = _Token(word, _stem(word), _Fact("name", _squash(word), word))
             quote = None
+            continue
+        if chunk == "=" and tokens:
+            tokens.append(_IS)
             continue
         if chunk in ",;()[]{}|\n":
             close(m.start(), chunk == "\n")
@@ -536,7 +576,7 @@ def _read(text: str) -> _Text:
                     clause.asked = True
             first = True
         elif ":" in tail:
-            close(m.end())
+            close(m.end(), colon=True)
             first = True
     close(len(source), True)
     out.letters = "".join(letters)
@@ -549,7 +589,7 @@ def _read(text: str) -> _Text:
 def _amount(number: tuple[str, str | None]) -> tuple[str, str]:
     """A number with a unit as (kind of unit, amount in its smallest unit): 5 s and 5000 ms are the same."""
     family, factor = _UNITS[number[1]]
-    return family, f"{float(number[0]) * factor:.9g}"
+    return family, _times(number[0], factor)
 
 
 class _Index:
@@ -577,8 +617,8 @@ class _Index:
         kind = fact.kind if fact else ""
         if kind == "number":
             self.digits[bool(fact.value[1])].add(fact.value[0])
-            if fact.value[1]:
-                self.facts.setdefault("amount", set()).add(_amount(fact.value))
+            if unit := fact.value[1] or fact.shared:
+                self.facts.setdefault("amount", set()).add(_amount((fact.value[0], unit)))
         elif fact:
             self.facts.setdefault(kind, set()).add(fact.value)
         if kind == "version":  # "Python 3.11" for 3.11.4
@@ -614,7 +654,7 @@ class _Index:
         if kind == "number":
             if value[1] is None:  # as text: 3.10 is not 3.1, and 007 is not 7
                 return value[0] in self.digits[False] | self.digits[True]
-            return value[0] in self.digits[False] or _amount(value) in self.facts.get("amount", ())
+            return _amount(value) in self.facts.get("amount", ())
         if kind == "date":  # a part may be left out, but not added
             return any(value[1] == d[1] and value[0] in (None, d[0]) and value[2] in (None, d[2]) for d in same)
         if kind == "path":
@@ -629,6 +669,11 @@ class _Index:
         if kind == "compound":
             return all(part in _FUNCTION or self._knows(_stem(part)) for part in value.split("-"))
         return kind == "proper" and self._knows(token.term)
+
+
+def _is_name(token: _Token) -> bool:
+    """A name or an ordinary word, and no value."""
+    return not token.fact or token.fact.kind in ("name", "proper", "compound")
 
 
 def _within(part: tuple[bool, tuple[str, ...]], path: tuple[bool, tuple[str, ...]]) -> bool:
@@ -676,6 +721,33 @@ def _claims(text: _Text, whole: bool) -> list[_Claim]:
     return found
 
 
+def _all_in(terms: Collection[str], others: Collection[str]) -> bool:
+    return len(_common(terms, others)) == len(terms)
+
+
+def _same_statement(a: Collection[str], b: Collection[str]) -> bool:
+    """Whether the longer one has all the words of the shorter one, and these are more than "use" or "run"."""
+    short, long = sorted((a, b), key=len)
+    return _all_in(short, long) and (len(short) == len(long) or not _LIGHT.issuperset(short))
+
+
+def _same_condition(wanted: _Clause, claim: _Claim) -> bool:
+    """Whether a condition of `claim` has the words of `wanted`, and a "not" if and only if `wanted` has one."""
+    return any(
+        c.condition == wanted.condition and bool(c.negated) == bool(wanted.negated) and _all_in(wanted.terms, c.terms)
+        for c in claim.conditions
+    )
+
+
+def _opposite_condition(condition: _Clause, claim: _Claim) -> _Clause | None:
+    """The condition of `claim` that says the opposite: "if the disk is not mounted" for "if the disk is mounted"."""
+    for c in claim.conditions:
+        opposite = c.condition == condition.condition and bool(c.negated) != bool(condition.negated)
+        if opposite and _same_statement(c.terms, condition.terms):
+            return c
+    return None
+
+
 def _reversed(ban: _Claim, claim: _Claim) -> bool:
     """Whether `claim` affirms what `ban` negates."""
     covered, terms = ban.clause.negated, claim.clause.terms
@@ -685,12 +757,9 @@ def _reversed(ban: _Claim, claim: _Claim) -> bool:
     if len(hits) < COVERED * len(covered):
         return False
     for limit in ban.conditions:  # "never X while Y" says nothing about X without Y
-        if not any(
-            limit.condition == c.condition and len(_common(limit.terms, c.terms)) == len(limit.terms)
-            for c in claim.conditions
-        ):
+        if not _same_condition(limit, claim):  # and "not X if Y" agrees with "X if not Y"
             return False
-    extra = [t for t in terms - _LIGHT if not _common([t], covered)]
+    extra = list(terms - _LIGHT - set(_common(terms, covered)))
     beside = ban.clause.terms - _LIGHT - set(covered)  # what the ban is about, if that stands before the "not"
     if len(hits) < len(covered) and len(_common(extra, beside)) < len(extra):
         return False  # "not during the day", but "at night"
@@ -704,25 +773,32 @@ def _reversed(ban: _Claim, claim: _Claim) -> bool:
 def _contradictions(candidate: _Text, sources: list[_Text]) -> Iterator[dict[str, str]]:
     mine = _claims(candidate, whole=False)
     theirs = [claim for source in sources for claim in _claims(source, whole=True)]
-    if not any(claim.clause.negated for claim in (*mine, *theirs)):
+    if not any(part.negated for claim in (*mine, *theirs) for part in (claim.clause, *claim.conditions)):
         return
     pairs = len(mine) * len(theirs)
     if pairs > MOST_PAIRS:
         raise ValueError(f"{pairs} pairs of clauses are too many to compare (the limit is {MOST_PAIRS})")
     for claim in mine:
         negated = bool(claim.clause.negated)
-        for other in theirs:
-            if bool(other.clause.negated) == negated:
-                continue
-            if _reversed(claim, other) if negated else _reversed(other, claim):
-                said = claim.clause.negated or claim.clause.terms
-                if not any(  # another record, or another sentence, says it as the text does
-                    bool(o.clause.negated) == negated
-                    and len(_common(said, o.clause.negated or o.clause.terms)) == len(said)
-                    for o in theirs
+        said = claim.clause.negated or claim.clause.terms
+        alike = [o for o in theirs if bool(o.clause.negated) == negated]
+        # what another record, or another sentence, says as the text does is no contradiction
+        backed = [o for o in alike if _all_in(said, o.clause.negated or o.clause.terms)]
+        if not backed:
+            for other in theirs:
+                if bool(other.clause.negated) != negated and (
+                    _reversed(claim, other) if negated else _reversed(other, claim)
                 ):
                     yield _problem("contradicts", claim.clause.shown, f"the source says: {other.clause.shown}")
-                break
+                    break
+        for condition in claim.conditions:
+            if any(_same_condition(condition, o) for o in backed):
+                continue
+            for other in alike:
+                opposite = _opposite_condition(condition, other)
+                if opposite and _same_statement(claim.clause.terms, other.clause.terms):
+                    yield _problem("contradicts", condition.shown, f"the source says: {opposite.shown}")
+                    break
 
 
 # -------------------------------------------------------------------------- interface --
@@ -744,10 +820,10 @@ def moment(stamp: Any) -> float:
     return float(stamp)
 
 
-def _listed(name: str, items: Any) -> list[Any]:
+def _listed(name: str, items: Any, may_be_empty: bool = False) -> list[Any]:
     if isinstance(items, (str, bytes)) or not isinstance(items, Iterable):
         raise ValueError(f"{name} is not a sequence")
-    if not (items := list(items)):
+    if not (items := list(items)) and not may_be_empty:
         raise ValueError(f"{name} is empty")
     return items
 
@@ -769,24 +845,33 @@ def _read_input(name: str, text: Any, sources_name: str, sources: Any) -> tuple[
     return read, read_sources
 
 
-def check_grounding(candidate_text: str, source_texts: Sequence[str]) -> Verdict:
-    """Whether the sources have each value and the words of each claim of the candidate, and none is reversed."""
+def check_grounding(candidate_text: str, source_texts: Sequence[str], name_texts: Iterable[str] = ()) -> Verdict:
+    """Whether the sources have each value and the words of each claim of the candidate, and none is reversed.
+
+    `name_texts`, such as the title of a page, may hold the names and the ordinary words that the sources lack.
+    They prove no number, unit, time, date, address, path, flag or version, and a "not" in them counts for nothing.
+    """
     try:
         candidate, sources = _read_input("candidate_text", candidate_text, "source_texts", source_texts)
         problems = list(_contradictions(candidate, sources))
+        name_texts = _listed("name_texts", name_texts, may_be_empty=True)
+        if not all(isinstance(text, str) for text in name_texts):
+            raise ValueError("name_texts holds something that is not a text")
+        names_read = [_read(text) for text in name_texts]
     except ValueError as exc:
         return Verdict(False, str(exc))
     index = _Index(c for source in sources for c in source.clauses())
+    names = _Index(c for text in names_read for c in text.clauses())
     found = []
     for clause in candidate.clauses():
         terms = [t for t in clause.tokens if t.term]
-        unknown = [t for t in terms if not index.has(t)]
+        unknown = [t for t in terms if not index.has(t) and not (_is_name(t) and names.has(t))]
         found += [_problem("not_in_sources", t.fact.shown) for t in unknown if t.fact]
         words = list({t.term: t.word for t in unknown if not t.fact}.values())
         if len(words) >= UNKNOWN_WORDS and len(terms) < 2 * len(words):
             found.append(_problem("unsupported", clause.shown, f"new words: {', '.join(words)}"))
     for letters, shown in candidate.quotes:
-        if not any(letters in source.letters for source in sources):
+        if not any(letters in source.letters for source in (*sources, *names_read)):
             found.append(_problem("not_in_sources", shown, "quoted, but the sources do not say it like this"))
     return _verdict(found + problems)
 

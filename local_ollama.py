@@ -23,6 +23,7 @@ Rules, for every request that this file sends (model lists and chats alike):
   the server's text.
 - One call has one time budget. Each endpoint gets what is left, divided by the number of
   endpoints that are not tried yet, so a stalled server cannot use up the time of the next one.
+  The lookup of a name and a reply that arrives in small pieces count against that share too.
 
     from local_ollama import LocalOllama
     reply = LocalOllama().chat_reply("qwen3:8b", prompt="Say pong", timeout=60)
@@ -31,18 +32,20 @@ Rules, for every request that this file sends (model lists and chats alike):
     python3 local_ollama.py                                 # each endpoint and its local models
     python3 local_ollama.py [--budget S] run MODEL PROMPT   # one call, without a thinking phase
 
-Gaps / not covered: whether a model is remote is read from the server's own list. The socket
-timeout limits each read, not a whole reply, so a server that sends a reply very slowly can run
-past its share. An address of the shared range 100.64.0.0/10, which some overlay networks use, does
-not count as local.
+Gaps / not covered: whether a model is remote is read from the server's own list. A name lookup
+cannot be stopped: when its time is up the call goes on, and the lookup ends in a thread of its own.
+An address of the shared range 100.64.0.0/10, which some overlay networks use, does not count as
+local.
 """
 
 import http.client
 import ipaddress
 import json
 import os
+import queue
 import socket
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -106,13 +109,55 @@ def allowed_endpoint(url: str) -> bool:
     return is_local_address(host)
 
 
+def _lookup(host: str, port: int, timeout: Optional[float]) -> List[tuple]:
+    """socket.getaddrinfo, which has no timeout of its own, for at most `timeout` seconds."""
+    answer: "queue.SimpleQueue[object]" = queue.SimpleQueue()
+
+    def ask() -> None:
+        try:
+            answer.put(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
+        except Exception as error:  # raised below, in the thread of the caller
+            answer.put(error)
+
+    threading.Thread(target=ask, name="ollama-lookup", daemon=True).start()
+    try:
+        found = answer.get(timeout=timeout)
+    except queue.Empty:
+        raise TimeoutError(f"the lookup of {host} took too long") from None
+    if isinstance(found, Exception):
+        raise found
+    return found
+
+
+class _DeadlineSocket(socket.socket):
+    """All that is sent and read has to be done at one moment. The timeout of a plain socket starts
+    anew with each read, so a server that sends one byte at a time could hold a caller for ever."""
+
+    deadline: Optional[float] = None
+
+    def _set_time_left(self) -> None:
+        if self.deadline is not None:
+            left = self.deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("the time for this request is up")
+            self.settimeout(left)
+
+    def sendall(self, *args):
+        self._set_time_left()
+        return super().sendall(*args)
+
+    def recv_into(self, *args):
+        self._set_time_left()
+        return super().recv_into(*args)
+
+
 class _LocalConnection(http.client.HTTPConnection):
     """Connects to an address that was checked. A name is not looked up a second time, so it cannot
-    get another address between the check and the connection."""
+    get another address between the check and the connection. The timeout is for the whole request."""
 
     def connect(self) -> None:
         deadline = None if self.timeout is None else time.monotonic() + self.timeout
-        found = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)
+        found = _lookup(self.host, self.port, self.timeout)
         addresses = list(dict.fromkeys(info[4][0] for info in found))
         outside = [address for address in addresses if not is_local_address(address)]
         if outside:
@@ -123,7 +168,9 @@ class _LocalConnection(http.client.HTTPConnection):
             if left is not None and left <= 0:
                 break
             try:
-                self.sock = socket.create_connection((address, self.port), left)
+                plain = socket.create_connection((address, self.port), left)
+                self.sock = _DeadlineSocket(fileno=plain.detach())
+                self.sock.deadline = deadline
                 return
             except OSError as error:
                 failure = error
