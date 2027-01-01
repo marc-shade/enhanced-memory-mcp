@@ -37,6 +37,15 @@ EM_QDRANT_COLLECTION=enhanced_memory__embeddinggemma`). Without it the nightly
 `lesson_dedup` and `forgetting` steps refuse to run, which is what stops a unit
 rendered for a copy of the store from deleting live vectors.
 
+Optional check of what the local model writes (off by default): with
+`EM_SYNTHESIS_GUARD=1` in the environment of the lifecycle job, the step
+`living_page_refresh` checks the values and plain negations of each sentence that
+the model writes. It does not check the meaning. The first line of the observation
+that the sentence was written from takes the place of a refused one. When an entity
+has later observations, the line shows its date and the newest observation. Each
+refused sentence is in `lifecycle_last.json` with the reason (`llm_bullets_rejected`).
+The rules and their limits: `synthesis_verifier.py`.
+
 Stop: `ops/launchd/install.sh --uninstall`, or one job:
 `launchctl bootout gui/$(id -u)/com.phoenix.em-reconcile`.
 

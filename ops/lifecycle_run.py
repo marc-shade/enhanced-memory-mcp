@@ -107,7 +107,7 @@ class Config:
     enrich_cap: int = 20
     rlm_days: int = 30
     rlm_max_subcalls: int = 8
-    rlm_ollama_url: str = "http://127.0.0.1:11434"
+    rlm_ollama_url: str = os.environ.get("EM_DISTILL_OLLAMA_URL", "http://127.0.0.1:11434")
     rlm_model: str = "gemma4:e4b-it-q8_0"
     halt_file: Path | None = None
     outcome_checks_dir: Path | None = None

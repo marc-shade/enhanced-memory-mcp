@@ -13,7 +13,7 @@ import os
 import sqlite3
 import json
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, Optional
 from collections import Counter, defaultdict
 import write_gate
@@ -23,6 +23,17 @@ logger = logging.getLogger("consolidation")
 
 # Configuration
 MEMORY_DIR, DB_PATH = get_memory_paths()
+
+
+def pattern_text(
+    count: int, entity_type: str, hours: float, start: datetime, end: datetime
+) -> str:
+    """The text of a pattern entry. ops/fill_pattern_texts.py gives old entries the same one."""
+    return (
+        f"Pattern extraction found {count} episodes of type '{entity_type}' "
+        f"in the {hours} hours from {start.isoformat(timespec='seconds')} "
+        f"to {end.isoformat(timespec='seconds')}."
+    )
 
 
 class ConsolidationEngine:
@@ -168,7 +179,14 @@ class ConsolidationEngine:
         )
         conn.commit()
 
-        start_time = datetime.now() - timedelta(hours=time_window_hours)
+        window_end = datetime.now().astimezone()
+        window_start = window_end - timedelta(hours=time_window_hours)
+        # created_at is CURRENT_TIMESTAMP (UTC, space-separated). Both reads use the
+        # window that the text of an entry names.
+        window_utc = tuple(
+            t.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            for t in (window_start, window_end)
+        )
 
         try:
             # Get recent episodic memories from BOTH sources:
@@ -181,11 +199,9 @@ class ConsolidationEngine:
                 SELECT id, name, entity_type, 'entities' as source
                 FROM entities
                 WHERE tier = 'episodic'
-                AND datetime(created_at) >= datetime('now', ?)
+                AND datetime(created_at) BETWEEN ? AND ?
                 """,
-                # created_at is CURRENT_TIMESTAMP (UTC, space-separated);
-                # comparing against local isoformat() silently shrank the window.
-                (f"-{time_window_hours} hours",),
+                window_utc,
             )
             entities_episodic = cursor.fetchall()
 
@@ -194,9 +210,9 @@ class ConsolidationEngine:
                 """
                 SELECT id, event_type, event_type, 'episodic_memory' as source
                 FROM episodic_memory
-                WHERE datetime(created_at) >= datetime('now', ?)
+                WHERE datetime(created_at) BETWEEN ? AND ?
                 """,
-                (f"-{time_window_hours} hours",),
+                window_utc,
             )
             agi_episodic = cursor.fetchall()
 
@@ -228,10 +244,7 @@ class ConsolidationEngine:
 
                     # Create semantic memory for this pattern in BOTH systems
                     pattern_name = (
-                        f"pattern_{entity_type}_{datetime.now().strftime('%Y%m%d')}"
-                    )
-                    pattern_def = (
-                        f"Pattern extracted from {count} episodes of type '{entity_type}'"
+                        f"pattern_{entity_type}_{window_end.strftime('%Y%m%d')}"
                     )
 
                     # 1. Add to entities table (legacy) as TRUST_ASSISTANT (1),
@@ -241,8 +254,8 @@ class ConsolidationEngine:
                     )
 
                     if not cursor.fetchone():
-                        # A row and its origin are one write: the failure handler
-                        # below commits, so an unrecorded row is rolled back here.
+                        # A row, its text and its origin are one write: the failure
+                        # handler below commits, so an incomplete row is rolled back here.
                         try:
                             if has_trust_col:
                                 cursor.execute(
@@ -260,9 +273,19 @@ class ConsolidationEngine:
                                     """,
                                     (pattern_name, f"pattern_{entity_type}", "semantic"),
                                 )
-                            self._record_origin(
-                                cursor, cursor.lastrowid, pattern_name, job_id
+                            entity_id = cursor.lastrowid
+                            # Without a text a search returns a bare name.
+                            cursor.execute(
+                                "INSERT INTO observations (entity_id, content) VALUES (?, ?)",
+                                (
+                                    entity_id,
+                                    pattern_text(
+                                        count, entity_type, time_window_hours,
+                                        window_start, window_end,
+                                    ),
+                                ),
                             )
+                            self._record_origin(cursor, entity_id, pattern_name, job_id)
                         except Exception:
                             conn.rollback()
                             raise
@@ -286,7 +309,7 @@ class ConsolidationEngine:
                             (
                                 concept_name,
                                 "consolidated_pattern",
-                                pattern_def,
+                                f"Pattern extracted from {count} episodes of type '{entity_type}'",
                                 min(
                                     0.5 + (count * 0.1), 1.0
                                 ),  # Higher count = higher confidence
@@ -537,9 +560,6 @@ class ConsolidationEngine:
             refreshed = 0
             for (pattern, succeeded), count in pattern_counter.items():
                 if succeeded and count >= 2:  # Pattern seen at least twice with success
-                    causal_def = (
-                        f"Causal pattern: {pattern} (observed {count} times with success)"
-                    )
                     is_new = (
                         cursor.execute(
                             "SELECT 1 FROM semantic_memory WHERE concept_name = ?",
@@ -556,7 +576,7 @@ class ConsolidationEngine:
                         """,
                         (
                             f"pattern_{pattern}",
-                            causal_def,
+                            f"Causal pattern: {pattern} (observed {count} times with success)",
                             min(0.5 + (count * 0.1), 0.95),
                         ),
                     )

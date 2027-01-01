@@ -247,6 +247,12 @@ MEMORY_DB_SOCKET_PATH=/tmp/other.sock ./healthcheck.sh
 | `MEMORY_PROFILE` | `full` | `minimal` skips the optional integrations and starts faster. |
 | `MEMORY_QDRANT_URL` | `http://localhost:6333` | Optional vector store. |
 | `MEMORY_OLLAMA_URL` | `http://127.0.0.1:11434` | Optional embedding provider (also used as LAN fallback when `MEMORY_EMBED_LAN_URL` is unset and differs from local). |
+| `MEMORY_OLLAMA_ENDPOINTS` | (unset) | Base URLs of Ollama servers with commas between them, tried in order by the callers of `local_ollama.py` (`atommem`, `model_router.py`). Unset means `MEMORY_OLLAMA_URL`. Plain `http` to a loopback or private address, or to a host name that has only such addresses. |
+| `MEMORY_ATOMMEM_OLLAMA_MODEL` | `gemma4:e4b-it-q8_0` | Local model for the `atommem` tools (`ollama pull` it first; it is not downloaded for you). |
+| `MEMORY_ATOMMEM_CLAUDE_MODEL` | `haiku` | Model for the `claude` command that the `atommem` tools use when it is installed. |
+| `MEMORY_LLM_CLI` | (unset) | A command of your own that the `atommem` tools try first. It gets the prompt as its last argument. |
+| `EM_DISTILL_OLLAMA_URL` | `http://127.0.0.1:11434` | Ollama server for the strategy distiller in `ops/lifecycle_run.py`. |
+| `EM_SYNTHESIS_GUARD` | (off) | `1` checks what a model writes about stored records against those records before it is kept (`synthesis_verifier.py`). Read the gaps in the docstring of that file before you switch it on. |
 | `MEMORY_EMBED_LOCAL_URL` | `http://127.0.0.1:11434` | Primary local Ollama endpoint for `embed_with_fallback`. |
 | `MEMORY_EMBED_LAN_URL` | (unset) | Optional secondary Ollama endpoint tried only if local fails (same model enforced). |
 | `MEMORY_EMBED_MODEL` | `embeddinggemma` | Embedding model to pull and use. |

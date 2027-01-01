@@ -17,6 +17,7 @@ import argparse
 import ast
 import asyncio
 import contextlib
+import importlib.util
 import json
 import os
 import shutil
@@ -381,6 +382,12 @@ def _proof_living_page_lifecycle(ctx: dict[str, Any]) -> dict[str, Any]:
 
 
 def _proof_layer1_neural_controller_rerank(ctx: dict[str, Any]) -> dict[str, Any]:
+    if importlib.util.find_spec("numpy") is None:
+        return {
+            "passed": False,
+            "unavailable": True,
+            "reason": "optional dependency not installed: numpy",
+        }
     from neural_controller.controller import NeuralMemoryController
     from neural_controller import live_serving as ls
 
@@ -1047,6 +1054,7 @@ def verify_structure(
     missing_proof_ids: list[str] = []
     unknown_proof_ids: list[str] = []
     mapped_proof_ids: list[str] = []
+    proof_optional_deps: dict[str, list[str]] = {}
     ast_cache: dict[Path, set[str]] = {}
     checked_files: set[str] = set()
     checked_tools = 0
@@ -1064,8 +1072,18 @@ def verify_structure(
             missing_proof_ids.append(fid)
         elif pid not in PROOF_REGISTRY:
             unknown_proof_ids.append(f"{fid}:{pid}")
-        elif pid not in mapped_proof_ids:
-            mapped_proof_ids.append(pid)
+        else:
+            if pid not in mapped_proof_ids:
+                mapped_proof_ids.append(pid)
+            opt_deps = [
+                str(d).strip()
+                for d in (feat.get("optional_dependencies") or [])
+                if str(d).strip()
+            ]
+            if opt_deps:
+                proof_optional_deps[pid] = sorted(
+                    set(proof_optional_deps.get(pid, [])) | set(opt_deps)
+                )
 
         backing = feat.get("backing_files") or []
         defined_in_feature: set[str] = set()
@@ -1108,6 +1126,7 @@ def verify_structure(
         "backing_files_checked": len(checked_files),
         "entry_tools_checked": checked_tools,
         "mapped_proof_ids": mapped_proof_ids,
+        "proof_optional_deps": proof_optional_deps,
         "duplicate_ids": duplicate_ids,
         "traversal_files": traversal_files,
         "missing_files": missing_files,
@@ -1122,8 +1141,15 @@ def run_user_proofs(
     feature_map_path: str | Path | None = None,
     *,
     include_socket_probes: bool = True,
+    core_only: bool = False,
 ) -> dict[str, Any]:
-    """Dispatch and execute the allowlisted proofs declared by the validated FEATURE_MAP.json."""
+    """Dispatch and execute the allowlisted proofs declared by the validated FEATURE_MAP.json.
+
+    When `core_only=True`, proofs whose feature entry explicitly declares
+    `optional_dependencies` that are not installed in the active Python
+    interpreter are recorded under `skipped_optional_checks` instead of running
+    (and are never counted as passed). All other proofs remain fail-closed.
+    """
     root = Path(repo_root).expanduser().resolve()
     struct = verify_structure(root, feature_map_path)
     if not struct.get("ok"):
@@ -1135,6 +1161,7 @@ def run_user_proofs(
             "checks_passed": 0,
             "checks_failed": 0,
             "checks_unavailable": 0,
+            "skipped_optional_checks": {},
             "checks": {},
         }
 
@@ -1142,6 +1169,8 @@ def run_user_proofs(
         sys.path.insert(0, str(root))
 
     checks: dict[str, dict[str, Any]] = {}
+    skipped_optional: dict[str, dict[str, Any]] = {}
+    opt_dep_map = struct.get("proof_optional_deps") or {}
     t0 = time.monotonic()
 
     with tempfile.TemporaryDirectory(prefix="em_feature_proof_") as td:
@@ -1158,6 +1187,16 @@ def run_user_proofs(
         try:
             ctx = {"repo_root": root, "tmp_dir": td_p, "db_path": db_path}
             for pid in struct["mapped_proof_ids"]:
+                if core_only and pid in opt_dep_map:
+                    missing_opt = [
+                        dep for dep in opt_dep_map[pid] if importlib.util.find_spec(dep) is None
+                    ]
+                    if missing_opt:
+                        skipped_optional[pid] = {
+                            "skipped": True,
+                            "missing_optional_dependencies": missing_opt,
+                        }
+                        continue
                 fn = PROOF_REGISTRY[pid]
                 try:
                     res = fn(ctx)
@@ -1264,6 +1303,7 @@ def run_user_proofs(
         "checks_passed": passed_n,
         "checks_failed": failed_n,
         "checks_unavailable": unavailable_n,
+        "skipped_optional_checks": skipped_optional,
         "checks": checks,
     }
 
@@ -1283,6 +1323,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Skip live Unix-socket daemon and stdio probes when running in socket-restricted sandboxes",
     )
+    ap.add_argument(
+        "--core-only",
+        action="store_true",
+        help="Allow skipping proofs whose feature declares missing optional_dependencies (never counted as passed)",
+    )
     args = ap.parse_args(argv)
 
     struct_rep = verify_structure(args.repo_root, args.feature_map)
@@ -1292,6 +1337,7 @@ def main(argv: list[str] | None = None) -> int:
             args.repo_root,
             args.feature_map,
             include_socket_probes=not args.no_socket_probes,
+            core_only=args.core_only,
         )
         out["user_proofs"] = proof_rep
         out["ok"] = bool(struct_rep.get("ok") and proof_rep.get("ok"))

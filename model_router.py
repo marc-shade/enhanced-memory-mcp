@@ -2,36 +2,38 @@
 """
 Intelligent Model Router for Enhanced Memory MCP Server
 
-Routes tasks between local and cloud Ollama models based on:
+Routes tasks between local Ollama models based on:
 - Task complexity
 - Reasoning requirements
 - Multi-step processing needs
-- Resource availability
 
-Local models (fast, frequent operations):
-- deepseek-r1:32b-qwen-distill-fp16 for reasoning tasks
-- gpt-oss:120b for complex local processing
+Models (all local; each name can be changed with an environment variable):
+- MEMORY_ROUTER_REASONING_MODEL, deepseek-r1:32b-qwen-distill-fp16, for reasoning tasks
+- MEMORY_ROUTER_POWERFUL_MODEL, gemma4:e4b-it-q8_0, for simple and moderate tasks
+- MEMORY_ROUTER_COMPLEX_MODEL, qwen3:32b, for the most complex tasks
 
-Cloud models (powerful, periodic operations):
-- gpt-oss:20b-cloud for maximum capability tasks
+Every request goes through local_ollama.py: local servers only, never a cloud or remote-backed
+model, and the next endpoint when one does not answer. A model that no server lists is an error;
+it is not downloaded.
 """
 
+import asyncio
 import json
 import logging
 import os
 import time
 from pathlib import Path
 from typing import Dict, Any, Optional
-import httpx
+
+from local_ollama import LocalOllama, TRANSPORT_ERRORS, OllamaRequestError, listed_name
 
 logger = logging.getLogger("model_router")
 
 
 class IntelligentModelRouter:
     """
-    Routes AI tasks to optimal models based on complexity and requirements.
+    Routes AI tasks to optimal local models based on complexity and requirements.
 
-    Supports both local Ollama models and cloud-based Ollama models.
     Tracks performance statistics for continuous optimization.
     """
 
@@ -43,9 +45,7 @@ class IntelligentModelRouter:
             stats_file: Path to JSON file for tracking routing statistics
         """
         self.stats_file = Path(stats_file) if stats_file else None
-        self.ollama_base_url = os.environ.get(
-            "MEMORY_OLLAMA_URL", "http://127.0.0.1:11434"
-        ).rstrip("/")
+        self.ollama = LocalOllama()
 
         # Local-only Ollama model configuration (env-overridable)
         self.models = {
@@ -64,7 +64,7 @@ class IntelligentModelRouter:
         self.complexity_thresholds = {
             "simple": 40,      # < 40: basic local model
             "moderate": 70,    # 40-70: powerful local model
-            "complex": 100     # > 70: cloud or reasoning model
+            "complex": 100     # > 70: the most capable local model
         }
 
         # Initialize stats
@@ -112,7 +112,7 @@ class IntelligentModelRouter:
             context: Task context with complexity, requires_reasoning, etc.
 
         Returns:
-            Tuple of (model_name, location) where location is 'local' or 'cloud'
+            Tuple of (model_name, location) where location is always 'local'
         """
         complexity = context.get("complexity", 50)
         requires_reasoning = context.get("requires_reasoning", False)
@@ -152,25 +152,20 @@ class IntelligentModelRouter:
         Returns:
             Response dictionary from Ollama
         """
-        url = f"{self.ollama_base_url}/api/generate"
-
-        payload = {
-            "model": model,
-            "prompt": prompt,
-            "stream": False
+        # Raises ValueError when no server answered, OllamaRequestError when one refused.
+        try:
+            result = await asyncio.to_thread(
+                self.ollama.chat_reply, model, prompt, options=options, timeout=300.0)
+        except Exception as e:
+            logger.error(f"Ollama error for model {model}: {e}")
+            raise
+        reply = result["reply"]
+        return {
+            "response": result["content"],
+            "endpoint": result["endpoint"],
+            "eval_count": reply.get("eval_count", 0),
+            "prompt_eval_count": reply.get("prompt_eval_count", 0),
         }
-
-        if options:
-            payload["options"] = options
-
-        async with httpx.AsyncClient(timeout=300.0) as client:
-            try:
-                response = await client.post(url, json=payload)
-                response.raise_for_status()
-                return response.json()
-            except httpx.HTTPError as e:
-                logger.error(f"Ollama API error for model {model}: {e}")
-                raise
 
     async def execute_with_routing(
         self,
@@ -190,7 +185,7 @@ class IntelligentModelRouter:
             Dictionary containing:
                 - response: Model's response text
                 - model_used: Name of model that processed the task
-                - location: 'local' or 'cloud'
+                - location: always 'local' (the stats keep a cloud_requests counter for old files)
                 - duration_seconds: Processing time
                 - complexity: Task complexity level
         """
@@ -299,25 +294,28 @@ class IntelligentModelRouter:
             "timestamp": time.time()
         }
 
-        try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                # Check Ollama availability
-                response = await client.get(f"{self.ollama_base_url}/api/tags")
-                response.raise_for_status()
-                health["ollama_available"] = True
+        # The local models that each server lists. No model is run, so "available" means
+        # installed, not proven to answer.
+        def read_lists():
+            listed, failures = {}, [f"{url}: not a local endpoint" for url in self.ollama.rejected_endpoints]
+            for endpoint in self.ollama.endpoints:
+                try:
+                    listed[endpoint] = self.ollama.local_models(endpoint)
+                except (*TRANSPORT_ERRORS, OllamaRequestError) as e:
+                    failures.append(f"{endpoint}: {e}")
+            return listed, failures
 
-                # Check each configured model
-                available_models = response.json().get("models", [])
-                available_names = [m["name"] for m in available_models]
-
-                for model_type, model_name in self.models.items():
-                    health["models_available"][model_type] = {
-                        "name": model_name,
-                        "available": model_name in available_names
-                    }
-
-        except Exception as e:
-            logger.error(f"Health check failed: {e}")
-            health["error"] = str(e)
+        listed, failures = await asyncio.to_thread(read_lists)
+        health["ollama_available"] = bool(listed)
+        for model_type, model_name in self.models.items():
+            where = [endpoint for endpoint, names in listed.items() if listed_name(model_name, names)]
+            health["models_available"][model_type] = {
+                "name": model_name,
+                "available": bool(where),
+                "endpoints": where,
+            }
+        if failures:
+            logger.error(f"Health check: {'; '.join(failures)}")
+            health["error"] = "; ".join(failures)
 
         return health

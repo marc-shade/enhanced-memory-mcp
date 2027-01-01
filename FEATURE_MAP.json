@@ -129,6 +129,9 @@
       "one_way_doors": [
         "Bypassing ACL or scope filters in neural reranking"
       ],
+      "optional_dependencies": [
+        "numpy"
+      ],
       "proof_id": "layer1_neural_controller_rerank"
     },
     {

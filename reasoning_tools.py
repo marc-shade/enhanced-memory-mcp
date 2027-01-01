@@ -67,12 +67,14 @@ def register_reasoning_tools(app, db_path):
         conn = sqlite3.connect(db_path)
         cursor = conn.cursor()
 
-        # Get all entities
+        # Get all entities that search_nodes would show too
         cursor.execute("""
             SELECT e.id, e.name, e.entity_type, e.tier, e.access_count,
                    GROUP_CONCAT(o.content, ' ') as observations
             FROM entities e
             LEFT JOIN observations o ON e.id = o.entity_id
+            WHERE COALESCE(e.tier,'') != 'quarantine'
+              AND e.archived_at IS NULL AND e.superseded_by IS NULL
             GROUP BY e.id
         """)
 

@@ -1,5 +1,93 @@
 # Release Notes
 
+## Unreleased
+
+Repairs of versions, hidden entries, visibility and locks, and a stricter way to
+call language models.
+
+### Behavior that changes
+
+- **Ollama calls of `atommem` and `model_router.py`** go through the new
+  `local_ollama.py`. It calls local servers and installed local models only. It
+  does not download a missing model, as `ollama run` did, and it refuses `https`
+  and addresses that are neither loopback nor private. Several servers can be
+  named in `MEMORY_OLLAMA_ENDPOINTS`; the next one is tried when one fails.
+- **`atommem` leaves `claude` out where managed Claude Code policy exists**,
+  because hooks of that policy would run on text from stored memories. It checks
+  this again before each call, and a note on stderr says so.
+- **`memory_revert` and the version API** write the old text back through the
+  same path as a normal write: a new version is added, the history stays, and the
+  search finds the text that is now valid.
+- **`omnimem_nhop_retrieve` and `omnimem_hybrid_graph_search`** take an optional
+  `viewer_agent` and apply the visibility rules of `search_nodes`. Hidden,
+  replaced and quarantined entries are neither returned nor walked through.
+
+### Repairs
+
+- The database is locked for writing before a version number is read, so two
+  writers at the same time cannot take the same number. Connections are closed
+  on every path.
+- One entry that fails inside a `create_entities` call leaves nothing half
+  stored; the other entries of the call are kept, and the answer does not count
+  the texts of the entry that failed.
+- `memory_revert` keeps a text that is older than the recorded history, also after
+  a revert to a snapshot of the version API.
+- The `[Context: ...]` line is not added when a revert or a new file took the text
+  away while the model worked. `contextual_enrichment` then counts it as `skipped`.
+- The `atommem` graph tools read the text that a search shows, not texts that a
+  later write replaced, and take the entries that were written last.
+- The descriptions of `create_entities` and `store_fact_versioned` name all the
+  answers that a caller can get (`shown_again`, `hidden`, `STORED_HIDDEN`).
+- `ops/reconcile_file_memories.py`: a new text wins, whoever wrote it. An entry
+  with a newer text than its file is reported as `kept_new_text` and is neither
+  retired nor replaced. A hidden entry is updated only when its file says
+  something that the entry never said, so an old file cannot replace a newer text.
+  `--apply --revive` is the exception: for an archived entry it writes the text of the
+  file in any case, also over a newer one.
+- The same job applies the `visibility` of a memory file also when it leaves the text
+  of the entry alone. Before, an entry kept as `kept_new_text` stayed open although its
+  file said `private`. Such an entry, and one that was replaced or archived or that got
+  another type from a program, takes `private` from its file, but is not opened by it as
+  long as the job leaves its text alone. When the job writes a new text of the file into
+  a replaced or archived entry, the entry is shown again with the visibility of the file.
+- The same job no longer deletes the texts of an entry before it writes the new ones. It
+  asks the memory service to replace them, which does both in one transaction. A write that
+  fails or is refused leaves the entry as it was: text, rows, archived state, and no wider
+  visibility. Before, the rows were gone until a later pass could write. The service also
+  checks, in that transaction, that the text is still new for a hidden entry. If not, the
+  entry keeps its text and the job reports it as `kept_at_write`. With a service that was
+  not restarted yet, the job removes the former rows after the write and reports
+  `replaced_after_write`.
+- `memory_revert` takes away the `[Context: ...]` line of a text that is gone, also when
+  only the payload held that text (`ENHANCED_MEMORY_NEAR_DUP_POLICY=skip`). Each new line
+  now names its texts, by hash, in a column that was there and not used. Lines from before
+  are judged by the text that stands before them, as until now.
+- With `ENHANCED_MEMORY_TRUST_LOCK=1` (still off by default), `memory_revert` and
+  `update_entity` write with the fixed rank `tool`, because they know no origin. Before,
+  the type of the entry lent them its own rank, so the lock did not protect a curated
+  entry from them.
+- `omnimem_nhop_retrieve` and `omnimem_hybrid_graph_search` read which entries are
+  visible, and what they say, in one read snapshot. Before, an entry that was hidden in
+  between could be shown with the text that it got after that. The hybrid search checks
+  its merged result once more.
+- The pattern entries of the consolidation get a text that a search can find.
+  `ops/fill_pattern_texts.py` adds it to entries that were made without one
+  (`look` only counts, `apply` makes a copy of the store first, `undo` takes the
+  texts out again).
+- The tests point the model servers that the program takes from the environment, and
+  `MEMORY_QDRANT_URL`, at a closed port, so they do not use those of your computer.
+  Addresses written into the code are not covered (see `tests/conftest.py`).
+
+### New, off by default
+
+- `EM_SYNTHESIS_GUARD=1` compares what a model writes about stored records with
+  those records: exact values and plain negations, not the meaning.
+
+### Not covered
+
+- No test calls a real model. The gaps of the synthesis check are listed in the
+  docstring of `synthesis_verifier.py`.
+
 ## v2.1 (2026-12-26) - SQL Parameterization, Loopback HTTP/Worktree Hardening, and Opt-In Write Trust Lock
 
 Builds on v2.0 with static SQL parameterization (`Bandit B608: 51 -> 0`),

@@ -103,6 +103,31 @@ _ANY_MATCH_STOPWORDS = frozenset(
 )
 
 
+# What create_entities counts while it stores an entry. An entry that fails takes it back.
+_OF_STORED_TEXTS = (
+    "created",
+    "updated",
+    "observations_deduped",
+    "observations_near_dup_stored",
+    "observations_near_dup_skipped",
+)
+
+
+def _the_file_job_asks(cursor: sqlite3.Cursor, ticket: Any) -> bool:
+    """Whether the job for the memory files sent this write: it puts a random ticket into the
+    database file for the time of its call. A caller of the tools cannot do that."""
+    known = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'file_job_tickets'"
+    if not isinstance(ticket, str) or not cursor.execute(known).fetchone():
+        return False
+    held = cursor.execute("SELECT 1 FROM file_job_tickets WHERE ticket = ?", (ticket,))
+    return held.fetchone() is not None
+
+
+def _of_memory_file(entity_type: Any) -> bool:
+    """Whether the job for the memory files (ops/reconcile_file_memories.py) owns this type."""
+    return str(entity_type).startswith("auto_memory")
+
+
 class MemoryDatabase:
     """Central memory database with concurrent access support"""
 
@@ -548,7 +573,20 @@ class MemoryDatabase:
         channel), request-wide; an entity's own `origin` key overrides it.
         Absent origin is recorded as agent='unknown'. A NEW entity of a gated
         type (write_gate) that is a near-duplicate of a live same-family entity
-        is absorbed into it, not stored; see results["absorbed"].
+        is absorbed into it, not stored; see results["absorbed"]. A different text
+        shows a hidden entity again: `shown_again` says why it was hidden. A stored
+        entity that search_nodes still does not show has the reason under `hidden`.
+
+        A write adds its texts to the rows of the entity. With the key
+        `replace_observations` they take the place of the former rows, in the transaction
+        of the write: a write that fails or is refused leaves every row. `replaced` in the
+        result counts the rows that went, and its absence tells the caller of an older
+        service that none went. "always" replaces. "if_new" does not touch a hidden entity
+        that had these texts before, because it can hold a newer text: the entity is then
+        in results["kept"], not in results["results"]. So is an entity in quarantine, and one
+        that a program gave another type than `auto_memory...`. Only the job for the memory
+        files (ops/reconcile_file_memories.py) can use the key: without the job's ticket
+        under `replace_ticket` the write of that entity fails.
 
         Opt-in source trust lock (user 3 > tool 2 > assistant 1, default OFF via
         `ENHANCED_MEMORY_TRUST_LOCK=0`): `trust_rank` is derived from
@@ -589,7 +627,13 @@ class MemoryDatabase:
         }
 
         try:
+            # Nobody may hide an entry between the look at its marks and the write.
+            conn.commit()
+            cursor.execute("BEGIN IMMEDIATE")
             for entity in entities:
+                counts = {key: n for key, n in results.items() if key in _OF_STORED_TEXTS}
+                near_duplicates = len(results["near_duplicates"])
+                cursor.execute("SAVEPOINT one_entity")
                 try:
                     scrubbed_entity, secret_hits = secret_scrubber.scrub_entity(entity)
                     if secret_hits:
@@ -622,15 +666,9 @@ class MemoryDatabase:
 
                     name = entity.get("name")
                     entity_type = entity.get("entityType", "general")
-                    raw_observations = entity.get("observations", [])
-                    observations = []
-                    for _obs in raw_observations:
-                        if isinstance(_obs, str):
-                            _cleaned_obs = memory_sanitization.strip_injected_memory(_obs)
-                            if _cleaned_obs:
-                                observations.append(_cleaned_obs)
-                        else:
-                            observations.append(_obs)
+                    observations = memory_sanitization.clean_observations(
+                        entity.get("observations", [])
+                    )
                     ent_origin = write_gate.normalize_origin(
                         entity.get("origin", origin)
                     )
@@ -640,6 +678,11 @@ class MemoryDatabase:
                     )
 
                     # MAU fields (OmniMEM: modality + raw data pointer)
+                    replace = entity.get("replace_observations")
+                    if replace not in (None, "always", "if_new"):
+                        raise ValueError(f"unknown replace_observations: {replace!r}")
+                    if replace and not _the_file_job_asks(cursor, entity.get("replace_ticket")):
+                        raise ValueError("replace_observations is only for the job for the memory files")
                     modality = entity.get("modality", "text")
                     raw_data_pointer = entity.get("raw_data_pointer")
 
@@ -726,12 +769,25 @@ class MemoryDatabase:
                             continue
 
                         effective_trust = max(
-                            write_gate.rank_to_keep(existing_trust, existing[3]),
-                            incoming_trust,
+                            write_gate.rank_to_keep(existing_trust, existing[3]), incoming_trust
                         )
                         shown_again = write_gate.comes_back(
                             cursor, existing[0], observations
                         )
+                        keeps = None
+                        if replace and not _of_memory_file(existing[3]):
+                            keeps = f"its type is {existing[3]!r} now, so it is not the file's any more"
+                        elif replace == "always":
+                            if "in quarantine" in write_gate.hiding_marks(cursor, existing[0]):
+                                keeps = "it is in quarantine"
+                        elif replace and not shown_again:
+                            hidden = write_gate.hidden_reason(cursor, existing[0])
+                            keeps = hidden and f"{hidden}, and it had this text before"
+                        if keeps:
+                            results.setdefault("kept", []).append(
+                                {"name": name, "id": existing[0], "reason": keeps}
+                            )
+                            continue
                         # Update existing entity
                         cursor.execute(
                             """
@@ -823,6 +879,10 @@ class MemoryDatabase:
                     # ENHANCED_MEMORY_NEAR_DUP_POLICY=skip opts an import
                     # pipeline into dropping them.
                     dup_policy = near_dup_policy()
+                    if replace:
+                        replaced = cursor.execute(
+                            "DELETE FROM observations WHERE entity_id = ?", (entity_id,)
+                        ).rowcount
                     existing_texts = [
                         r[0]
                         for r in cursor.execute(
@@ -866,6 +926,8 @@ class MemoryDatabase:
                         "trust_rank": effective_trust,
                         "compression_ratio": f"{compression_ratio:.2%}",
                     }
+                    if replace:
+                        stored["replaced"] = replaced
                     if shown_again:
                         write_gate.show_again(cursor, entity_id)
                         stored["shown_again"] = shown_again
@@ -876,10 +938,19 @@ class MemoryDatabase:
 
                 except Exception as e:
                     logger.error(f"Failed to create entity: {e}")
+                    if not conn.in_transaction:
+                        raise  # SQLite undid the whole call, for example on a full disk
+                    # Half stored, it would be an old text when it is written again.
+                    cursor.execute("ROLLBACK TO one_entity")
+                    results.update(counts)
+                    del results["near_duplicates"][near_duplicates:]
                     results["failed"] += 1
                     results["errors"].append(
                         {"name": entity.get("name"), "error": str(e)}
                     )
+                finally:
+                    if conn.in_transaction:
+                        cursor.execute("RELEASE one_entity")
 
             results["count"] = results["created"] + results["updated"]
             # A partial write is not a success. Any failure makes the whole call
@@ -1623,6 +1694,9 @@ class MemoryDatabase:
             # rank first (bm25), then legacy name/type matches. Falls back to
             # name/type-only when the FTS table is absent (older DB) or the
             # query breaks FTS syntax (quotes strip most operator issues).
+            #
+            # One snapshot for the filters and for the text of a note: a note that
+            # turns private between two reads must not show its new text.
             cursor.execute("BEGIN")
             if not hasattr(self, "_has_obs_fts"):
                 self._has_obs_fts = bool(
@@ -1722,7 +1796,8 @@ class MemoryDatabase:
                 ) = row
 
                 # Notes imported from another node have their text only in the
-                # observations table. The packed text wins where there is one.
+                # observations table. The packed text wins where there is one: the
+                # rows also keep texts that a later write replaced.
                 if compressed_data:
                     entity_data = self._decompress_data(compressed_data)
                 else:

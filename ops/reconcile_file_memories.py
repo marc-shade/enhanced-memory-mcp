@@ -17,6 +17,24 @@ One idempotent pass:
 Entities with no link to a file (not in memory_scope, not in .sync_state.json)
 and whose name is not in the tree are reported as `unmatched` and NEVER retired.
 
+A new text wins, whoever writes it. An
+archived or replaced entity whose file says something new for it is written like any
+update, and the server shows it again. A file that says what the entity said before
+changes nothing: the entity can hold a newer text. An entity
+that holds a newer text than its file ever gave it (a version later than the last write
+of this tooling, `memory_scope.updated_at`) is neither retired nor marked as replaced:
+it is reported as `kept_new_text`.
+
+The `visibility` of a file holds for its entity, also when this pass leaves the text of
+the entity alone. Three kinds take only `private` from their file: one reported as
+`kept_new_text` (its text is not that of the file, so the file cannot open it), one that is
+replaced or becomes it (a search with include_superseded still finds it, and a mark that
+could not be set leaves it live), and one that came from a file but got another type from a
+program. So does an archived one:
+a new text or a promotion brings it back at once, and the graph tools show an entity in
+tier 'archive' that has no archived_at. A quarantined entity is in no search, and no
+program takes it out: it takes the visibility when it is back.
+
 Entities another node shared through the replica pull are reported as
 `pulled_kept` and NEVER retired. The proof is a row in replica_pull_origin_v2
 keyed by the entity's id: the pull writes it in the same transaction as the
@@ -47,9 +65,25 @@ _scratch/ _probe_scope/ directories never promote.
 
 Writes: new/changed content goes through the server's real write path
 (create_entities over MCP, so it is enriched and vector-indexed). create_entities
-APPENDS observations to an existing name, so an update first deletes the
-entity's observations by SQL, then re-creates them through the server. Retire
-and the memory_scope side table are direct parameterized SQL (the server has no
+APPENDS observations to an existing name, so each write asks the memory service to
+replace them (`replace_observations`). Nobody else can: the service looks for a ticket that
+the job puts into the database file for the time of its call. It replaces in the transaction
+of the write: when a write fails or is refused, the entity keeps all that it had, and its
+visibility is not widened. Only a confirmed write revives an entity (--revive).
+
+The plan can be old when its write comes. So the service looks once more, under its write
+lock: a hidden entity that had the text of its file before keeps its present text, and
+the job reports it as `kept_at_write`. For a live entity the file wins, also over a text
+that a program wrote a moment ago, as it would in the next pass. --revive is an order to
+write the text of the file, and is not checked. An entity that went into quarantine or got
+another type from a program since the plan was made is left alone in each case.
+
+A service that is older than this job only adds the texts. The job then takes the former
+observations away itself, in one transaction after the write, and reports the names under
+`replaced_after_write`. It looks for a newer text just before such a write, not under its
+lock: a text written in between is then only in the version history of the entity.
+
+Retire and the memory_scope side table are direct parameterized SQL (the server has no
 archive tool). Dry-run is the default and opens the DB read-only; --apply is
 required to write. A retire count above the threshold (default: the larger of
 25 and 10% of live curated entities, not counting pulled ones) refuses the WHOLE apply
@@ -59,12 +93,15 @@ Exit: 0 ok / dry run; 2 bad arguments; 3 refused (retire threshold); 4 a write
 failed or could not be verified.
 
 Gaps / not covered: --apply was never run against the live stack by the author
-(the contract forbids it), so the MCP write path, the observation delete and
-re-create sequence, and re-indexing are exercised only against fakes and temp
-DBs. Retired entities keep their Qdrant point (the recall gate checks the DB,
-but a vector query still returns the point; eviction is not done here).
-Entities archived by other jobs while their file exists are reported as
-`stale_archived` and only revived with --revive. The hook's own direct writes
+(the contract forbids it), so the MCP write path and re-indexing are exercised only
+against fakes and temp DBs. When the connection ends after the service has stored a
+write, the entity has the whole new text, but the job does not know it: it reports a
+failure, and memory_scope keeps the time of the write before.
+Retired entities keep their Qdrant point (the recall gate checks the DB, but a vector
+query still returns the point; eviction is not done here).
+Entities archived by other jobs while their file exists and says nothing new are reported
+as `stale_archived` and only revived with --revive, which writes the text of the file.
+The hook's own direct writes
 and .sync_state.json are untouched: until the hook's promotion step is retired
 it can overwrite content this tool wrote through the server (without re-index).
 Observation comparison ignores "[Context:" observations only; a server-side
@@ -79,8 +116,11 @@ import json
 import math
 import os
 import re
+import secrets
 import sqlite3
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -130,6 +170,7 @@ class Plan:
     visibility_update: list[list[str]] = field(default_factory=list)  # [name, target_visibility]
     invalid_visibility: list[list[str]] = field(default_factory=list)  # [name, raw_value]
     pulled_kept: list[str] = field(default_factory=list)  # pulled from another node, no file: kept live
+    kept_new_text: list[str] = field(default_factory=list)  # a program wrote after the file did
     unchanged: int = 0
     curated: int = 0
 
@@ -280,6 +321,8 @@ class DbState:
     visibilities: dict[int, str] = field(default_factory=dict)  # entity id -> visibility
     has_visibility_table: bool = False
     pulled_ids: set[int] = field(default_factory=set)  # entity ids the replica pull imported
+    newer_than_file: set[str] = field(default_factory=set)  # names with a version after the file's
+    nothing_new: set[str] = field(default_factory=set)  # hidden names whose file says an old text
 
 
 def ro_connect(path: Path) -> sqlite3.Connection:
@@ -307,6 +350,19 @@ def load_db(conn: sqlite3.Connection, root: Path) -> DbState:
         linked |= {r[0] for r in conn.execute("SELECT entity_name FROM memory_scope")}
     except sqlite3.OperationalError:
         pass  # table absent: no scope links
+    newer: set[str] = set()
+    try:
+        newer = {
+            r[0]
+            for r in conn.execute(
+                "SELECT s.entity_name FROM memory_scope s JOIN entities e ON e.name = s.entity_name "
+                "WHERE EXISTS (SELECT 1 FROM memory_versions v WHERE v.entity_id = e.id "
+                "AND datetime(v.created_at) > datetime(s.updated_at))"
+            )
+        }
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc):  # absent: nothing says that a program wrote
+            raise
     state_file = root / ".sync_state.json"
     try:
         state = json.loads(state_file.read_text(encoding="utf-8"))
@@ -337,7 +393,7 @@ def load_db(conn: sqlite3.Connection, root: Path) -> DbState:
     pulled: set[int] = set()
     if has_pull_table:
         pulled = {int(r[0]) for r in conn.execute("SELECT entity_id FROM replica_pull_origin_v2")}
-    return DbState(ents, obs, linked, visibilities, has_vis_table, pulled)
+    return DbState(ents, obs, linked, visibilities, has_vis_table, pulled, newer)
 
 
 def _is_live(row: dict[str, Any]) -> bool:
@@ -346,6 +402,53 @@ def _is_live(row: dict[str, Any]) -> bool:
         and row["superseded_by"] is None
         and (row["tier"] or "") not in ("archive", "quarantine")
     )
+
+
+def _use_service_code() -> None:
+    """The service cleans texts and shows entries again. Its modules are one folder up."""
+    folder = str(Path(__file__).resolve().parent.parent)
+    if folder not in sys.path:
+        sys.path.insert(0, folder)
+
+
+def _as_stored(d: Desired, action: str | None = None) -> list[str] | None:
+    """The texts of a file as the service stores them, or None: it refuses a secret."""
+    _use_service_code()
+    from memory_sanitization import clean_observations
+    from secret_scrubber import scrub_entity
+
+    sent, _ = scrub_entity({"observations": d.observations}, action=action)
+    return None if sent is None else clean_observations(sent["observations"])
+
+
+def nothing_new(conn: sqlite3.Connection, desired: dict[str, Desired], db: DbState) -> set[str]:
+    """The hidden entities to which the file gives no text that they never had.
+
+    The server decides the same way whether a write shows an entity again. An update
+    could only put the old text of the file in the place of a newer one.
+    """
+    hidden = {
+        n: db.entities[n]["id"]
+        for n in desired
+        if n in db.entities
+        and db.entities[n]["entity_type"].startswith("auto_memory")
+        and not _is_live(db.entities[n])
+    }
+    if not hidden:
+        return set()
+    _use_service_code()
+    from write_gate import comes_back
+
+    found = set()
+    for name, entity_id in hidden.items():
+        texts = _as_stored(desired[name])
+        try:
+            if texts is None or not comes_back(conn.cursor(), entity_id, texts):
+                found.add(name)
+        except sqlite3.OperationalError as exc:
+            if "no such" not in str(exc):  # absent: nothing says what the entity held
+                raise
+    return found
 
 
 def _comparable(obs: list[str]) -> list[str]:
@@ -368,6 +471,13 @@ def _effective_visibility(d: Desired, current_vis: str | None) -> str:
 
 def build_plan(desired: dict[str, Desired], dups: list[str], db: DbState) -> Plan:
     p = Plan(duplicate_names=dups)
+
+    def plan_visibility(d: Desired, row: dict[str, Any], only_restrict: bool = False) -> None:
+        current = db.visibilities.get(row["id"]) if db.has_visibility_table else None
+        target = _effective_visibility(d, current)
+        if current != target and (target == "private" or not only_restrict):
+            p.visibility_update.append([d.name, target])
+
     for name, d in sorted(desired.items()):
         if d.invalid_visibility is not None:
             p.invalid_visibility.append([name, d.invalid_visibility])
@@ -386,34 +496,40 @@ def build_plan(desired: dict[str, Desired], dups: list[str], db: DbState) -> Pla
             continue
         if successor and row["entity_type"].startswith("auto_memory"):
             target = db.entities.get(successor)
+            keeps_text = row["superseded_by"] is None and name in db.newer_than_file
             if (
                 target is not None
                 and row["superseded_by"] is not None
                 and row["superseded_by"] == target["id"]
             ):
                 p.unchanged += 1
+            elif keeps_text:
+                p.kept_new_text.append(name)
             else:
                 p.supersede.append([name, successor])
+            plan_visibility(d, row, only_restrict=True)
             continue
         if not row["entity_type"].startswith("auto_memory"):
             p.name_conflicts.append(name)
+            if name in db.linked_names:  # it came from a file, then a program changed its type
+                plan_visibility(d, row, only_restrict=True)
             continue
         if row["tier"] == "quarantine":
             p.quarantined.append(name)
             continue
-        if row["superseded_by"] is not None:
+        same_text = name in db.nothing_new or (
+            _comparable(db.observations.get(row["id"], [])) == _dedupe(d.observations)
+        )
+        if row["superseded_by"] is not None and same_text:
             p.name_conflicts.append(name)
+            plan_visibility(d, row, only_restrict=True)
             continue
-        if not _is_live(row):
+        if not _is_live(row) and same_text:
             p.stale_archived.append(name)
+            plan_visibility(d, row, only_restrict=True)
             continue
-        same = row["entity_type"] == d.entity_type and _comparable(
-            db.observations.get(row["id"], [])
-        ) == _dedupe(d.observations)
-        cur_vis = db.visibilities.get(row["id"]) if db.has_visibility_table else None
-        target_vis = _effective_visibility(d, cur_vis)
-        if not db.has_visibility_table or cur_vis != target_vis:
-            p.visibility_update.append([name, target_vis])
+        same = row["entity_type"] == d.entity_type and same_text
+        plan_visibility(d, row)
         if same:
             p.unchanged += 1
         else:
@@ -430,7 +546,10 @@ def build_plan(desired: dict[str, Desired], dups: list[str], db: DbState) -> Pla
         p.curated += 1
         if name in desired:
             continue
-        (p.retire if name in db.linked_names else p.unmatched).append(name)
+        if name not in db.linked_names:
+            p.unmatched.append(name)
+        else:
+            (p.kept_new_text if name in db.newer_than_file else p.retire).append(name)
     return p
 
 
@@ -454,15 +573,17 @@ class McpWriter:
             return await mcp.call("create_entities", {"entities": entities})
 
 
+def _by_name(res: Any, key: str) -> dict[str, dict[str, Any]]:
+    """One list of the server's answer: the entities that have an id in it."""
+    entries = (res.get(key) if isinstance(res, dict) else None) or []
+    return {r.get("name"): r for r in entries if isinstance(r, dict) and r.get("id") is not None}
+
+
 def _check_create_result(res: Any, names: list[str]) -> list[str]:
-    """Names that the server did not confirm with an id."""
+    """Names of which the server said neither that it stored nor that it kept them."""
     if not isinstance(res, dict):
         return names
-    ok = {
-        r.get("name")
-        for r in res.get("results") or []
-        if isinstance(r, dict) and r.get("id") is not None
-    }
+    ok = {*_by_name(res, "results"), *_by_name(res, "kept")}
     missing = [n for n in names if n not in ok]
     if res.get("failed") or res.get("success") is False:
         return missing or names
@@ -485,7 +606,76 @@ def rw_connect(path: Path) -> sqlite3.Connection:
                set_by TEXT DEFAULT 'system',
                owner_agent TEXT)"""
     )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS file_job_tickets (
+               ticket TEXT PRIMARY KEY, issued_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"""
+    )
     return conn
+
+
+@contextmanager
+def _ticket(conn: sqlite3.Connection) -> Iterator[str]:
+    """Shows the service that this job asks for a replacement, and not any caller of its tools:
+    only a program that can write the database file can put a ticket there. It is valid for
+    one call. One that a killed job left goes after a day."""
+    ticket = secrets.token_hex(16)
+    conn.execute("DELETE FROM file_job_tickets WHERE issued_at < datetime('now', '-1 day')")
+    conn.execute("INSERT INTO file_job_tickets (ticket) VALUES (?)", (ticket,))
+    conn.commit()
+    try:
+        yield ticket
+    finally:
+        conn.execute("DELETE FROM file_job_tickets WHERE ticket = ?", (ticket,))
+        conn.commit()
+
+
+def _entities_now(conn: sqlite3.Connection, names: list[str]) -> dict[str, dict[str, Any]]:
+    """The entities of these names at this moment, each with the id of its last observation."""
+    columns = ("id", "name", "entity_type", "tier", "archived_at", "superseded_by", "last")
+    found = {}
+    for name in names:
+        row = conn.execute(
+            "SELECT id, name, entity_type, tier, archived_at, superseded_by, "
+            "(SELECT MAX(o.id) FROM observations o WHERE o.entity_id = e.id) "
+            "FROM entities e WHERE name = ?",
+            (name,),
+        ).fetchone()
+        if row:
+            found[name] = dict(zip(columns, row))
+    return found
+
+
+def _take_former_rows(
+    conn: sqlite3.Connection, entity_id: int, texts: list[str], last: int
+) -> None:
+    """Finish the write of a service that only added the texts: the observations up to the
+    id `last` go, in one transaction.
+
+    The texts get the order of the file, which the next pass compares. What else came since
+    (the context line of the write) stays, behind them.
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        rows = conn.execute(
+            "SELECT id, content FROM observations WHERE entity_id = ? ORDER BY id", (entity_id,)
+        ).fetchall()
+        later = [row_id for row_id, content in rows if row_id > last and content not in texts]
+        conn.executemany(
+            "DELETE FROM observations WHERE id = ?",
+            [(row_id,) for row_id, _ in rows if row_id not in later],
+        )
+        conn.executemany(
+            "INSERT INTO observations (entity_id, content) VALUES (?, ?)",
+            [(entity_id, text) for text in texts],
+        )
+        conn.executemany(
+            "UPDATE observations SET id = (SELECT MAX(id) + 1 FROM observations) WHERE id = ?",
+            [(row_id,) for row_id in later],
+        )
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
 
 
 def apply_plan(
@@ -584,19 +774,38 @@ def apply_plan(
                 if _effective_visibility(desired[n], cur_vis) == "private":
                     pre_restrict[n] = ("private", desired[n].visibility is not None)
         _apply_vis(pre_restrict)
-        # Stale observations must go first: create_entities only appends.
-        for name in plan.update + (plan.stale_archived if revive else []):
-            conn.execute(
-                "DELETE FROM observations WHERE entity_id = ?", (db.entities[name]["id"],)
-            )
-        conn.commit()
+        confirmed: set[str] = set()  # the entity holds the text of its file now
+        to_revive = set(plan.stale_archived) if revive else set()  # written in any case
         for i in range(0, len(upserts), BATCH):
-            names = upserts[i : i + BATCH]
+            batch = upserts[i : i + BATCH]
+            now = _entities_now(conn, batch)
+            not_ours = {}  # since the plan was made
+            for n, row in sorted(now.items()):
+                if row["tier"] == "quarantine":
+                    not_ours[n] = "in quarantine"
+                elif not row["entity_type"].startswith("auto_memory"):
+                    not_ours[n] = f"a program gave it the type {row['entity_type']!r}"
+            # The service checks this under its lock. One that is older than this job does not.
+            kept = nothing_new(
+                conn,
+                {n: desired[n] for n in batch if n not in to_revive and n not in not_ours},
+                DbState(now, {}, set()),
+            )
+            for n, reason in not_ours.items():
+                out.setdefault("kept_at_write", []).append({"name": n, "reason": reason})
+            for n in sorted(kept):
+                out.setdefault("kept_at_write", []).append(
+                    {"name": n, "reason": "hidden, and its file says nothing new any more"}
+                )
+            names = [n for n in batch if n not in kept and n not in not_ours]
+            if not names:
+                continue
             payload = [
                 {
                     "name": n,
                     "entityType": desired[n].entity_type,
                     "observations": desired[n].observations,
+                    "replace_observations": "always" if n in to_revive else "if_new",
                     "origin": {
                         "agent": "reconcile_file_memories",
                         "channel": "file:" + desired[n].rel,
@@ -605,17 +814,35 @@ def apply_plan(
                 for n in names
             ]
             try:
-                res = asyncio.run(writer.create_entities(payload))
+                with _ticket(conn) as ticket:
+                    signed = [{**entity, "replace_ticket": ticket} for entity in payload]
+                    res = asyncio.run(writer.create_entities(signed))
                 missing = _check_create_result(res, names)
             except Exception as exc:  # reported, never swallowed
                 out["write_failures"].append({"names": names, "error": str(exc)[:300]})
                 continue
             if missing:
                 out["write_failures"].append({"names": missing, "error": "server did not confirm"})
+            for n, answer in _by_name(res, "kept").items():
+                out.setdefault("kept_at_write", []).append(
+                    {"name": n, "reason": answer.get("reason")}
+                )
+            stored = _by_name(res, "results")
             for n in names:
-                if n in missing:
+                if n in missing or n not in stored:
                     continue
                 d = desired[n]
+                last = now[n]["last"] if n in now else None
+                if last is not None and "replaced" not in stored[n]:
+                    texts = _as_stored(d) or _as_stored(d, "redact") or []
+                    try:
+                        _take_former_rows(conn, now[n]["id"], _dedupe(texts), last)
+                    except sqlite3.Error as exc:  # the next pass tries again
+                        out["write_failures"].append(
+                            {"names": [n], "error": f"former observations still there: {exc}"}
+                        )
+                        continue
+                    out.setdefault("replaced_after_write", []).append(n)
                 conn.execute(
                     """INSERT INTO memory_scope (entity_name, scope, subpath, source_file, updated_at)
                        VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
@@ -624,17 +851,20 @@ def apply_plan(
                          updated_at=CURRENT_TIMESTAMP""",
                     (n, d.scope, d.subpath, d.rel),
                 )
+                conn.commit()
+                confirmed.add(n)
                 out["written"] += 1
-            conn.commit()
-        if revive:
-            for n in plan.stale_archived:
-                conn.execute(
-                    "UPDATE entities SET archived_at = NULL, tier = 'reference', "
-                    "vector_indexed_at = NULL WHERE id = ?",
-                    (db.entities[n]["id"],),
-                )
-                out["revived"] += 1
-            conn.commit()
+        revived_names: set[str] = set()
+        for n in sorted(to_revive & confirmed):
+            cur = conn.execute(
+                "UPDATE entities SET archived_at = NULL, tier = 'reference', "
+                "vector_indexed_at = NULL WHERE id = ? AND COALESCE(tier, '') != 'quarantine'",
+                (db.entities[n]["id"],),
+            )
+            if cur.rowcount:
+                revived_names.add(n)
+            out["revived"] += cur.rowcount
+        conn.commit()
         for n in plan.retire:
             row = db.entities[n]
             cur = conn.execute(
@@ -658,10 +888,10 @@ def apply_plan(
         post_vis: dict[str, tuple[str, bool]] = {
             n: (v, desired[n].visibility is not None)
             for n, v in plan.visibility_update
-            if v != "private" and n in desired
+            if v != "private" and n in desired and (n in confirmed or n not in upserts)
         }
         for n in upserts:
-            if n in desired and not any(n in f.get("names", []) for f in out["write_failures"]):
+            if n in confirmed and (n not in to_revive or n in revived_names):
                 row = db.entities.get(n)
                 cur_vis = db.visibilities.get(row["id"]) if (row and db.has_visibility_table) else None
                 post_vis[n] = (_effective_visibility(desired[n], cur_vis), desired[n].visibility is not None)
@@ -733,6 +963,7 @@ def run(
     conn = ro_connect(db_path)
     try:
         db = load_db(conn, root)
+        db.nothing_new = nothing_new(conn, desired, db)
     finally:
         conn.close()
     plan = build_plan(desired, dups, db)
@@ -758,6 +989,7 @@ def run(
             "visibility_update": len(plan.visibility_update),
             "invalid_visibility": len(plan.invalid_visibility),
             "pulled_kept": len(plan.pulled_kept),
+            "kept_new_text": len(plan.kept_new_text),
             "unchanged": plan.unchanged,
         },
         "retire_threshold": limit,
@@ -775,6 +1007,7 @@ def run(
         "visibility_update": plan.visibility_update,
         "invalid_visibility": plan.invalid_visibility,
         "pulled_kept": plan.pulled_kept,
+        "kept_new_text": plan.kept_new_text,
     }
     if not apply:
         return report, 0
@@ -876,6 +1109,7 @@ def _changed(report: dict[str, Any]) -> bool:
     return bool(
         report.get("refused")
         or any(applied.get(k) for k in ("written", "retired", "revived", "superseded", "visibility_updated"))
+        or any(applied.get(k) for k in ("kept_at_write", "replaced_after_write"))
         or applied.get("write_failures")
         or applied.get("supersede_failures")
         or applied.get("verify_missing_after_add")

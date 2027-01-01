@@ -196,7 +196,7 @@ def test_archive_dir_and_reserved_names_never_promote(env):
 def test_archived_entity_with_file_is_reported_stale_and_left_alone(env):
     root, db, state = env
     write_mem(root, "a.md", "alpha")
-    eid = seed_entity(db, "alpha")
+    eid = seed_entity(db, "alpha", obs=("Desc", "Body text."))
     conn = sqlite3.connect(db)
     conn.execute("UPDATE entities SET archived_at='2026-01-01', tier='archive' WHERE id=?", (eid,))
     conn.commit()

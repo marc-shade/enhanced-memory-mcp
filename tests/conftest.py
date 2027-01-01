@@ -66,8 +66,27 @@ os.environ["ENHANCED_MEMORY_DIR"] = str(_SESSION_MEMORY_DIR)
 os.environ["ENHANCED_MEMORY_DB_PATH"] = str(_SESSION_MEMORY_DIR / "memory.db")
 os.environ["MEMORY_DIR"] = str(_SESSION_MEMORY_DIR)
 os.environ["MEMORY_DB_PATH"] = str(_SESSION_MEMORY_DIR / "memory.db")
-# Keep local_semantic_recall and its users away from a live local Qdrant store (localhost:6333).
+# Keep local_semantic_recall and its users away from a live local Qdrant (localhost:6333).
+# Modules with their own Qdrant URL (hybrid_search, query_expansion_tools, ...) do not read this.
 os.environ["MEMORY_QDRANT_URL"] = "http://127.0.0.1:1"
+# The same for the live model server (ollama, port 11434): every address that a module
+# takes from the environment. A test that needs an answer starts a server of its own and
+# sets its address. Addresses written into the code (contextual_retrieval_tools,
+# embedding_providers.OllamaProvider, ops/lifecycle_run.py judge hosts) are not covered.
+_MODEL_SERVER_ENV = [
+    "MEMORY_OLLAMA_ENDPOINTS",  # goes before MEMORY_OLLAMA_URL in local_ollama.py
+    "MEMORY_OLLAMA_URL",
+    "MEMORY_EMBED_LOCAL_URL",
+    "MEMORY_EMBED_LAN_URL",
+    "EM_DEEP_RERANK_URL",
+    "EM_DISTILL_OLLAMA_URL",
+    "EM_LAYER3_OLLAMA_URL",
+    "EM_CANARY_OLLAMA_URL",
+]
+if os.environ.get("ENHANCED_MEMORY_LIVE_OLLAMA") != "1":  # test_contextual_ollama_live.py
+    _MODEL_SERVER_ENV.append("ENRICHMENT_OLLAMA_URL")
+for _name in _MODEL_SERVER_ENV:
+    os.environ[_name] = "http://127.0.0.1:1"
 # Started from a chat, the suite inherits that chat's id, and ops/retrieval_log.py reads it
 # when no HTTP transport is set. A test that needs an id sets its own.
 os.environ.pop("CLAUDE_CODE_SESSION_ID", None)

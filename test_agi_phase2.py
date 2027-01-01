@@ -444,12 +444,12 @@ def test_full_consolidation():
             else:
                 print_success(f"  Causal discovery: {cd.get('links_created', 0)} links")
 
-        if "memory_compression" in results:
-            mc = results["memory_compression"]
-            if "error" in mc:
-                print_error(f"  Memory compression: {mc['error']}")
-            else:
-                print_success(f"  Memory compression: {mc.get('memories_compressed', 0)} memories")
+        # run_full_consolidation has not returned this key since its compression phase was
+        # removed on 2026-08-25. That phase counted memories and compressed none.
+        assert "memory_compression" not in results, (
+            "run_full_consolidation returned a memory_compression result again; check that "
+            "the phase really compresses something before you trust it."
+        )
 
         # Check consolidation stats
         stats = consolidation.get_consolidation_stats()

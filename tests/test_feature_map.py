@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import sys
 from pathlib import Path
@@ -173,10 +174,28 @@ def test_user_proofs_exercise_real_frontdoor_daemon_layer3_promotion_and_fail_wh
     tmp_path: Path, monkeypatch
 ) -> None:
     """Round 2 #8 & #9 + Round 1 #5 & #6: real front-door MCP daemon, Layer 3 promotion refusals, no skipped-as-passed."""
-    rep = vfm.run_user_proofs(ROOT, include_socket_probes=False)
-    assert rep["ok"] is True, rep
-    assert rep["checks_unavailable"] == 0
-    assert rep["checks_failed"] == 0
+    has_numpy = importlib.util.find_spec("numpy") is not None
+    if has_numpy:
+        rep = vfm.run_user_proofs(ROOT, include_socket_probes=False)
+        assert rep["ok"] is True, rep
+        assert rep["checks_unavailable"] == 0
+        assert rep["checks_failed"] == 0
+        assert rep["skipped_optional_checks"] == {}
+        assert rep["checks"]["layer1_neural_controller_rerank"]["passed"] is True
+    else:
+        # Without optional numpy, default run_user_proofs MUST fail closed (never count unavailable as passed).
+        strict_rep = vfm.run_user_proofs(ROOT, include_socket_probes=False)
+        assert strict_rep["ok"] is False
+        assert strict_rep["checks_unavailable"] == 1
+        assert strict_rep["checks"]["layer1_neural_controller_rerank"]["passed"] is False
+        assert strict_rep["checks"]["layer1_neural_controller_rerank"]["unavailable"] is True
+
+        rep = vfm.run_user_proofs(ROOT, include_socket_probes=False, core_only=True)
+        assert rep["ok"] is True, rep
+        assert rep["checks_unavailable"] == 0
+        assert rep["checks_failed"] == 0
+        assert "layer1_neural_controller_rerank" in rep["skipped_optional_checks"]
+        assert "layer1_neural_controller_rerank" not in rep["checks"]
 
     fd = rep["checks"]["frontdoor_mcp_crud_daemon_roundtrip"]
     assert fd["passed"] is True
