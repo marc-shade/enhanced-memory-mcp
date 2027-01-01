@@ -562,6 +562,15 @@ class MemoryDatabase:
         shows a hidden entity again: `shown_again` says why it was hidden. A stored
         entity that search_nodes still does not show has the reason under `hidden`.
 
+        A write adds its texts to the rows of the entity. With the key
+        `replace_observations` they take the place of the former rows, in the transaction
+        of the write: a write that fails or is refused leaves every row. `replaced` in the
+        result counts the rows that went, and its absence tells the caller of an older
+        service that none went. "always" replaces. "if_new" does not touch a hidden entity
+        that had these texts before, because it can hold a newer text: the entity is then
+        in results["kept"], not in results["results"]. Only the job for the memory files
+        (ops/reconcile_file_memories.py) uses the key.
+
         Opt-in source trust lock (user 3 > tool 2 > assistant 1, default OFF via
         `ENHANCED_MEMORY_TRUST_LOCK=0`): `trust_rank` is derived from
         caller-supplied `origin` and `entityType` (never from caller JSON
@@ -652,6 +661,9 @@ class MemoryDatabase:
                     )
 
                     # MAU fields (OmniMEM: modality + raw data pointer)
+                    replace = entity.get("replace_observations")
+                    if replace not in (None, "always", "if_new"):
+                        raise ValueError(f"unknown replace_observations: {replace!r}")
                     modality = entity.get("modality", "text")
                     raw_data_pointer = entity.get("raw_data_pointer")
 
@@ -743,6 +755,17 @@ class MemoryDatabase:
                         shown_again = write_gate.comes_back(
                             cursor, existing[0], observations
                         )
+                        if replace == "if_new" and not shown_again:
+                            hidden = write_gate.hidden_reason(cursor, existing[0])
+                            if hidden:
+                                results.setdefault("kept", []).append(
+                                    {
+                                        "name": name,
+                                        "id": existing[0],
+                                        "reason": f"{hidden}, and it had this text before",
+                                    }
+                                )
+                                continue
                         # Update existing entity
                         cursor.execute(
                             """
@@ -834,6 +857,10 @@ class MemoryDatabase:
                     # ENHANCED_MEMORY_NEAR_DUP_POLICY=skip opts an import
                     # pipeline into dropping them.
                     dup_policy = near_dup_policy()
+                    if replace:
+                        replaced = cursor.execute(
+                            "DELETE FROM observations WHERE entity_id = ?", (entity_id,)
+                        ).rowcount
                     existing_texts = [
                         r[0]
                         for r in cursor.execute(
@@ -877,6 +904,8 @@ class MemoryDatabase:
                         "trust_rank": effective_trust,
                         "compression_ratio": f"{compression_ratio:.2%}",
                     }
+                    if replace:
+                        stored["replaced"] = replaced
                     if shown_again:
                         write_gate.show_again(cursor, entity_id)
                         stored["shown_again"] = shown_again

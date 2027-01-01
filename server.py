@@ -649,6 +649,50 @@ def entry_content(data: Any, name: str, entity_type: str) -> dict[str, Any]:
     return {**form, **{key: value for key, value in data.items() if key not in form}}
 
 
+# In the row of a context line, `observations.compressed` names the texts that the line
+# was made from. No program used that column before 2027-01-01, so an older one ignores it.
+# The texts are named by a hash: a copy would stay behind when a secret is taken out of them.
+
+
+def _text_keys(texts: Any) -> list[str]:
+    return [hashlib.sha256(str(text).strip().encode()).hexdigest() for text in texts]
+
+
+def _has_key_column(cursor: sqlite3.Cursor) -> bool:
+    """A table that another program made can be without the column."""
+    return "compressed" in {row[1] for row in cursor.execute("PRAGMA table_info(observations)")}
+
+
+def _add_context_line(
+    cursor: sqlite3.Cursor,
+    entity_id: int,
+    line: str,
+    made_from: list[str],
+    created_at: Optional[str] = None,
+) -> None:
+    cursor.execute(
+        "INSERT INTO observations (entity_id, content, created_at) "
+        "VALUES (?, ?, COALESCE(?, CURRENT_TIMESTAMP))",
+        (entity_id, line, created_at),
+    )
+    row_id = cursor.lastrowid
+    if _has_key_column(cursor):
+        cursor.execute(
+            "UPDATE observations SET compressed = ? WHERE id = ?",
+            (payload_codec.encode_payload({"made_from": made_from}), row_id),
+        )
+
+
+def _made_from(stored: Any) -> Optional[list[str]]:
+    """The keys of the texts that a context line was made from, or None: it names none."""
+    try:
+        keys = payload_codec.decode_payload(stored)["made_from"] if stored else None
+    except Exception as exc:
+        logger.warning("a context line does not say what it was made from: %s", exc)
+        return None
+    return keys if isinstance(keys, list) else None
+
+
 def revert_entity(
     entity_name: str, version: int, db_path: Any = None, any_branch: bool = False
 ) -> dict[str, Any]:
@@ -660,6 +704,10 @@ def revert_entity(
     "[Context: ...]" line that the enrichment made from it. The new version lists what
     left, so a further revert brings it back. A text that no recorded write brought (it
     is older than the history) stays.
+
+    A context line stays as long as the entry holds all the texts that it was made from, in
+    its rows or in its payload alone (ENHANCED_MEMORY_NEAR_DUP_POLICY=skip). A line from
+    before 2027-01-01 does not name its texts. It goes with the text that stands before it.
 
     Every text is cleaned as in a new write, because a version and a row can hold a secret
     from before the daemon cleaned its texts. A version that cannot be read stops only the
@@ -692,6 +740,7 @@ def revert_entity(
             key: [cleaned(text) for text in record.get(key, [])]
             for key in ("removed", "restored")
         }
+        step["lines"] = [(cleaned(line), keys) for line, keys in record.get("lines", [])]
         texts = [
             cleaned(text)
             for text in entry_content(data, entity_name, "")["observations"]
@@ -740,6 +789,7 @@ def revert_entity(
         written: set[str] = set()  # texts that a recorded write brought
         listed: set[str] = set()  # all texts of the snapshots so far
         taken: list[str] = []  # texts that a revert after the target took away
+        taken_lines: list[tuple[str, list[str]]] = []  # and context lines that name theirs
         unreadable: list[int] = []
         for version_id, number, _, blob in history:
             found = read(blob)
@@ -761,6 +811,7 @@ def revert_entity(
                 known.difference_update(step["removed"])
             else:
                 taken += step["removed"]
+                taken_lines += step["lines"]
             if version_id == target_id:
                 target, target_texts = data, texts
 
@@ -785,6 +836,18 @@ def revert_entity(
             "WHERE entity_id = ? AND typeof(content) = 'text' ORDER BY id",
             (entity_id,),
         ).fetchall()
+        named = {}  # id of a context line: the keys of the texts that it was made from
+        if _has_key_column(cursor):
+            for row_id, stored in cursor.execute(
+                "SELECT id, compressed FROM observations "
+                "WHERE entity_id = ? AND compressed IS NOT NULL",
+                (entity_id,),
+            ):
+                keys = _made_from(stored)
+                if keys is not None:
+                    named[row_id] = keys
+        lines = [(row_id, old, cleaned(old)) for row_id, old in rows if row_id in named]
+        rows = [(row_id, old) for row_id, old in rows if row_id not in named]
         contents = [cleaned(text) for _, text in rows]
         leaving = positions(
             contents, lambda text: not text or (text in written and text not in known)
@@ -793,10 +856,24 @@ def revert_entity(
         staying = {contents[p] for p in set(range(len(rows))).difference(leaving)}
         former = taken + target_texts
         returning = [former[p] for p in positions(former, lambda text: text in known)]
+        held = set(_text_keys([*staying, *returning, *target_texts]))
+        lines_leaving = [
+            (row_id, line)
+            for row_id, _, line in lines
+            # A snapshot of commit() lists the lines too, so it is such a text itself.
+            if line not in target_texts and not held.issuperset(named[row_id])
+        ]
+        gone = {row_id for row_id, _ in lines_leaving}
+        staying.update(line for row_id, _, line in lines if row_id not in gone)
         restored = [t for t in dict.fromkeys(returning) if t and t not in staying]
+        lines_restored = {
+            line: keys
+            for line, keys in taken_lines
+            if held.issuperset(keys) and line not in staying and line not in restored
+        }
         cursor.executemany(
             "DELETE FROM observations WHERE id = ?",
-            [(rows[position][0],) for position in leaving],
+            [(rows[position][0],) for position in leaving] + [(row_id,) for row_id in gone],
         )
         # A row from before the cleaning keeps its place: its context lines follow it.
         cursor.executemany(
@@ -805,18 +882,26 @@ def revert_entity(
                 (text, row_id)
                 for (row_id, old), text in zip(rows, contents)
                 if text != old.strip()
-            ],
+            ]
+            + [(line, row_id) for row_id, old, line in lines if line != old.strip()],
         )
         cursor.executemany(
             "INSERT INTO observations (entity_id, content) VALUES (?, ?)",
             [(entity_id, text) for text in restored],
         )
+        for line, keys in lines_restored.items():
+            _add_context_line(cursor, entity_id, line, keys)
         new_id = replace_content(
             conn,
             entity_id,
             content,
             f"Reverted to version {version}",
-            {"to": version, "removed": removed, "restored": restored},
+            {
+                "to": version,
+                "removed": removed,
+                "restored": restored,
+                "lines": [[line, named[row_id]] for row_id, line in lines_leaving],
+            },
         )
         new_version = cursor.execute(
             "SELECT version_number FROM memory_versions WHERE id = ?", (new_id,)
@@ -1072,6 +1157,8 @@ async def create_entities(
                 out_payload["secrets_blocked_count"] = response["secrets_blocked_count"]
             if response.get("secret_redactions"):
                 out_payload["secret_redactions"] = response["secret_redactions"]
+            if response.get("kept"):  # asked for with `replace_observations`, not stored
+                out_payload["kept"] = response["kept"]
             return out_payload
         else:
             # A partial write reports what DID land. That is a measured fact,
@@ -1091,6 +1178,8 @@ async def create_entities(
                 partial["results"] = response["results"]
             if response.get("errors"):
                 partial["errors"] = response["errors"]
+            if response.get("kept"):
+                partial["kept"] = response["kept"]
             return _daemon_failure(
                 response.get("error", "Unknown error from memory-db service"),
                 unreachable=False,
@@ -1408,13 +1497,10 @@ async def _enrich_new_entities(entities: list[dict[str, Any]]) -> dict[str, Any]
                     else:
                         insert_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-                    # Insert contextual prefix as first observation
-                    cursor.execute(
-                        """
-                        INSERT INTO observations (entity_id, content, created_at)
-                        VALUES (?, ?, ?)
-                    """,
-                        (entity_id, prefix, insert_time),
+                    # Insert contextual prefix as first observation. It names its texts: one
+                    # that only the payload holds has no row beside which the line could stand.
+                    _add_context_line(
+                        cursor, entity_id, prefix, _text_keys(observations), insert_time
                     )
                     # Commit per entity: the next iteration awaits the model for up
                     # to OLLAMA_TIMEOUT_S, and an open write transaction held across

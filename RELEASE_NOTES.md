@@ -42,10 +42,26 @@ call language models.
   with a newer text than its file is reported as `kept_new_text` and is neither
   retired nor replaced. A hidden entry is updated only when its file says
   something that the entry never said, so an old file cannot replace a newer text.
+  `--apply --revive` is the exception: for an archived entry it writes the text of the
+  file in any case, also over a newer one.
 - The same job applies the `visibility` of a memory file also when it leaves the text
   of the entry alone. Before, an entry kept as `kept_new_text` stayed open although its
   file said `private`. Such an entry, and one that was replaced or archived or that got
-  another type from a program, takes `private` from its file, but is never opened by it.
+  another type from a program, takes `private` from its file, but is not opened by it as
+  long as the job leaves its text alone. When the job writes a new text of the file into
+  a replaced or archived entry, the entry is shown again with the visibility of the file.
+- The same job no longer deletes the texts of an entry before it writes the new ones. It
+  asks the memory service to replace them, which does both in one transaction. A write that
+  fails or is refused leaves the entry as it was: text, rows, archived state, and no wider
+  visibility. Before, the rows were gone until a later pass could write. The service also
+  checks, in that transaction, that the text is still new for a hidden entry. If not, the
+  entry keeps its text and the job reports it as `kept_at_write`. With a service that was
+  not restarted yet, the job removes the former rows after the write and reports
+  `replaced_after_write`.
+- `memory_revert` takes away the `[Context: ...]` line of a text that is gone, also when
+  only the payload held that text (`ENHANCED_MEMORY_NEAR_DUP_POLICY=skip`). Each new line
+  now names its texts, by hash, in a column that was there and not used. Lines from before
+  are judged by the text that stands before them, as until now.
 - With `ENHANCED_MEMORY_TRUST_LOCK=1` (still off by default), `memory_revert` and
   `update_entity` write with the fixed rank `tool`, because they know no origin. Before,
   the type of the entry lent them its own rank, so the lock did not protect a curated
