@@ -1364,21 +1364,26 @@ def _checked_line(
 ) -> tuple[str, Optional[str]]:
     """What the page says about an entity, and why the model's sentence was refused (None when it was not).
 
-    The model saw only the first observation, so its sentence is checked against that one. When the check
-    refuses it, or there is none, the observation's own first line stands there. Whether a later observation
-    replaced any of it is not judged: unless the line says all that the later ones say, it gets its date, and
-    the newest observation stands beside it.
+    The model saw only the first observation, so its sentence is checked against that one. The title and the
+    question of the page and the name of the entity give it names, but no values. When the check refuses it, or
+    there is none, the observation's own first line stands there. Whether a later observation replaced any of it
+    is not judged: unless the line says what the newest one says, it gets its date, and the newest observation
+    stands beside it. Without an observation the line is empty: a summary can only be a "[Context: ...]" line then.
     """
     if not ent["history"]:
-        return ent["summary"], "there is no observation to check it against" if text else None
+        return "", "there is no observation to check it against" if text else None
     (record, written), *others = ent["history"]
-    verdict = check_grounding(text, [page_title, page_question, ent["name"], record]) if text else None
+    verdict = check_grounding(text, [record], [page_title, page_question, ent["name"]]) if text else None
     line = text if verdict and verdict.ok else _first_line(record)
     reason = verdict.reason if verdict else None
     since = _moment(written)
     dated = [(_moment(stamp), other) for other, stamp in others]
     later = [(when, other) for when, other in dated if None in (when, since) or when > since]  # no date: may be later
-    if not later or check_freshness(line, [(record, 0), *((other, 1) for _, other in later)]).ok:
+    dates = [when for when, _ in later]
+    if not later or (  # the newest one counts; without the date of each, nobody knows which one that is
+        None not in dates
+        and check_freshness(line, [(record, min(dates) - 1), *((other, when) for when, other in later)]).ok
+    ):
         return line, reason
     when, newest = max(enumerate(later), key=lambda n: (n[1][0] is not None, n[1][0] or 0.0, n[0]))[1]
     count = "newer note" if len(later) == 1 else f"{len(later)} newer notes, the last"

@@ -57,8 +57,8 @@ call language models.
 
 ### Not covered
 
-- No test calls a real model. The known faults of the synthesis check are listed
-  in `synthesis_verifier.py`.
+- No test calls a real model. The gaps of the synthesis check are listed in the
+  docstring of `synthesis_verifier.py`.
 
 ## v2.1 (2026-12-26) - SQL Parameterization, Loopback HTTP/Worktree Hardening, and Opt-In Write Trust Lock
 

@@ -252,7 +252,7 @@ MEMORY_DB_SOCKET_PATH=/tmp/other.sock ./healthcheck.sh
 | `MEMORY_ATOMMEM_CLAUDE_MODEL` | `haiku` | Model for the `claude` command that the `atommem` tools use when it is installed. |
 | `MEMORY_LLM_CLI` | (unset) | A command of your own that the `atommem` tools try first. It gets the prompt as its last argument. |
 | `EM_DISTILL_OLLAMA_URL` | `http://127.0.0.1:11434` | Ollama server for the strategy distiller in `ops/lifecycle_run.py`. |
-| `EM_SYNTHESIS_GUARD` | (off) | `1` checks what a model writes about stored records against those records before it is kept (`synthesis_verifier.py`). Read the list of known faults in that file before you switch it on. |
+| `EM_SYNTHESIS_GUARD` | (off) | `1` checks what a model writes about stored records against those records before it is kept (`synthesis_verifier.py`). Read the gaps in the docstring of that file before you switch it on. |
 | `MEMORY_EMBED_LOCAL_URL` | `http://127.0.0.1:11434` | Primary local Ollama endpoint for `embed_with_fallback`. |
 | `MEMORY_EMBED_LAN_URL` | (unset) | Optional secondary Ollama endpoint tried only if local fails (same model enforced). |
 | `MEMORY_EMBED_MODEL` | `embeddinggemma` | Embedding model to pull and use. |
