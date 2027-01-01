@@ -15,7 +15,7 @@ the run, and where the store recorded who made the entry (since 2026-12-23) it n
 Count and window come from that run. Any other entry stays as it is and is counted under `stay`:
   no_run         no run of this store made it, or the run kept no result or no window
   runs_disagree  more than one run fits, and they give different texts; or more entries fit a run
-                 than it stored, so some have another maker
+                 than it stored, with and without a text, so some have another maker
   imported       the replica pull brought it from another computer (a changed copy ends its updates)
 A run whose record cannot be read is left out and counted as `runs_unreadable`; so is a run in the
 hour that the clock repeats in autumn, because its time is not known.
@@ -29,7 +29,8 @@ copy lacks what others wrote after it was made.
 Nothing else changes: not the rank, the dates or the hidden state of an entry. The index of words
 follows by the triggers of the store, at once. The vector index follows by the sweep that server.py
 runs each 5 minutes (vector_write_indexer.sweep): it makes a vector again when a text is newer than
-the vector, and it leaves hidden entries out. No service has to be told or started again.
+the vector, and it leaves hidden entries out. No service has to be told or started again. A vector
+from the same second as the text would not count as older, so apply clears its `vector_indexed_at`.
 `waiting_for_index` in the output of look says how many vectors are still to be made. undo clears
 `vector_indexed_at` of an entry whose vector holds the text, so the sweep makes it again.
 
@@ -43,8 +44,8 @@ back. After 2, 3 and 4 the store is as it was.
 Gaps / not covered: the count and the window are those that the run recorded. It recorded the window
 when it was planned, some milliseconds before the time that a new text has, and the program from
 before 2026-06-09 read a shorter window. If the sweep makes the vector of an entry during apply or
-undo, or in the same second, that vector can keep the state from before the change: run either one
-when `waiting_for_index` is 0. The sweep is not run here: where no server.py runs, the vectors wait
+undo, that vector can keep the state from before the change: run either one when
+`waiting_for_index` is 0. The sweep is not run here: where no server.py runs, the vectors wait
 for the next one.
 """
 
@@ -68,11 +69,11 @@ _COLUMNS = {
                  "archived_at", "superseded_by", "vector_indexed_at"},
     "observations": {"id", "entity_id", "content", "created_at"},
 }
-_WITHOUT_TEXT = """
-    SELECT e.id, e.name, e.entity_type, e.created_at, e.compressed_data IS NOT NULL
+_PATTERNS = """
+    SELECT e.id, e.name, e.entity_type, e.created_at, e.compressed_data IS NOT NULL,
+           EXISTS (SELECT 1 FROM observations o WHERE o.entity_id = e.id)
     FROM entities e
     WHERE substr(e.name, 1, 8) = 'pattern_'
-      AND NOT EXISTS (SELECT 1 FROM observations o WHERE o.entity_id = e.id)
     ORDER BY e.id"""
 _RUNS = """
     SELECT job_id, memories_promoted, results_summary,
@@ -183,11 +184,13 @@ def plan(conn: sqlite3.Connection) -> tuple[list[tuple[int, str]], dict[str, obj
         imported = {row[0] for row in conn.execute("SELECT entity_id FROM replica_pull_origin_v2")}
     made, unreadable = runs(conn)
     maker = makers(conn)
-    fits = {}
+    fits, has_text = {}, set()
     fill, stay = [], {"no_run": 0, "runs_disagree": 0, "imported": 0}
-    for entity_id, name, entity_type, created_at, packed in conn.execute(_WITHOUT_TEXT):
+    for entity_id, name, entity_type, created_at, packed, text in conn.execute(_PATTERNS):
+        if text:
+            has_text.add(entity_id)
         if entity_id in imported:
-            stay["imported"] += 1
+            stay["imported"] += not text
             continue
         fits[entity_id] = [
             run for first, last, *run in made.get((name, entity_type), ())
@@ -196,6 +199,8 @@ def plan(conn: sqlite3.Connection) -> tuple[list[tuple[int, str]], dict[str, obj
         ]
     entries = Counter(job for found in fits.values() for job, _, _ in found)
     for entity_id, found in fits.items():
+        if entity_id in has_text:
+            continue  # it only counts as one that its run stored
         if not found:
             stay["no_run"] += 1
         elif len({text for *_, text in found}) > 1 or any(entries[job] > n for job, n, _ in found):
@@ -245,6 +250,10 @@ def add_texts(conn: sqlite3.Connection) -> dict[str, object]:
             "INSERT INTO pattern_text_fill (observation_id, entity_id, content, filled_at) "
             "VALUES (?, ?, ?, ?)",
             (observation_id, entity_id, text, now),
+        )
+        conn.execute(
+            "UPDATE entities SET vector_indexed_at = NULL WHERE id = ? AND vector_indexed_at >= ?",
+            (entity_id, now),
         )
     return {"filled": len(fill), **counts(conn)}
 

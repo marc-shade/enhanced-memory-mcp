@@ -159,6 +159,49 @@ def test_a_run_cannot_have_made_more_entries_than_it_stored(old, capsys):
 
 
 @pytest.mark.parametrize(
+    "the_other, filled",
+    [
+        ("", 0),
+        # Not made by the run, so the run can have stored the first one.
+        ("UPDATE entities SET created_at = datetime(created_at, '-1 minute') WHERE id = 2;", 1),
+        ("UPDATE entities SET compressed_data = x'00' WHERE id = 2;", 1),
+        ("CREATE TABLE replica_pull_origin_v2 (entity_id INTEGER PRIMARY KEY);"
+         "INSERT INTO replica_pull_origin_v2 VALUES (2);", 1),
+    ],
+    ids=["of the run", "older", "packed", "imported"],
+)
+def test_an_entry_with_a_text_counts_as_one_that_the_run_stored(old, capsys, the_other, filled):
+    """The run stored one entry. The other one has a text, and each of the two can be it."""
+    change(old, "DELETE FROM entity_origin; UPDATE consolidation_jobs SET memories_promoted = 3;")
+    change(old, "INSERT INTO observations (entity_id, content) VALUES (2, 'its text');" + the_other)
+    before = dump(old)
+
+    report = apply(capsys, old)
+
+    assert report["filled" if filled else "to_fill"] == filled
+    stay = {"no_run": 0, "runs_disagree": 1 - filled, "imported": 0}
+    assert report["stay"] == stay, "an entry with a text is not one that stays without"
+    assert dump(old)["observations"][:1] == before["observations"]
+    assert len(dump(old)["observations"]) == 1 + filled
+
+
+def test_a_vector_of_the_same_second_is_made_again(old, capsys, monkeypatch):
+    """The sweep looks for texts that are newer than the vector, in whole seconds."""
+    import vector_write_indexer as index
+
+    change(
+        old,
+        "CREATE TRIGGER indexed_now AFTER INSERT ON observations WHEN NEW.entity_id = 1 BEGIN "
+        "UPDATE entities SET vector_indexed_at = NEW.created_at WHERE id = 1; END;",
+    )
+    monkeypatch.setattr(index, "DB", str(old))
+
+    assert apply(capsys, old)["waiting_for_index"] == 2
+
+    assert index.pending_ids() == [1, 2]
+
+
+@pytest.mark.parametrize(
     "script",
     [
         "UPDATE consolidation_jobs SET status = 'failed'",
