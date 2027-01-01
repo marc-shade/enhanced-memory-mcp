@@ -27,13 +27,17 @@ class Drip:
         self.stop = threading.Event()
         self.listener = socket.create_server(("127.0.0.1", 0))
         self.url = f"http://127.0.0.1:{self.listener.getsockname()[1]}"
-        threading.Thread(target=self._serve, daemon=True).start()
+        self.accepting = threading.Thread(target=self._serve, daemon=True)
+        self.accepting.start()
 
     def _serve(self):
         while True:
             try:
                 connection, _ = self.listener.accept()
             except OSError:
+                return
+            if self.stop.is_set():
+                connection.close()
                 return
             threading.Thread(target=self._answer, args=(connection,), daemon=True).start()
 
@@ -56,6 +60,9 @@ class Drip:
 
     def close(self):
         self.stop.set()
+        # on Linux, closing the listener does not wake a waiting accept(); one more connection does
+        with socket.create_connection(self.listener.getsockname(), timeout=5):
+            self.accepting.join(5)
         self.listener.close()
 
 
@@ -70,6 +77,19 @@ def drip():
     yield make
     for server in made:
         server.close()
+
+
+@pytest.mark.parametrize("asked", [False, True])
+def test_a_closed_server_waits_for_no_more_requests(asked):
+    server = Drip("/api/tags", "body")
+    if asked:
+        with socket.create_connection(server.listener.getsockname()) as client:
+            client.sendall(b"GET /api/tags HTTP/1.1\r\n\r\n")
+            assert client.recv(8) == b"HTTP/1.1"
+    else:
+        time.sleep(0.2)  # until its thread waits in accept()
+    server.close()
+    assert not server.accepting.is_alive()
 
 
 @pytest.mark.parametrize("slow", ["headers", "body"])

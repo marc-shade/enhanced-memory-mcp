@@ -38,7 +38,7 @@ from typing import Any, Optional
 
 from memory_sanitization import strip_injected_memory
 from secret_scrubber import scrub_text
-from synthesis_verifier import check_freshness, check_grounding, guard_enabled, moment
+from synthesis_verifier import LONGEST, check_freshness, check_grounding, guard_enabled, moment
 
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9/_-]{0,127}$")
 _SECTION_ID_RE = re.compile(r"[^a-z0-9]+")
@@ -1359,13 +1359,23 @@ def _first_line(text: str) -> str:
     return textwrap.shorten(next(iter(text.splitlines()), ""), 240, placeholder=" ...")
 
 
+def _cut_to_fit(texts: list[str], space: int) -> list[str]:
+    """As much of the texts as `space` characters hold, cut between words."""
+    fitting = []
+    for text in texts:
+        fitting.append(text if len(text) <= space else text[: max(space, 0)].rpartition(" ")[0])
+        space -= len(fitting[-1])
+    return fitting
+
+
 def _checked_line(
     text: str, page_title: str, page_question: str, ent: dict[str, Any]
 ) -> tuple[str, Optional[str]]:
     """What the page says about an entity, and why the model's sentence was refused (None when it was not).
 
     The model saw only the first observation, so its sentence is checked against that one. The title and the
-    question of the page and the name of the entity give it names, but no values. When the check refuses it, or
+    question of the page and the name of the entity give it names, but no values; when they are too long for the
+    check, it gets the beginning of them, because that is no fault of the sentence. When the check refuses it, or
     there is none, the observation's own first line stands there. Whether a later observation replaced any of it
     is not judged: unless the line says what the newest one says, it gets its date, and the newest observation
     stands beside it. Without an observation the line is empty: a summary can only be a "[Context: ...]" line then.
@@ -1373,7 +1383,8 @@ def _checked_line(
     if not ent["history"]:
         return "", "there is no observation to check it against" if text else None
     (record, written), *others = ent["history"]
-    verdict = check_grounding(text, [record], [page_title, page_question, ent["name"]]) if text else None
+    names = _cut_to_fit([ent["name"], page_title, page_question], LONGEST - len(text) - len(record))
+    verdict = check_grounding(text, [record], names) if text else None
     line = text if verdict and verdict.ok else _first_line(record)
     reason = verdict.reason if verdict else None
     since = _moment(written)
