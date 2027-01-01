@@ -178,6 +178,21 @@ def test_long_clauses_do_not_compare_each_word_with_each(monkeypatch):
     assert compared < 20_000
 
 
+def test_a_row_of_switches_is_read_once(monkeypatch):
+    """Each ": on" took all that stood before it as its label: 5,000 of them took 17 seconds."""
+    read = 0
+    real = synthesis_verifier._clause
+
+    def clause(tokens, shown):
+        nonlocal read
+        read += len(tokens)
+        return real(tokens, shown)
+
+    monkeypatch.setattr(synthesis_verifier, "_clause", clause)
+    assert not check_grounding("Lamp" + ": on" * 1000, ["Lamp: off"]).ok
+    assert read < 10_000
+
+
 def test_the_words_in_common_are_those_that_same_word_finds():
     words = ["".join(w) for size in (1, 3, 4, 5, 6) for w in itertools.product("ab", repeat=size)] + ["aaaa1", "aaaa12", "aaaa 1"]
     for others in (words[::2], words[::3], words[:6], []):

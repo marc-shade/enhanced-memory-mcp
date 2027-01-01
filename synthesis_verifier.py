@@ -521,6 +521,7 @@ def _read(text: str) -> _Text:
         if label and tokens and tokens[0].word in ("on", "off") and _state([_IS, *tokens], 1):
             tokens, started = [*label[0], _IS, *tokens], label[1]  # "Telemetry: off" says "Telemetry is off"
             sentence.pop()
+            colon = False  # not a label again: each of a row of ": on" would read all before it once more
         label = None
         if any(t.term for t in tokens):
             sentence.append(_clause(tokens, original(started, end)))
