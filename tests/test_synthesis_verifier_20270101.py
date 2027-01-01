@@ -39,6 +39,7 @@ CHANGED = [  # (what the record says, a false version of it)
     ("FARM_TELEMETRY=on", "FARM_TELEMETRY=off"),
     ("Power: 1000000 W.", "Power: 1000000.0004 W."),
     ("The disk is 87% full.", "The disk is 87.00000001% full."),
+    ("The queue holds 12345678.12345 thousand jobs.", "The queue holds 12345678.12349 thousand jobs."),
     ("If the disk is not mounted, start the backup.", "If the disk is mounted, start the backup."),
     ("If the disk is mounted, start the backup.", "If the disk is not mounted, start the backup."),
     ("Start the backup when the disk is mounted.", "Start the backup when the disk isn't mounted."),
@@ -143,6 +144,12 @@ NAMES = ["AquaNet on port 9999", "Never restart Greenhouse-4. Does it take 30 mi
 def test_another_text_may_give_a_name(text):
     assert not check_grounding(text, ["The relay runs."]).ok
     assert check_grounding(text, ["The relay runs."], NAMES).ok
+
+
+def test_another_text_may_give_the_words_of_a_quote():
+    text = 'The relay runs in "the old pump house".'
+    assert not check_grounding(text, ["The relay runs."]).ok
+    assert check_grounding(text, ["The relay runs."], ["What is in the old pump house?"]).ok
 
 
 @pytest.mark.parametrize("value", ["on port 9999", "for 30 minutes", "from /srv/prod", "with --force", "since 2026-02-01"])

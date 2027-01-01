@@ -543,6 +543,24 @@ def test_no_snapshot_is_held_while_the_model_is_asked(
 
 
 @pytest.mark.parametrize("tool", GRAPH_TOOLS)
+def test_the_index_is_asked_with_the_vector_of_the_query(
+    lanterns, tools, monkeypatch, tool  # noqa: F811
+):
+    """Anything else is an error of the index only, and the tool goes on with the words alone."""
+    all_vectors(monkeypatch, lanterns.ids)
+    monkeypatch.setattr(nhop, "_ollama_embed", {"lantern": [0.25, 0.5]}.get)
+    find, asked = nhop.QdrantClient.query_points, []
+
+    def query_points(self, **kwargs):
+        asked.append(kwargs["query"])
+        return find(self, **kwargs)
+
+    monkeypatch.setattr(nhop.QdrantClient, "query_points", query_points)
+    tools(tool, "lantern", None)
+    assert asked == [[0.25, 0.5]]
+
+
+@pytest.mark.parametrize("tool", GRAPH_TOOLS)
 @pytest.mark.parametrize("seeds", ["text", "vector"])
 def test_the_snapshot_ends_whichever_statement_fails(
     lanterns, tools, monkeypatch, seeds, tool  # noqa: F811
