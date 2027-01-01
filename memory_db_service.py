@@ -103,6 +103,16 @@ _ANY_MATCH_STOPWORDS = frozenset(
 )
 
 
+# What create_entities counts while it stores an entry. An entry that fails takes it back.
+_OF_STORED_TEXTS = (
+    "created",
+    "updated",
+    "observations_deduped",
+    "observations_near_dup_stored",
+    "observations_near_dup_skipped",
+)
+
+
 class MemoryDatabase:
     """Central memory database with concurrent access support"""
 
@@ -595,7 +605,8 @@ class MemoryDatabase:
             conn.commit()
             cursor.execute("BEGIN IMMEDIATE")
             for entity in entities:
-                counts = results["created"], results["updated"]
+                counts = {key: n for key, n in results.items() if key in _OF_STORED_TEXTS}
+                near_duplicates = len(results["near_duplicates"])
                 cursor.execute("SAVEPOINT one_entity")
                 try:
                     scrubbed_entity, secret_hits = secret_scrubber.scrub_entity(entity)
@@ -880,7 +891,8 @@ class MemoryDatabase:
                         raise  # SQLite undid the whole call, for example on a full disk
                     # Half stored, it would be an old text when it is written again.
                     cursor.execute("ROLLBACK TO one_entity")
-                    results["created"], results["updated"] = counts
+                    results.update(counts)
+                    del results["near_duplicates"][near_duplicates:]
                     results["failed"] += 1
                     results["errors"].append(
                         {"name": entity.get("name"), "error": str(e)}

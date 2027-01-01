@@ -18,8 +18,9 @@ Entities with no link to a file (not in memory_scope, not in .sync_state.json)
 and whose name is not in the tree are reported as `unmatched` and NEVER retired.
 
 A new text wins, whoever writes it. An
-archived or replaced entity whose file says something else than the entity is written
-like any update, and the server shows it again when the text is new for it. An entity
+archived or replaced entity whose file says something new for it is written like any
+update, and the server shows it again. A file that says what the entity said before
+changes nothing: the entity can hold a newer text. An entity
 that holds a newer text than its file ever gave it (a version later than the last write
 of this tooling, `memory_scope.updated_at`) is neither retired nor marked as replaced:
 it is reported as `kept_new_text`.
@@ -70,8 +71,9 @@ Gaps / not covered: --apply was never run against the live stack by the author
 re-create sequence, and re-indexing are exercised only against fakes and temp
 DBs. Retired entities keep their Qdrant point (the recall gate checks the DB,
 but a vector query still returns the point; eviction is not done here).
-Entities archived by other jobs while their file exists and says the same are reported
-as `stale_archived` and only revived with --revive. The hook's own direct writes
+Entities archived by other jobs while their file exists and says nothing new are reported
+as `stale_archived` and only revived with --revive, which writes the text of the file.
+The hook's own direct writes
 and .sync_state.json are untouched: until the hook's promotion step is retired
 it can overwrite content this tool wrote through the server (without re-index).
 Observation comparison ignores "[Context:" observations only; a server-side
@@ -289,6 +291,7 @@ class DbState:
     has_visibility_table: bool = False
     pulled_ids: set[int] = field(default_factory=set)  # entity ids the replica pull imported
     newer_than_file: set[str] = field(default_factory=set)  # names with a version after the file's
+    nothing_new: set[str] = field(default_factory=set)  # hidden names whose file says an old text
 
 
 def ro_connect(path: Path) -> sqlite3.Connection:
@@ -370,6 +373,40 @@ def _is_live(row: dict[str, Any]) -> bool:
     )
 
 
+def nothing_new(conn: sqlite3.Connection, desired: dict[str, Desired], db: DbState) -> set[str]:
+    """The hidden entities to which the file gives no text that they never had.
+
+    The server decides the same way whether a write shows an entity again. An update
+    could only put the old text of the file in the place of a newer one.
+    """
+    hidden = {
+        n: db.entities[n]["id"]
+        for n in desired
+        if n in db.entities
+        and db.entities[n]["entity_type"].startswith("auto_memory")
+        and not _is_live(db.entities[n])
+    }
+    if not hidden:
+        return set()
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from memory_sanitization import clean_observations
+    from secret_scrubber import scrub_entity
+    from write_gate import comes_back
+
+    found = set()
+    for name, entity_id in hidden.items():
+        sent, _ = scrub_entity({"observations": desired[name].observations})
+        try:
+            if sent is None or not comes_back(
+                conn.cursor(), entity_id, clean_observations(sent["observations"])
+            ):
+                found.add(name)
+        except sqlite3.OperationalError as exc:
+            if "no such" not in str(exc):  # absent: nothing says what the entity held
+                raise
+    return found
+
+
 def _comparable(obs: list[str]) -> list[str]:
     return _dedupe([o for o in obs if not o.startswith(CONTEXT_PREFIX)])
 
@@ -425,7 +462,9 @@ def build_plan(desired: dict[str, Desired], dups: list[str], db: DbState) -> Pla
         if row["tier"] == "quarantine":
             p.quarantined.append(name)
             continue
-        same_text = _comparable(db.observations.get(row["id"], [])) == _dedupe(d.observations)
+        same_text = name in db.nothing_new or (
+            _comparable(db.observations.get(row["id"], [])) == _dedupe(d.observations)
+        )
         if row["superseded_by"] is not None and same_text:
             p.name_conflicts.append(name)
             continue
@@ -759,6 +798,7 @@ def run(
     conn = ro_connect(db_path)
     try:
         db = load_db(conn, root)
+        db.nothing_new = nothing_new(conn, desired, db)
     finally:
         conn.close()
     plan = build_plan(desired, dups, db)

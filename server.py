@@ -737,6 +737,7 @@ def revert_entity(
 
         known: set[str] = set()  # texts that the entry had at the target version
         written: set[str] = set()  # texts that a recorded write brought
+        listed: set[str] = set()  # all texts of the snapshots so far
         taken: list[str] = []  # texts that a revert after the target took away
         unreadable: list[int] = []
         for version_id, number, _, blob in history:
@@ -748,9 +749,12 @@ def revert_entity(
                 continue
             data, step, texts = found
             # Without a name it is a snapshot of commit(), which lists all rows of the
-            # entry, also those that no recorded write brought.
+            # entry, also those that no recorded write brought. A revert to it, and a write
+            # after that, repeat such a text with a name. They did not bring it.
             if isinstance(data, dict) and "name" in data:
-                written.update(texts)
+                written.update(set(texts) - listed)
+            else:
+                listed.update(texts)
             if version_id <= target_id:
                 known.update(texts, step["restored"])
                 known.difference_update(step["removed"])
@@ -1299,6 +1303,26 @@ async def store_fact_versioned(
         }
 
 
+def _still_holds(cursor: sqlite3.Cursor, entity_id: int, texts: list[Any]) -> bool:
+    """Does the entry hold all these texts, in its rows or in its payload?
+
+    Only the payload has a text that ENHANCED_MEMORY_NEAR_DUP_POLICY=skip kept out.
+    """
+    held = [
+        row[0]
+        for row in cursor.execute(
+            "SELECT content FROM observations WHERE entity_id = ?", (entity_id,)
+        )
+    ]
+    if all(text in held for text in texts):
+        return True
+    (blob,) = cursor.execute(
+        "SELECT compressed_data FROM entities WHERE id = ?", (entity_id,)
+    ).fetchone() or (None,)
+    held += payload_codec.payload_texts(decompress_data(blob)) if blob else []
+    return all(text in held for text in texts)
+
+
 async def _enrich_new_entities(entities: list[dict[str, Any]]) -> dict[str, Any]:
     """
     Add contextual prefixes to newly created entities.
@@ -1310,7 +1334,8 @@ async def _enrich_new_entities(entities: list[dict[str, Any]]) -> dict[str, Any]
         entities: List of entity dictionaries
 
     Returns:
-        Statistics about enrichment (enriched count, tokens used, cost)
+        Statistics about enrichment (enriched count, tokens used, cost). `skipped`: the
+        entry no longer holds the texts that its context line describes.
     """
     try:
         from contextual_llm import get_prefix_generator
@@ -1318,6 +1343,7 @@ async def _enrich_new_entities(entities: list[dict[str, Any]]) -> dict[str, Any]
         generator = get_prefix_generator()
         enriched_count = 0
         failed_count = 0
+        skipped_count = 0
 
         with open_db(DB_PATH) as conn:
             cursor = conn.cursor()
@@ -1344,6 +1370,14 @@ async def _enrich_new_entities(entities: list[dict[str, Any]]) -> dict[str, Any]
                         entity_type=entity_type,
                         observations=observations,
                     )
+
+                    # While the model worked, a revert or a new text of a memory file can
+                    # have taken the texts away. The line must not bring them back.
+                    cursor.execute("BEGIN IMMEDIATE")
+                    if not _still_holds(cursor, entity_id, observations):
+                        conn.rollback()
+                        skipped_count += 1
+                        continue
 
                     # Get earliest observation timestamp to insert before it
                     cursor.execute(
@@ -1397,6 +1431,7 @@ async def _enrich_new_entities(entities: list[dict[str, Any]]) -> dict[str, Any]
         return {
             "enriched": enriched_count,
             "failed": failed_count,
+            **({"skipped": skipped_count} if skipped_count else {}),
             "tokens": {
                 "input": stats.get("total_input_tokens", 0),
                 "output": stats.get("total_output_tokens", 0),
