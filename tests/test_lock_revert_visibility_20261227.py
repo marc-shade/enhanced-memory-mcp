@@ -51,7 +51,7 @@ from memory_client import MemoryClient
 from memory_db_service import MemoryDatabase
 from test_recall_latency_optimizations import _patch_qdrant_client
 
-ROOT =Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parent.parent
 
 
 def finish(answer):

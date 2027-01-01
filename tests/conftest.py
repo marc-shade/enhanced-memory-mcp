@@ -74,6 +74,7 @@ os.environ["MEMORY_QDRANT_URL"] = "http://127.0.0.1:1"
 # sets its address. Addresses written into the code (contextual_retrieval_tools,
 # embedding_providers.OllamaProvider, ops/lifecycle_run.py judge hosts) are not covered.
 _MODEL_SERVER_ENV = [
+    "MEMORY_OLLAMA_ENDPOINTS",  # goes before MEMORY_OLLAMA_URL in local_ollama.py
     "MEMORY_OLLAMA_URL",
     "MEMORY_EMBED_LOCAL_URL",
     "MEMORY_EMBED_LAN_URL",

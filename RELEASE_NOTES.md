@@ -40,8 +40,9 @@ call language models.
   `ops/fill_pattern_texts.py` adds it to entries that were made without one
   (`look` only counts, `apply` makes a copy of the store first, `undo` takes the
   texts out again).
-- The tests point every model server and vector store that the program takes from
-  the environment at a closed port, so they do not use those of your computer.
+- The tests point the model servers that the program takes from the environment, and
+  `MEMORY_QDRANT_URL`, at a closed port, so they do not use those of your computer.
+  Addresses written into the code are not covered (see `tests/conftest.py`).
 
 ### New, off by default
 

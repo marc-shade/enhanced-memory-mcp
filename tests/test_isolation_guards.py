@@ -287,6 +287,37 @@ class TestNeuralMemoryFabricStoragePaths:
         assert files_root == tmp_path / "custom_files"
 
 
+def test_no_server_of_local_ollama_is_reachable_from_the_suite():
+    """conftest.py closes both settings that local_ollama.py reads.
+
+    MEMORY_OLLAMA_ENDPOINTS goes before MEMORY_OLLAMA_URL. While only the second one was
+    closed, a computer that has the first one set would have answered the tests.
+    """
+    from local_ollama import LocalOllama
+
+    assert os.environ["MEMORY_OLLAMA_ENDPOINTS"] == "http://127.0.0.1:1"
+    assert os.environ["MEMORY_OLLAMA_URL"] == "http://127.0.0.1:1"
+    assert LocalOllama().endpoints == ["http://127.0.0.1:1"]
+
+
+def test_comprehensive_test_writes_to_no_vector_index_of_the_computer(tmp_path, monkeypatch):
+    """comprehensive_test.py makes a fresh database, so its entities have the ids 1, 2, 3 ...
+    A vector point has the id of its entity: they would replace the first points of an index
+    that is already there. Only an index that the caller names for a configured deployment is used.
+    """
+    from comprehensive_test import Sandbox
+
+    def index(from_env):
+        sandbox = Sandbox(tmp_path, tmp_path / "memory.db", str(tmp_path / "s.sock"), from_env)
+        return sandbox.child_env()["MEMORY_QDRANT_URL"]
+
+    monkeypatch.setenv("MEMORY_QDRANT_URL", "http://index.example:6333")
+    assert index(from_env=False) == "http://127.0.0.1:1"
+    assert index(from_env=True) == "http://index.example:6333"
+    monkeypatch.delenv("MEMORY_QDRANT_URL")
+    assert index(from_env=True) == "http://127.0.0.1:1"
+
+
 def test_no_module_bypasses_the_sqlite_guard():
     """No module may bind sqlite3.connect directly.
 
