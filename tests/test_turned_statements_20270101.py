@@ -231,6 +231,76 @@ def test_the_statement_that_turns_it_round_is_named():
     assert "'The relay must restart.' (the newest record says: The relay must not restart.)" in verdict.reason
 
 
+LONG_NAME = "The old red iron relay box north garden dock shore deck"  # ten words without "the"
+MANY = [f"the {letter}1" for letter in "abcdefghijklmnopqrst"]
+
+
+@pytest.mark.parametrize(
+    "text, about",
+    [
+        ("The relay must restart. It must not run.", ["", "relay"]),
+        ("The relay must restart. The pump must not run.", ["", ""]),
+        ("And the relay must restart. Its lamp must not burn.", ["", "relay"]),
+        ("The relay must restart, and must not run.", ["", "relay"]),
+        ("The relay must restart, but never runs.", ["", "relay"]),
+        ("The relay must restart, and never run the pump.", ["", ""]),
+        ("The relay must restart, and don't run the pump.", ["", ""]),
+        ("The relay must restart. Never run it at night.", ["", "relay"]),
+        ("The relay must restart. The pump must run. It must not burn.", ["", "", "pump"]),
+        ("The relay must restart. Run. It must not burn.", ["", "", "relay run"]),
+        ("The relay must restart. Repair it on Sundays. It must not burn.", ["", "relay", "relay repair"]),
+        ("The relay must restart. If the disk is full, it must not run.", ["", "", "disk relay"]),
+        ("The relay must restart. It can run. It must not burn.", ["", "relay", "relay"]),
+        ("The north the relay must restart. It must not burn.", ["", "north relay"]),
+        ("The relay and the pump must restart. They must not burn.", ["", "relay", "pump relay"]),
+        ("The relay, the pump, the fan must not restart.", ["", "", "pump relay"]),
+        ("The north relay and the pump must not restart.", ["", "north relay"]),
+        ("Restart it, the pump must not run.", ["", ""]),
+        ("The relay restarts and the pump restarts. They must not burn.", ["", "", "pump restart"]),
+        ("The relay must restart, and the pump. It must not burn.", ["pump", "", "pump relay"]),
+        ("The relay must restart. Do not run. It must not burn.", ["", "", "relay run"]),
+        ("The relay must restart. No pump must run.", ["", ""]),
+        ("When cold, the relay must not run.", ["", ""]),
+        ("On Sundays, the relay must not run.", ["", ""]),
+        # a list or a name without end does not make the next clause long
+        (f"{LONG_NAME} must burn. It must not run.", ["", "box dock garden iron north old red relay"]),
+        (", ".join(MANY[:12]) + " must not burn.", [""] * 11 + ["c1 d1 e1 f1 g1 h1 i1 j1 k1"]),
+        ("The relay must burn, " + ", ".join(MANY) + ".", ["a1 b1 c1 d1 e1 f1 g1 h1 i1 j1 k1 l1 m1 n1 o1 p1"] + [""] * 20),
+    ],
+)
+def test_each_clause_knows_what_it_is_about_without_saying_so(text, about):
+    clauses = synthesis_verifier._read(text).clauses()
+    assert [" ".join(sorted(clause.named)) for clause in clauses] == about
+
+
+@pytest.mark.parametrize(
+    "ban, about",
+    [
+        ("The relay must not restart.", {"restart"}),
+        ("The relay is not allowed to restart.", {synthesis_verifier._ENABLED, "restart"}),
+        ("Restarting the relay is not allowed.", {synthesis_verifier._ENABLED, "restart"}),
+        ("The relay is not enabled.", {synthesis_verifier._ENABLED, "relay"}),
+    ],
+)
+def test_what_a_ban_is_about(ban, about):
+    [clause] = synthesis_verifier._read(ban).clauses()
+    assert clause.turned == about
+
+
+@pytest.mark.parametrize(
+    "text, newest, outdated",
+    [
+        ("The relay is on.", "The relay is disabled above 5 C.", True),
+        ("The relay is on.", "The relay is off and it has a lock.", True),
+        ("Restart the north relay.", "Restart the pump. The north relay is disabled.", True),
+        ("The pump has no lock.", "The pump lacks a lock. The relay is off.", False),
+        ("The disk is full.", "Do not use the disk unless the disk is full.", False),
+    ],
+)
+def test_the_statements_decide_when_the_older_record_has_every_word_of_the_newest(text, newest, outdated):
+    assert _outdated(text, f"{text} {newest}", newest) == outdated
+
+
 # ------------------------------------------------------------------------------------- the other two checks --
 
 
@@ -246,6 +316,16 @@ def test_a_statement_about_something_else_backs_no_contradiction(text, source):
     assert not check_merge(text, [source]).ok
     for sentence in source.split(". "):
         assert check_grounding(sentence.rstrip(".") + ".", [source]).ok
+
+
+def test_a_statement_about_it_backs_the_whole_claim():
+    source = "If the disk is full, the relay must restart on Mondays. Otherwise it must not restart on Mondays."
+    assert check_grounding("The relay must not restart on Mondays.", [source]).ok
+
+
+def test_a_condition_of_something_else_turns_no_condition_round():
+    source = "The relay must restart. The pump must run if the disk is full."
+    assert check_grounding("The relay must restart if the disk is not full.", [source]).ok
 
 
 def test_many_conditions_are_too_many_pairs_and_do_not_take_minutes():
@@ -311,6 +391,13 @@ def test_a_page_with_a_long_title_or_question_keeps_the_line_of_the_model(tmp_pa
     model.says = "The relay listens on port 9313."
     record = "The relay in the north greenhouse listens on port 9313."
     report, page = _refresh(_page_about(tmp_path / "m.db", [(record, FIRST)], title, question))
+    assert _line(page) == model.says and report["llm_bullets_rejected"] == []
+
+
+def test_a_title_that_fits_is_read_to_its_end_beside_a_short_record(tmp_path, model, on):  # noqa: F811
+    model.says = "The relay of Greenhouse-4 listens on port 9313."
+    title = "All that the owner of the farm wrote about the relay in Greenhouse-4"
+    report, page = _refresh(_page_about(tmp_path / "m.db", [("The relay listens on port 9313.", FIRST)], title, "Where?"))
     assert _line(page) == model.says and report["llm_bullets_rejected"] == []
 
 

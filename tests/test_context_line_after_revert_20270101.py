@@ -150,3 +150,21 @@ def test_the_row_of_a_line_holds_no_copy_of_a_text(store):  # noqa: F811
     assert rows[0] == ("first", None)
     (key,) = payload_codec.decode_payload(rows[1][1])["made_from"]
     assert len(key) == 64 and set(key) <= set("0123456789abcdef")
+
+
+def test_a_text_between_two_versions_comes_back_with_its_line(store):  # noqa: F811
+    for text in ("first", "second", "third"):
+        write(store, "e", text)
+    revert("e", 1)
+    assert store.rows("e") == ["first", line("first")]
+    revert("e", 3)  # its payload names only the third text, but the second one was still there
+    assert store.rows("e") == ["first", line("first"), "second", "third", line("second"), line("third")]
+
+
+def test_a_line_that_is_there_again_does_not_come_back_twice(store):  # noqa: F811
+    write(store, "e", "first")
+    write(store, "e", "second")
+    revert("e", 1)
+    write(store, "e", "second")
+    revert("e", 2)
+    assert store.rows("e") == ["first", line("first"), "second", line("second")]

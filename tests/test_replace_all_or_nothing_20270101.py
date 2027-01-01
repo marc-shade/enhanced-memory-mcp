@@ -14,9 +14,12 @@ this one when it overlooks the new key. No model and no vector index answers her
 """
 
 import asyncio
+import json
+import os
 import shutil
 import socket
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -273,6 +276,22 @@ def test_a_write_that_works_replaces_the_whole_text(store, files, state):  # noq
     assert (code, again["update"], again["counts"]["unchanged"]) == (0, [], 2)
 
 
+def test_only_an_entry_that_was_shown_again_counts_as_revived(store, files):  # noqa: F811
+    assert files.go(revive=True)[0]["applied"]["revived"] == 0
+    hide(store, "archived")
+    assert files.go(revive=True)[0]["applied"]["revived"] == 1
+
+
+def test_more_files_than_one_call_takes_are_all_replaced(store, files):  # noqa: F811
+    names = [f"n{number}" for number in range(2 * reconcile.BATCH + 1)]
+    for text in ("the old text", "the new text"):
+        for name in names:
+            files.write(name, text)
+        report, code = files.go()
+        assert (code, report["applied"]["written"]) == (0, len(names))
+        assert {tuple(files.texts(name)) for name in names} == {(text,)}
+
+
 def test_a_write_whose_answer_is_lost_is_there_as_a_whole(store, files, service, monkeypatch):  # noqa: F811
     files.write("e", "third", "fourth", visibility="public")
     tag = "SELECT visibility FROM entity_visibility ORDER BY entity_id"
@@ -446,6 +465,16 @@ def test_former_rows_that_cannot_go_are_told_and_go_later(store, files, old_serv
     assert files.texts("e") == ["third"]
 
 
+def test_when_one_former_row_cannot_go_all_of_them_stay(store, files, old_service):  # noqa: F811
+    files.write("e", "third")
+    store.sql(
+        "CREATE TRIGGER refuse BEFORE DELETE ON observations WHEN OLD.content = 'second' "
+        "BEGIN SELECT RAISE(ABORT, 'refused'); END"
+    )
+    assert files.go()[1] == 4
+    assert files.texts("e") == ["first", "second", "third"]
+
+
 def test_with_an_older_service_the_job_looks_just_before_the_write(
     store, files, overtaken, old_service, monkeypatch  # noqa: F811
 ):
@@ -566,3 +595,22 @@ def test_sqlite_can_move_a_row_to_the_end():
     conn.execute("INSERT INTO t (x) VALUES ('c')")
     assert conn.execute("SELECT x FROM t ORDER BY id").fetchall() == [("b",), ("a",), ("c",)]
     conn.close()
+
+
+def test_the_job_finds_the_code_of_the_service_when_it_runs_alone(store, tmp_path):  # noqa: F811
+    """As a program it has only its own folder on the path, and it starts in any folder."""
+    files = Files(store, tmp_path)
+    files.write("e", "first")
+    store.write("e", "first", kind=CURATED)
+    hide(store, "archived")
+    way = {"cwd": tmp_path, "env": {**os.environ, "PYTHONPATH": ""}, "timeout": 60}
+    places = ["--root", files.root, "--db", store.path, "--state-dir", files.state]
+    answer = subprocess.check_output([sys.executable, reconcile.__file__, *places], **way)
+    assert json.loads(answer)["stale_archived"] == ["e"]
+    cleaned = (
+        "import sys; sys.path.insert(0, sys.argv[1]); import reconcile_file_memories as job; "
+        "print(job._as_stored(job.Desired('e', 'note', ['first', ''], 'e.md', 'global', '')))"
+    )
+    folder = str(Path(reconcile.__file__).parent)
+    answer = subprocess.check_output([sys.executable, "-c", cleaned, folder], **way, text=True)
+    assert answer.strip() == "['first']"
