@@ -91,6 +91,8 @@ def test_claude_gets_no_tools_no_settings_and_no_servers(cli):
     assert args == ["--print", "--tools", "", "--setting-sources", "", "--strict-mcp-config",
                     "--disable-slash-commands", "--model", "haiku", "--", "system\n\n--settings=/tmp/x.json {model}"]
     assert kwargs["stdin"] == subprocess.DEVNULL
+    # its own new folder, so no CLAUDE.md or settings of the caller's folder reach it
+    assert os.path.basename(kwargs["cwd"]).startswith("atommem-cli-")
 
 
 def test_the_only_cloud_command_is_claude_and_the_local_leg_is_the_guarded_client(cli, monkeypatch):
