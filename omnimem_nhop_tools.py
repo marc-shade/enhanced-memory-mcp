@@ -75,8 +75,55 @@ def _ollama_embed(text: str) -> Optional[List[float]]:
 MEMORY_DIR, DB_PATH = get_memory_paths()
 
 
+def _visible_ids(cursor: sqlite3.Cursor, viewer_agent: Optional[str] = None) -> set:
+    """
+    Ids of the entities that search_nodes may show to this viewer.
+
+    The rules are those of memory_db_service.search_nodes: nothing archived, replaced
+    or quarantined, and for a scoped viewer (fail-closed) only cluster/public entities,
+    its own private ones and those granted to it. Every read below takes its entities
+    from this set, before any limit, so a hidden entity is neither returned nor counted
+    nor walked through.
+    """
+    if not viewer_agent:
+        cursor.execute(
+            "SELECT id FROM entities "
+            "WHERE archived_at IS NULL AND superseded_by IS NULL "
+            "AND COALESCE(tier,'') != 'quarantine'"
+        )
+        return {row[0] for row in cursor.fetchall()}
+
+    cursor.execute(
+        "SELECT COUNT(*) FROM sqlite_master "
+        "WHERE type = 'table' AND name IN ('entity_visibility', 'entity_acl')"
+    )
+    if cursor.fetchone()[0] < 2:
+        return set()  # no visibility was ever set here, and untagged means hidden
+    cursor.execute(
+        """
+        SELECT e.id FROM entities e
+        WHERE e.archived_at IS NULL AND e.superseded_by IS NULL
+          AND COALESCE(e.tier,'') != 'quarantine'
+          AND (
+              EXISTS (
+                  SELECT 1 FROM entity_visibility ev
+                  WHERE ev.entity_id = e.id
+                    AND (ev.visibility IN ('cluster', 'public')
+                         OR (ev.visibility = 'private' AND ev.owner_agent = :viewer))
+              )
+              OR EXISTS (
+                  SELECT 1 FROM entity_acl acl
+                  WHERE acl.entity_id = e.id AND acl.agent_id = :viewer
+              )
+          )
+        """,
+        {"viewer": viewer_agent},
+    )
+    return {row[0] for row in cursor.fetchall()}
+
+
 def _find_seed_entities_text(
-    cursor: sqlite3.Cursor, query: str, limit: int = 10
+    cursor: sqlite3.Cursor, query: str, visible: set, limit: int = 10
 ) -> List[Dict[str, Any]]:
     """
     Find seed entities by substring/term-overlap matching against entity names
@@ -93,16 +140,11 @@ def _find_seed_entities_text(
         return []
 
     # Match against entity names (exact substring match scores highest).
-    # Suppression predicate added 2026-08-11: this read was unfiltered, so
-    # archived/superseded/quarantined memories reached callers through the
-    # n-hop path while search_nodes and semantic_recall suppressed them.
-    cursor.execute(
-        "SELECT id, name, entity_type FROM entities "
-        "WHERE archived_at IS NULL AND superseded_by IS NULL "
-        "AND COALESCE(tier,'') != 'quarantine'"
-    )
+    cursor.execute("SELECT id, name, entity_type FROM entities")
     for row in cursor.fetchall():
         entity_id, name, entity_type = row
+        if entity_id not in visible:
+            continue
         name_lower = name.lower()
         # Exact name match
         if name_lower in query_lower or query_lower in name_lower:
@@ -141,8 +183,7 @@ def _find_seed_entities_text(
                    COUNT(*) as hit_count
             FROM observations o
             JOIN entities e ON o.entity_id = e.id
-            WHERE e.archived_at IS NULL AND e.superseded_by IS NULL
-              AND COALESCE(e.tier,'') != 'quarantine'
+            WHERE o.entity_id IN (SELECT value FROM json_each(?))
               AND EXISTS (
                   SELECT 1 FROM json_each(?) jt
                   WHERE o.content LIKE '%' || jt.value || '%'
@@ -151,7 +192,7 @@ def _find_seed_entities_text(
             ORDER BY hit_count DESC
             LIMIT ?
             """,
-            (terms_json, limit * 2),
+            (json.dumps(list(visible)), terms_json, limit * 2),
         )
         for row in cursor.fetchall():
             eid, name, etype, hits = row
@@ -170,7 +211,7 @@ def _find_seed_entities_text(
 
 
 def _find_seed_entities_vector(
-    cursor: sqlite3.Cursor, query: str, limit: int = 10
+    cursor: sqlite3.Cursor, query: str, visible: set, limit: int = 10
 ) -> Optional[List[Dict[str, Any]]]:
     """
     Find seed entities using Qdrant vector search via Ollama embeddings.
@@ -190,6 +231,8 @@ def _find_seed_entities_vector(
         return None
 
     try:
+        from qdrant_client.models import Filter, HasIdCondition
+
         client = QdrantClient(host=QDRANT_HOST, port=QDRANT_PORT, timeout=3)
 
         # Verify the collection exists before querying
@@ -205,9 +248,12 @@ def _find_seed_entities_vector(
         # (vector_write_indexer sets PointStruct(id=entity_id)); no payload
         # filter needed. The old sqlite_id Range filter matched nothing in the
         # live collection and silently forced the broken text fallback.
+        # The index knows no visibility, so it gets the visible ids: filtering its
+        # answer instead would lose seeds to hidden points within the limit.
         response = client.query_points(
             collection_name=QDRANT_COLLECTION,
             query=query_vector,
+            query_filter=Filter(must=[HasIdCondition(has_id=list(visible))]),
             limit=limit,
             with_payload=True,
         )
@@ -234,7 +280,7 @@ def _find_seed_entities_vector(
         if entity_id is None:
             continue
         entity_id = int(entity_id)
-        if entity_id in seen_ids:
+        if entity_id in seen_ids or entity_id not in visible:
             continue
         seen_ids.add(entity_id)
 
@@ -265,7 +311,7 @@ def _find_seed_entities_vector(
 
 
 def _find_seed_entities(
-    cursor: sqlite3.Cursor, query: str, limit: int = 10
+    cursor: sqlite3.Cursor, query: str, visible: set, limit: int = 10
 ) -> List[Dict[str, Any]]:
     """
     Find seed entities relevant to a query.
@@ -276,7 +322,7 @@ def _find_seed_entities(
 
     Returns list of dicts with entity_id, name, type, and match_score.
     """
-    vector_results = _find_seed_entities_vector(cursor, query, limit=limit)
+    vector_results = _find_seed_entities_vector(cursor, query, visible, limit=limit)
     if vector_results is not None:
         logger.debug(
             "Seed selection: vector search returned %d candidates", len(vector_results)
@@ -284,18 +330,20 @@ def _find_seed_entities(
         return vector_results
 
     logger.debug("Seed selection: using text fallback")
-    return _find_seed_entities_text(cursor, query, limit=limit)
+    return _find_seed_entities_text(cursor, query, visible, limit=limit)
 
 
 def _bounded_nhop_expansion(
     cursor: sqlite3.Cursor,
     seed_ids: List[int],
+    visible: set,
     max_hops: int = 3,
     min_relation_weight: float = 0.0,
     min_association_strength: float = 0.1,
 ) -> Dict[int, int]:
     """
-    BFS expansion from seed entities through relations and associations.
+    BFS expansion from seed entities through relations and associations, along
+    visible entities only.
 
     Returns dict mapping entity_id -> shortest_path_distance from any seed.
     Seeds themselves have distance 0.
@@ -371,7 +419,7 @@ def _bounded_nhop_expansion(
             pass  # causal_links table may not exist yet
 
         # BFS: only visit unvisited nodes (shortest path guarantee)
-        for nid in neighbors:
+        for nid in neighbors & visible:
             if nid not in distances:
                 distances[nid] = next_dist
                 queue.append((nid, next_dist))
@@ -391,6 +439,7 @@ def nhop_graph_retrieve(
     min_association_strength: float = 0.1,
     limit: int = 20,
     db_path: Optional[Path] = None,
+    viewer_agent: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     OmniMEM-style N-hop graph retrieval with distance-decaying relevance.
@@ -407,7 +456,8 @@ def nhop_graph_retrieve(
 
     try:
         # Step 1: Find seed entities
-        seeds = _find_seed_entities(cursor, query, limit=max_seeds)
+        visible = _visible_ids(cursor, viewer_agent)
+        seeds = _find_seed_entities(cursor, query, visible, limit=max_seeds)
         if not seeds:
             return {
                 "success": True,
@@ -423,6 +473,7 @@ def nhop_graph_retrieve(
         distances = _bounded_nhop_expansion(
             cursor,
             seed_ids,
+            visible,
             max_hops=max_hops,
             min_association_strength=min_association_strength,
         )
@@ -511,6 +562,7 @@ def register_omnimem_nhop_tools(app, db_path: Optional[Path] = None):
         max_seeds: int = 5,
         min_association_strength: float = 0.1,
         limit: int = 20,
+        viewer_agent: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         OmniMEM-style N-hop graph retrieval with distance-decaying relevance.
@@ -528,6 +580,10 @@ def register_omnimem_nhop_tools(app, db_path: Optional[Path] = None):
             max_seeds: Maximum seed entities to start from (default 5)
             min_association_strength: Minimum association strength to traverse (0.0-1.0)
             limit: Maximum results to return
+            viewer_agent: Optional scoped viewer, same rules as search_nodes. When set,
+                results are filtered fail-closed: only PUBLIC/CLUSTER entities plus
+                PRIVATE ones this agent owns or is granted. Omit for the
+                orchestrator/system view.
 
         Returns:
             Ranked entities with graph distance, relevance scores, and observations
@@ -543,6 +599,7 @@ def register_omnimem_nhop_tools(app, db_path: Optional[Path] = None):
             min_association_strength=min_association_strength,
             limit=limit,
             db_path=_db_path,
+            viewer_agent=viewer_agent,
         )
 
     @app.tool()
@@ -553,6 +610,7 @@ def register_omnimem_nhop_tools(app, db_path: Optional[Path] = None):
         graph_weight: float = 0.4,
         text_weight: float = 0.6,
         limit: int = 15,
+        viewer_agent: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Fused OmniMEM retrieval: combines N-hop graph traversal with text search.
@@ -573,9 +631,14 @@ def register_omnimem_nhop_tools(app, db_path: Optional[Path] = None):
             graph_weight: Weight for graph-based relevance (0.0-1.0)
             text_weight: Weight for text-based relevance (0.0-1.0)
             limit: Maximum results to return
+            viewer_agent: Optional scoped viewer, same rules as search_nodes. When set,
+                results are filtered fail-closed: only PUBLIC/CLUSTER entities plus
+                PRIVATE ones this agent owns or is granted. Omit for the
+                orchestrator/system view.
 
         Returns:
-            Fused results with both graph and text relevance scores
+            Fused results with both graph and text relevance scores. `degraded` is set
+            when the graph half failed: the results then come from the text search alone.
         """
         max_hops = max(1, min(5, max_hops))
         graph_weight = max(0.0, min(1.0, graph_weight))
@@ -594,6 +657,7 @@ def register_omnimem_nhop_tools(app, db_path: Optional[Path] = None):
             max_seeds=max_seeds,
             limit=limit * 2,
             db_path=_db_path,
+            viewer_agent=viewer_agent,
         )
 
         # Build entity score map from graph
@@ -623,7 +687,8 @@ def register_omnimem_nhop_tools(app, db_path: Optional[Path] = None):
                            COUNT(*) as hits, GROUP_CONCAT(SUBSTR(o.content, 1, 100), ' | ') as snippets
                     FROM observations o
                     JOIN entities e ON o.entity_id = e.id
-                    WHERE EXISTS (
+                    WHERE o.entity_id IN (SELECT value FROM json_each(?))
+                    AND EXISTS (
                         SELECT 1 FROM json_each(?) jt
                         WHERE o.content LIKE '%' || jt.value || '%'
                     )
@@ -631,7 +696,11 @@ def register_omnimem_nhop_tools(app, db_path: Optional[Path] = None):
                     ORDER BY hits DESC
                     LIMIT ?
                     """,
-                    (terms_json, limit * 2),
+                    (
+                        json.dumps(list(_visible_ids(cursor, viewer_agent))),
+                        terms_json,
+                        limit * 2,
+                    ),
                 )
                 for row in cursor.fetchall():
                     eid = row[0]
@@ -677,7 +746,7 @@ def register_omnimem_nhop_tools(app, db_path: Optional[Path] = None):
         fused.sort(key=lambda x: x["combined_score"], reverse=True)
         results = fused[:limit]
 
-        return {
+        answer = {
             "success": True,
             "query": query,
             "fusion_method": "set_union_weighted",
@@ -686,5 +755,8 @@ def register_omnimem_nhop_tools(app, db_path: Optional[Path] = None):
             "results_returned": len(results),
             "results": results,
         }
+        if not graph_results.get("success"):
+            answer["degraded"] = f"graph search failed: {graph_results.get('error')}"
+        return answer
 
     logger.info("OmniMEM N-hop graph retrieval tools registered")
