@@ -23,8 +23,9 @@ import json
 import logging
 import sqlite3
 from collections import deque
+from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 try:
     from qdrant_client import QdrantClient  # type: ignore[import-untyped]
@@ -47,7 +48,7 @@ QDRANT_PORT = 6333
 from local_semantic_recall import DEFAULT_MODEL as OLLAMA_EMBED_MODEL
 from local_semantic_recall import OLLAMA_URL as OLLAMA_HOST
 from local_semantic_recall import collection_for as _collection_for
-from memory_paths import get_memory_paths
+from memory_paths import get_memory_paths, open_db
 
 QDRANT_COLLECTION = _collection_for(OLLAMA_EMBED_MODEL)
 
@@ -73,6 +74,26 @@ def _ollama_embed(text: str) -> Optional[List[float]]:
 
 
 MEMORY_DIR, DB_PATH = get_memory_paths()
+
+
+@contextmanager
+def _snapshot(db: Path) -> Iterator[sqlite3.Cursor]:
+    """
+    A cursor whose reads all see the database as it was at the first of them.
+
+    Without it every statement sees the newest state. An entry that is hidden after
+    `_visible_ids` would then be shown, with the text that it got after that. In WAL mode
+    the snapshot stops no writer, but the WAL file cannot start over while it lasts. So
+    nothing that takes long, such as a model, belongs inside.
+
+    It ends with the block, also on an error. For that the cursor is closed here: rows that
+    nobody read keep the snapshot open, even after the rollback and the close of `open_db`.
+    """
+    with open_db(db) as conn:
+        conn.row_factory = sqlite3.Row
+        with closing(conn.cursor()) as cursor:
+            cursor.execute("BEGIN")
+            yield cursor
 
 
 def _visible_ids(cursor: sqlite3.Cursor, viewer_agent: Optional[str] = None) -> set:
@@ -211,22 +232,20 @@ def _find_seed_entities_text(
 
 
 def _find_seed_entities_vector(
-    cursor: sqlite3.Cursor, query: str, visible: set, limit: int = 10
+    cursor: sqlite3.Cursor,
+    query_vector: Optional[List[float]],
+    visible: set,
+    limit: int = 10,
 ) -> Optional[List[Dict[str, Any]]]:
     """
-    Find seed entities using Qdrant vector search via Ollama embeddings.
+    Find seed entities using Qdrant vector search.
 
-    Encodes the query via Ollama (nomic-embed-text-v2-moe, 768-dim) and
-    retrieves top-scoring points from Qdrant. Each point's payload contains
-    ``sqlite_id`` (int) mapping to the entities table.
+    Retrieves the top-scoring points for the vector of the query (`_ollama_embed`).
+    Each point's payload contains ``sqlite_id`` (int) mapping to the entities table.
 
     Returns a list of dicts with entity_id, name, type, and match_score on
-    success, or None if Qdrant/Ollama is unavailable (falls back to text matching).
+    success, or None without a vector or Qdrant (falls back to text matching).
     """
-    if not _QDRANT_AVAILABLE:
-        return None
-
-    query_vector = _ollama_embed(query)
     if query_vector is None:
         return None
 
@@ -311,7 +330,11 @@ def _find_seed_entities_vector(
 
 
 def _find_seed_entities(
-    cursor: sqlite3.Cursor, query: str, visible: set, limit: int = 10
+    cursor: sqlite3.Cursor,
+    query: str,
+    query_vector: Optional[List[float]],
+    visible: set,
+    limit: int = 10,
 ) -> List[Dict[str, Any]]:
     """
     Find seed entities relevant to a query.
@@ -322,7 +345,9 @@ def _find_seed_entities(
 
     Returns list of dicts with entity_id, name, type, and match_score.
     """
-    vector_results = _find_seed_entities_vector(cursor, query, visible, limit=limit)
+    vector_results = _find_seed_entities_vector(
+        cursor, query_vector, visible, limit=limit
+    )
     if vector_results is not None:
         logger.debug(
             "Seed selection: vector search returned %d candidates", len(vector_results)
@@ -450,104 +475,104 @@ def nhop_graph_retrieve(
     4. Return ranked entities with their graph context
     """
     db = db_path or DB_PATH
-    conn = sqlite3.connect(db)
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
 
     try:
-        # Step 1: Find seed entities
-        visible = _visible_ids(cursor, viewer_agent)
-        seeds = _find_seed_entities(cursor, query, visible, limit=max_seeds)
-        if not seeds:
+        # The model can take seconds, so it is asked before the snapshot begins.
+        query_vector = _ollama_embed(query) if _QDRANT_AVAILABLE else None
+        with _snapshot(db) as cursor:
+            # Step 1: Find seed entities
+            visible = _visible_ids(cursor, viewer_agent)
+            seeds = _find_seed_entities(
+                cursor, query, query_vector, visible, limit=max_seeds
+            )
+            if not seeds:
+                return {
+                    "success": True,
+                    "query": query,
+                    "seeds_found": 0,
+                    "results": [],
+                    "message": "No seed entities found for query",
+                }
+
+            seed_ids = [s["entity_id"] for s in seeds]
+
+            # Step 2: Bounded N-hop expansion
+            distances = _bounded_nhop_expansion(
+                cursor,
+                seed_ids,
+                visible,
+                max_hops=max_hops,
+                min_association_strength=min_association_strength,
+            )
+
+            # Step 3: Score with distance-decaying relevance
+            scored_entities = []
+            for entity_id, distance in distances.items():
+                relevance = _distance_decaying_relevance(distance)
+
+                # Boost seeds by their match score
+                seed_match = next((s for s in seeds if s["entity_id"] == entity_id), None)
+                if seed_match:
+                    relevance *= 1.0 + seed_match["match_score"]
+
+                # Fetch entity details
+                cursor.execute(
+                    """
+                    SELECT id, name, entity_type, tier, modality, raw_data_pointer,
+                           access_count, created_at, last_accessed
+                    FROM entities WHERE id = ?
+                    """,
+                    (entity_id,),
+                )
+                row = cursor.fetchone()
+                if not row:
+                    continue
+
+                # Fetch observations (summary)
+                cursor.execute(
+                    "SELECT content FROM observations WHERE entity_id = ? LIMIT 5",
+                    (entity_id,),
+                )
+                observations = [r[0] for r in cursor.fetchall()]
+
+                scored_entities.append(
+                    {
+                        "entity_id": row["id"],
+                        "name": row["name"],
+                        "entity_type": row["entity_type"],
+                        "tier": row["tier"],
+                        "modality": row["modality"] if "modality" in row.keys() else "text",
+                        "raw_data_pointer": row["raw_data_pointer"]
+                        if "raw_data_pointer" in row.keys()
+                        else None,
+                        "observations": observations,
+                        "graph_distance": distance,
+                        "relevance_score": round(relevance, 4),
+                        "is_seed": entity_id in seed_ids,
+                    }
+                )
+
+            # Step 4: Sort by relevance, return top N
+            scored_entities.sort(key=lambda x: x["relevance_score"], reverse=True)
+            results = scored_entities[:limit]
+
             return {
                 "success": True,
                 "query": query,
-                "seeds_found": 0,
-                "results": [],
-                "message": "No seed entities found for query",
+                "seeds_found": len(seeds),
+                "seed_entities": [
+                    {"name": s["name"], "match_score": round(s["match_score"], 3)}
+                    for s in seeds
+                ],
+                "total_graph_entities": len(distances),
+                "results_returned": len(results),
+                "max_hops": max_hops,
+                "results": results,
             }
-
-        seed_ids = [s["entity_id"] for s in seeds]
-
-        # Step 2: Bounded N-hop expansion
-        distances = _bounded_nhop_expansion(
-            cursor,
-            seed_ids,
-            visible,
-            max_hops=max_hops,
-            min_association_strength=min_association_strength,
-        )
-
-        # Step 3: Score with distance-decaying relevance
-        scored_entities = []
-        for entity_id, distance in distances.items():
-            relevance = _distance_decaying_relevance(distance)
-
-            # Boost seeds by their match score
-            seed_match = next((s for s in seeds if s["entity_id"] == entity_id), None)
-            if seed_match:
-                relevance *= 1.0 + seed_match["match_score"]
-
-            # Fetch entity details
-            cursor.execute(
-                """
-                SELECT id, name, entity_type, tier, modality, raw_data_pointer,
-                       access_count, created_at, last_accessed
-                FROM entities WHERE id = ?
-                """,
-                (entity_id,),
-            )
-            row = cursor.fetchone()
-            if not row:
-                continue
-
-            # Fetch observations (summary)
-            cursor.execute(
-                "SELECT content FROM observations WHERE entity_id = ? LIMIT 5",
-                (entity_id,),
-            )
-            observations = [r[0] for r in cursor.fetchall()]
-
-            scored_entities.append(
-                {
-                    "entity_id": row["id"],
-                    "name": row["name"],
-                    "entity_type": row["entity_type"],
-                    "tier": row["tier"],
-                    "modality": row["modality"] if "modality" in row.keys() else "text",
-                    "raw_data_pointer": row["raw_data_pointer"]
-                    if "raw_data_pointer" in row.keys()
-                    else None,
-                    "observations": observations,
-                    "graph_distance": distance,
-                    "relevance_score": round(relevance, 4),
-                    "is_seed": entity_id in seed_ids,
-                }
-            )
-
-        # Step 4: Sort by relevance, return top N
-        scored_entities.sort(key=lambda x: x["relevance_score"], reverse=True)
-        results = scored_entities[:limit]
-
-        return {
-            "success": True,
-            "query": query,
-            "seeds_found": len(seeds),
-            "seed_entities": [
-                {"name": s["name"], "match_score": round(s["match_score"], 3)}
-                for s in seeds
-            ],
-            "total_graph_entities": len(distances),
-            "results_returned": len(results),
-            "max_hops": max_hops,
-            "results": results,
-        }
 
     except Exception as e:
         logger.error(f"N-hop graph retrieval failed: {e}", exc_info=True)
         return {"success": False, "error": str(e), "query": query}
-    finally:
-        conn.close()
 
 
 def register_omnimem_nhop_tools(app, db_path: Optional[Path] = None):
@@ -673,9 +698,7 @@ def register_omnimem_nhop_tools(app, db_path: Optional[Path] = None):
 
         # Text search: find entities by observation content matching
         db = _db_path or DB_PATH
-        conn = sqlite3.connect(db)
-        cursor = conn.cursor()
-        try:
+        with _snapshot(db) as cursor:
             query_terms = [
                 t.strip() for t in query.lower().split() if len(t.strip()) > 2
             ]
@@ -719,8 +742,14 @@ def register_omnimem_nhop_tools(app, db_path: Optional[Path] = None):
                             "is_seed": False,
                             "observations": (row[5] or "").split(" | ")[:3],
                         }
-        finally:
-            conn.close()
+
+        # The two halves saw two moments, and the first one is older by now. So the merged
+        # result is checked once more, before the limit counts it.
+        with _snapshot(db) as cursor:
+            visible = _visible_ids(cursor, viewer_agent)
+        entity_scores = {
+            eid: data for eid, data in entity_scores.items() if eid in visible
+        }
 
         # Fuse scores
         fused = []

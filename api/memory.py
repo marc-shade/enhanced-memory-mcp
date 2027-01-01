@@ -173,7 +173,7 @@ def update_entity(
             raise ValueError(f"Entity not found: {name}")
 
         entity_id, entity_type, payload = row
-        refusal = server.trust_refusal(conn, entity_id, entity_type)
+        refusal = server.trust_refusal(conn, entity_id, write_gate.TRUST_TOOL)
         if refusal:
             raise ValueError(refusal)
 
