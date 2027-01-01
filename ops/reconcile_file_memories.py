@@ -28,8 +28,10 @@ The `visibility` of a file holds for its entity, also when this pass leaves the 
 the entity alone. An entity reported as `kept_new_text` takes it like any other. Two kinds
 take only `private` from their file: an entity that is replaced or becomes it (a search
 with include_superseded still finds it, and a mark that could not be set leaves it live),
-and one that came from a file but got another type from a program. An archived or
-quarantined entity is in no search: it takes the visibility when it is back.
+and one that came from a file but got another type from a program. So does an archived one:
+a new text or a promotion brings it back at once, and the graph tools show an entity in
+tier 'archive' that has no archived_at. A quarantined entity is in no search, and no
+program takes it out: it takes the visibility when it is back.
 
 Entities another node shared through the replica pull are reported as
 `pulled_kept` and NEVER retired. The proof is a row in replica_pull_origin_v2
@@ -450,6 +452,7 @@ def build_plan(desired: dict[str, Desired], dups: list[str], db: DbState) -> Pla
             continue
         if not _is_live(row) and same_text:
             p.stale_archived.append(name)
+            plan_visibility(d, row, only_restrict=True)
             continue
         same = row["entity_type"] == d.entity_type and same_text
         plan_visibility(d, row)

@@ -38,8 +38,8 @@ call language models.
   retired nor replaced, and a hidden entry whose file changed is updated.
 - The same job applies the `visibility` of a memory file also when it leaves the text
   of the entry alone. Before, an entry kept as `kept_new_text` stayed open although its
-  file said `private`. An entry that was replaced, or that got another type from a
-  program, takes `private` from its file too, but is never opened by it.
+  file said `private`. An entry that was replaced or archived, or that got another type
+  from a program, takes `private` from its file too, but is never opened by it.
 - With `ENHANCED_MEMORY_TRUST_LOCK=1` (still off by default), `memory_revert` and
   `update_entity` write with the fixed rank `tool`, because they know no origin. Before,
   the type of the entry lent them its own rank, so the lock did not protect a curated

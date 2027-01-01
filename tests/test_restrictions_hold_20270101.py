@@ -215,23 +215,58 @@ def test_an_entry_that_never_came_from_the_file_is_left_alone(store, files):  # 
 
 
 @pytest.mark.parametrize(
-    "hide, back",
+    "hide, back, at_once",
     [
-        ("tier = 'quarantine'", "tier = 'reference'"),
-        ("archived_at = '2026-12-01', tier = 'archive'", "archived_at = NULL, tier = 'reference'"),
+        ("tier = 'quarantine'", "tier = 'reference'", []),
+        (
+            "archived_at = '2026-12-01', tier = 'archive'",
+            "archived_at = NULL, tier = 'reference'",
+            [["old", "private"]],
+        ),
     ],
 )
-def test_an_entry_in_no_search_takes_the_restriction_when_it_is_back(
-    store, files, hide, back  # noqa: F811
+def test_an_entry_in_no_search_has_the_restriction_when_it_is_back(
+    store, files, hide, back, at_once  # noqa: F811
 ):
     store.sql(f"UPDATE entities SET {hide} WHERE name = 'old'")
     files.write("old", "a lantern", visibility="private")
-    assert files.go()[0]["visibility_update"] == []
+    assert files.go()[0]["visibility_update"] == at_once
     assert store.shown("lantern") == {}
     store.sql(f"UPDATE entities SET {back} WHERE name = 'old'")
     files.go()
     assert set(store.shown("lantern")) == {"old"}
     assert store.shown("lantern", "reader") == {}
+
+
+ARCHIVED = ["tier = 'archive'", "archived_at = '2026-12-01', tier = 'archive'"]
+
+
+@pytest.mark.parametrize("hide", ARCHIVED)
+def test_an_archived_entry_is_restricted_before_anybody_can_see_it(
+    store, files, tools, monkeypatch, hide  # noqa: F811
+):
+    """The graph tools show tier 'archive' without archived_at, and a new text of a program
+    brings either one back at once, not with the next pass."""
+    no_vectors(monkeypatch)
+    store.sql(f"UPDATE entities SET {hide} WHERE name = 'old'")
+    files.write("old", "a lantern", visibility="private")
+    report, _ = files.go()
+    assert (report["stale_archived"], report["update"]) == (["old"], [])
+    for tool in GRAPH_TOOLS:
+        assert shown(tools(tool, "lantern", "reader")) == {}
+    store.write("old", "a red lantern", kind=CURATED)
+    assert set(store.shown("lantern")) == {"old"}, "it is back"
+    assert store.shown("lantern", "reader") == {}
+
+
+@pytest.mark.parametrize("hide", ARCHIVED)
+def test_an_archived_entry_is_never_opened(store, files, hide):  # noqa: F811
+    store.sql(f"UPDATE entities SET {hide} WHERE name = 'old'")
+    store.sql("DELETE FROM entity_visibility")
+    for head in ({}, {"visibility": "public"}):
+        files.write("old", "a lantern", **head)
+        assert files.go()[0]["stale_archived"] == ["old"]
+        assert tag(store, "old") is None
 
 
 # ---- the trust lock -------------------------------------------------------------------
@@ -430,6 +465,42 @@ def test_an_entry_that_is_hidden_at_any_moment_shows_no_later_text(
         if at > meddler.count:
             break
     assert at > 5, "the tool ran too few statements to prove anything"
+    assert leaks == {}, "the number is the statement after which the entry was hidden"
+
+
+@pytest.mark.parametrize("tool", GRAPH_TOOLS)
+@pytest.mark.parametrize("viewer", [None, "reader"])
+def test_the_text_of_a_hidden_moment_is_shown_by_neither_half(
+    lanterns, tools, monkeypatch, viewer, tool  # noqa: F811
+):
+    """Hidden after statement n and open again after statement n + 1. The last look of the
+    hybrid search finds the entry open, so each half has to read in one moment by itself."""
+    no_vectors(monkeypatch)
+    if "hybrid" in tool:  # the text of the graph half would cover that of the other one
+        no_graph = {"success": False, "error": "switched off"}
+        monkeypatch.setattr(nhop, "nhop_graph_retrieve", lambda **_kwargs: no_graph)
+    connect, leaks, at = sqlite3.connect, {}, 0
+
+    class Moment(Meddler):
+        def ran(self):
+            super().ran()
+            if self.count == self.fail_at + 1:
+                lanterns.show()
+
+    while True:
+        at += 1
+        lanterns.show()
+        moment = Moment(lambda: lanterns.hide(viewer))
+        monkeypatch.setattr(sqlite3, "connect", failing_connect(connect, at, moment))
+        try:
+            found = shown(tools(tool, "lantern", viewer))
+        finally:
+            monkeypatch.setattr(sqlite3, "connect", connect)
+        if any("secret" in text for texts in found.values() for text in texts):
+            leaks[at] = found
+        if at > moment.count:
+            break
+    assert at > (2 if "hybrid" in tool else 5), "too few statements to prove anything"
     assert leaks == {}, "the number is the statement after which the entry was hidden"
 
 
