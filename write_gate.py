@@ -67,10 +67,8 @@ _FIELD_MAX = 200
 # origin and entity_type metadata (never from caller JSON `trust_rank` fields).
 # Before enabling ENHANCED_MEMORY_TRUST_LOCK=1 on an existing database, backfill
 # existing rows' trust_rank from entity_type and origin.
-# Also repair first (found by a review, 2026-12-28): server.trust_refusal, which guards
-# revert and update, takes the writer's rank from the entry's own type. Any caller
-# therefore passes on a curated entry (`auto_memory/*`), and the lock does not protect
-# it there. These paths have no origin, so they need a fixed rank of TRUST_TOOL.
+# Revert and update (server.revert_entity, api.memory.update_entity) get no origin, so
+# they write with the fixed rank TRUST_TOOL. The type of the entry says nothing about them.
 TRUST_ASSISTANT = 1
 TRUST_TOOL = 2
 TRUST_USER = 3

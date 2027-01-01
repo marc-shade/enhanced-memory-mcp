@@ -567,9 +567,12 @@ def create_version(
 
 
 def trust_refusal(
-    conn: sqlite3.Connection, entity_id: int, entity_type: str
+    conn: sqlite3.Connection, entity_id: int, writer_rank: int
 ) -> Optional[str]:
     """Why the opt-in trust lock refuses this write to an entry, or None.
+
+    `writer_rank` never comes from the entry `entity_id` itself: with the rank of its own
+    type, every caller could change it. A caller who has no origin is TRUST_TOOL.
 
     Runs in the caller's transaction. A refusal is counted and committed, as the
     daemon does for its own writes; the caller then writes nothing more.
@@ -579,9 +582,7 @@ def trust_refusal(
     cursor = conn.cursor()
     write_gate.ensure_tables(cursor)
     try:
-        write_gate.enforce_write_rank_update(
-            cursor, entity_id, write_gate.resolve_trust_rank(None, entity_type)
-        )
+        write_gate.enforce_write_rank_update(cursor, entity_id, writer_rank)
     except write_gate.SourceTrustError as trust_err:
         write_gate.bump(cursor, "trust_lock_blocks")
         conn.commit()
@@ -731,7 +732,7 @@ def revert_entity(
             target_id = max(same_number.values())
         if target_id is None:
             return {"error": f"Version {version} not found"}
-        refusal = trust_refusal(conn, entity_id, entity_type)
+        refusal = trust_refusal(conn, entity_id, write_gate.TRUST_TOOL)
         if refusal:
             return {"error": refusal}
 
@@ -1235,7 +1236,10 @@ async def store_fact_versioned(
                         if hidden:
                             still_current = f"'{name}' is {hidden}"
                         else:
-                            still_current = trust_refusal(conn, old_id, entity_type)
+                            # The type is that of the new fact, as in create_entities. One
+                            # that claims the user's rank gains nothing: see users_own.
+                            new_rank = write_gate.resolve_trust_rank(None, entity_type)
+                            still_current = trust_refusal(conn, old_id, new_rank)
                             trust_lock_blocked = still_current is not None
                             # With the lock off too, as in add_entity_relationship.
                             still_current = still_current or supersession_filter.users_own(

@@ -25,6 +25,15 @@ that holds a newer text than its file ever gave it (a version later than the las
 of this tooling, `memory_scope.updated_at`) is neither retired nor marked as replaced:
 it is reported as `kept_new_text`.
 
+The `visibility` of a file holds for its entity, also when this pass leaves the text of
+the entity alone. An entity reported as `kept_new_text` takes it like any other. Two kinds
+take only `private` from their file: an entity that is replaced or becomes it (a search
+with include_superseded still finds it, and a mark that could not be set leaves it live),
+and one that came from a file but got another type from a program. So does an archived one:
+a new text or a promotion brings it back at once, and the graph tools show an entity in
+tier 'archive' that has no archived_at. A quarantined entity is in no search, and no
+program takes it out: it takes the visibility when it is back.
+
 Entities another node shared through the replica pull are reported as
 `pulled_kept` and NEVER retired. The proof is a row in replica_pull_origin_v2
 keyed by the entity's id: the pull writes it in the same transaction as the
@@ -427,6 +436,13 @@ def _effective_visibility(d: Desired, current_vis: str | None) -> str:
 
 def build_plan(desired: dict[str, Desired], dups: list[str], db: DbState) -> Plan:
     p = Plan(duplicate_names=dups)
+
+    def plan_visibility(d: Desired, row: dict[str, Any], only_restrict: bool = False) -> None:
+        current = db.visibilities.get(row["id"]) if db.has_visibility_table else None
+        target = _effective_visibility(d, current)
+        if current != target and (target == "private" or not only_restrict):
+            p.visibility_update.append([d.name, target])
+
     for name, d in sorted(desired.items()):
         if d.invalid_visibility is not None:
             p.invalid_visibility.append([name, d.invalid_visibility])
@@ -445,19 +461,23 @@ def build_plan(desired: dict[str, Desired], dups: list[str], db: DbState) -> Pla
             continue
         if successor and row["entity_type"].startswith("auto_memory"):
             target = db.entities.get(successor)
+            keeps_text = row["superseded_by"] is None and name in db.newer_than_file
             if (
                 target is not None
                 and row["superseded_by"] is not None
                 and row["superseded_by"] == target["id"]
             ):
                 p.unchanged += 1
-            elif row["superseded_by"] is None and name in db.newer_than_file:
+            elif keeps_text:
                 p.kept_new_text.append(name)
             else:
                 p.supersede.append([name, successor])
+            plan_visibility(d, row, only_restrict=not keeps_text)
             continue
         if not row["entity_type"].startswith("auto_memory"):
             p.name_conflicts.append(name)
+            if name in db.linked_names:  # it came from a file, then a program changed its type
+                plan_visibility(d, row, only_restrict=True)
             continue
         if row["tier"] == "quarantine":
             p.quarantined.append(name)
@@ -467,15 +487,14 @@ def build_plan(desired: dict[str, Desired], dups: list[str], db: DbState) -> Pla
         )
         if row["superseded_by"] is not None and same_text:
             p.name_conflicts.append(name)
+            plan_visibility(d, row, only_restrict=True)
             continue
         if not _is_live(row) and same_text:
             p.stale_archived.append(name)
+            plan_visibility(d, row, only_restrict=True)
             continue
         same = row["entity_type"] == d.entity_type and same_text
-        cur_vis = db.visibilities.get(row["id"]) if db.has_visibility_table else None
-        target_vis = _effective_visibility(d, cur_vis)
-        if not db.has_visibility_table or cur_vis != target_vis:
-            p.visibility_update.append([name, target_vis])
+        plan_visibility(d, row)
         if same:
             p.unchanged += 1
         else:
