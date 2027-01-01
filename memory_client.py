@@ -9,6 +9,7 @@ Allows multiple MCP servers and subagents to access memory simultaneously.
 import asyncio
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Any, Optional
 
 
@@ -211,7 +212,15 @@ class MemoryClient:
         self, method: str, params: Dict[str, Any] = None
     ) -> Dict[str, Any]:
         """Synchronous version for non-async contexts"""
-        return asyncio.run(self._send_request(method, params))
+        # The server runs the code of execute_code inside its event loop, and there
+        # asyncio.run() is refused. A thread of its own has no running loop. Do not wait
+        # for the thread: the time limit of the sandbox must end this call too. Until then a
+        # daemon that hangs holds up the whole server, because its event loop runs this.
+        pool = ThreadPoolExecutor(max_workers=1)
+        try:
+            return pool.submit(asyncio.run, self._send_request(method, params)).result()
+        finally:
+            pool.shutdown(wait=False)
 
     async def create_entities(self, entities: List[Dict[str, Any]]) -> Dict[str, Any]:
         """Create entities (async)"""

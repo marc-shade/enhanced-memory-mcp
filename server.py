@@ -24,7 +24,9 @@ import sqlite3
 # TPU Importance Scoring - Add to Python path with platform detection
 import sys
 import zlib
+from collections.abc import Callable
 from datetime import datetime, timedelta
+from functools import cache
 from pathlib import Path
 from typing import Any, Optional
 
@@ -126,7 +128,7 @@ logger = logging.getLogger("enhanced-memory-git")
 # Resolution order lives in memory_paths so the code-execution API and anything
 # else that opens the database directly cannot drift from what the server uses.
 from hub_shared_names import hub_shared_matches, shared_dir
-from memory_paths import get_memory_paths as _get_memory_paths
+from memory_paths import get_memory_paths as _get_memory_paths, open_db
 
 # Configuration
 MEMORY_DIR, DB_PATH = _get_memory_paths()
@@ -252,7 +254,11 @@ def init_database():
     """Initialize SQLite database with all tables including Git features"""
     # Created here rather than at import time; see the note beside MEMORY_DIR.
     MEMORY_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=30)
+    with open_db(DB_PATH, timeout=30) as conn:
+        _create_tables(conn)
+
+
+def _create_tables(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA busy_timeout = 30000")
     try:
         conn.execute("PRAGMA journal_mode = WAL")
@@ -423,7 +429,6 @@ def init_database():
         logger.warning("write_gate schema init skipped: %s", _wg_exc)
 
     conn.commit()
-    conn.close()
 
 
 def compress_data(data: Any) -> tuple[bytes, int, int, float]:
@@ -470,10 +475,18 @@ def create_version(
     author: str = "system",
     conn: Optional[sqlite3.Connection] = None,
 ) -> int:
-    """Create a new version when entity is updated"""
-    own_conn = conn is None
-    if own_conn:
-        conn = sqlite3.connect(DB_PATH)
+    """Create a new version when entity is updated.
+
+    With `conn` the version is part of the caller's transaction, and the caller
+    commits. A caller that has already written must pass its connection: a second
+    one waits for the caller's own lock and then fails with "database is locked".
+    """
+    if conn is None:
+        with open_db(DB_PATH) as own:
+            version_id = create_version(entity_id, data, message, author, own)
+            own.commit()
+            return version_id
+
     cursor = conn.cursor()
 
     # Get current branch
@@ -508,16 +521,19 @@ def create_version(
 
         prev_data = cursor.fetchone()
         if prev_data:
-            prev_decompressed = decompress_data(prev_data[0])
-            old_str = json.dumps(prev_decompressed, indent=2, default=str)
-            new_str = json.dumps(data, indent=2, default=str)
-            diff = difflib.unified_diff(
-                old_str.splitlines(keepends=True),
-                new_str.splitlines(keepends=True),
-                fromfile="previous",
-                tofile="current",
-            )
-            diff_text = "".join(diff)
+            try:
+                prev_decompressed = decompress_data(prev_data[0])
+                old_str = json.dumps(prev_decompressed, indent=2, default=str)
+                new_str = json.dumps(data, indent=2, default=str)
+                diff = difflib.unified_diff(
+                    old_str.splitlines(keepends=True),
+                    new_str.splitlines(keepends=True),
+                    fromfile="previous",
+                    tofile="current",
+                )
+                diff_text = "".join(diff)
+            except Exception as exc:  # a bad old version must not block the write
+                diff_text = f"(diff unavailable: {exc})"
 
     # Mark all previous versions as not current
     cursor.execute(
@@ -547,18 +563,17 @@ def create_version(
         (new_version, entity_id),
     )
 
-    version_id = cursor.lastrowid
-    if own_conn:
-        conn.commit()
-        conn.close()
-
-    return version_id
+    return cursor.lastrowid
 
 
 def trust_refusal(
     conn: sqlite3.Connection, entity_id: int, entity_type: str
 ) -> Optional[str]:
-    """Why the opt-in trust lock refuses this write to an entry, or None."""
+    """Why the opt-in trust lock refuses this write to an entry, or None.
+
+    Runs in the caller's transaction. A refusal is counted and committed, as the
+    daemon does for its own writes; the caller then writes nothing more.
+    """
     import write_gate
 
     cursor = conn.cursor()
@@ -581,9 +596,15 @@ def replace_content(
     message: Optional[str],
     revert: Optional[dict[str, Any]] = None,
 ) -> int:
-    """Make `content` what search shows for an entry, and record it as a new version."""
+    """Make `content` what search shows for an entry, and record it as a new version.
+
+    Runs in the caller's transaction, after `trust_refusal`. `revert` is kept in the
+    version only (see `revert_entity`). Returns the id of the version.
+    """
     compressed, original_size, compressed_size, ratio = compress_data(content)
     cursor = conn.cursor()
+    # The checksum belongs to the payload: the daemon compares it to see whether a
+    # later write changes the entry, and records a version only if it does.
     cursor.execute(
         """
         UPDATE entities SET
@@ -602,6 +623,8 @@ def replace_content(
             entity_id,
         ),
     )
+    # The fingerprint and the vector were made from the former content. The write gate
+    # and the vector sweeper make them again.
     cursor.execute("DELETE FROM entity_fingerprint WHERE entity_id = ?", (entity_id,))
     columns = {row[1] for row in cursor.execute("PRAGMA table_info(entities)")}
     if "vector_indexed_at" in columns:
@@ -623,6 +646,192 @@ def entry_content(data: Any, name: str, entity_type: str) -> dict[str, Any]:
         "observations": observations,
     }
     return {**form, **{key: value for key, value in data.items() if key not in form}}
+
+
+def revert_entity(
+    entity_name: str, version: int, db_path: Any = None, any_branch: bool = False
+) -> dict[str, Any]:
+    """Give an entry the content of one of its versions again, as a new version.
+
+    One transaction: a failure changes nothing. The payload (what search shows) and the
+    observation rows (what the text index, the vectors and the other recall tools read)
+    go back together. A text that a later write brought leaves the rows, and with it the
+    "[Context: ...]" line that the enrichment made from it. The new version lists what
+    left, so a further revert brings it back. A text that no recorded write brought (it
+    is older than the history) stays.
+
+    Every text is cleaned as in a new write, because a version and a row can hold a secret
+    from before the daemon cleaned its texts. A version that cannot be read stops only the
+    revert to itself; the answer to another one names it (`unreadable_versions`), and a
+    text that only it brought stays in the rows.
+
+    The version is one of the entry's own branch. With `any_branch`, another branch will
+    do when that one has no such version (see api.versioning.revert).
+    """
+    import write_gate
+    from memory_sanitization import clean_observations, strip_injected_memory
+    from secret_scrubber import scrub_entity, secret_action
+
+    # Only a secret in the target version is a reason to refuse ("block").
+    action = "off" if secret_action() == "off" else "redact"
+
+    @cache  # the versions of an entry repeat its texts
+    def cleaned(text: str) -> str:
+        entry, _ = scrub_entity({"text": strip_injected_memory(text)}, action=action)
+        return entry["text"]
+
+    def read(blob: bytes) -> Any:
+        """A version: its content, what it moved if it is a revert, its texts. Or the error."""
+        try:
+            data = decompress_data(blob)
+        except Exception as exc:
+            return exc
+        record = (data.pop("revert", None) if isinstance(data, dict) else None) or {}
+        step = {
+            key: [cleaned(text) for text in record.get(key, [])]
+            for key in ("removed", "restored")
+        }
+        texts = [
+            cleaned(text)
+            for text in entry_content(data, entity_name, "")["observations"]
+            if isinstance(text, str)
+        ]
+        return data, step, texts
+
+    with open_db(db_path or DB_PATH) as conn:
+        cursor = conn.cursor()
+        # Cleaning a long history can take seconds, and the write lock stops every other
+        # writer. So do it before the lock: `cleaned` keeps what it did for the read below.
+        for (blob,) in cursor.execute(
+            "SELECT compressed_data FROM memory_versions "
+            "WHERE entity_id = (SELECT id FROM entities WHERE name = ?)",
+            (entity_name,),
+        ).fetchall():
+            read(blob)
+        cursor.execute("BEGIN IMMEDIATE")
+        entity = cursor.execute(
+            "SELECT id, entity_type, current_branch FROM entities WHERE name = ?",
+            (entity_name,),
+        ).fetchone()
+        if not entity:
+            return {"error": "Entity not found"}
+        entity_id, entity_type, branch = entity[0], entity[1], entity[2] or "main"
+
+        # All branches share the rows, so the history of the rows is the order of the ids.
+        history = cursor.execute(
+            """
+            SELECT id, version_number, branch_name, compressed_data FROM memory_versions
+            WHERE entity_id = ? ORDER BY id
+        """,
+            (entity_id,),
+        ).fetchall()
+        same_number = {row[2]: row[0] for row in history if row[1] == version}
+        target_id = same_number.get(branch)
+        if target_id is None and any_branch and same_number:
+            target_id = max(same_number.values())
+        if target_id is None:
+            return {"error": f"Version {version} not found"}
+        refusal = trust_refusal(conn, entity_id, entity_type)
+        if refusal:
+            return {"error": refusal}
+
+        known: set[str] = set()  # texts that the entry had at the target version
+        written: set[str] = set()  # texts that a recorded write brought
+        taken: list[str] = []  # texts that a revert after the target took away
+        unreadable: list[int] = []
+        for version_id, number, _, blob in history:
+            found = read(blob)
+            if isinstance(found, Exception):
+                if version_id == target_id:
+                    return {"error": f"Version {version} cannot be read: {found}"}
+                unreadable.append(number)
+                continue
+            data, step, texts = found
+            # Without a name it is a snapshot of commit(), which lists all rows of the
+            # entry, also those that no recorded write brought.
+            if isinstance(data, dict) and "name" in data:
+                written.update(texts)
+            if version_id <= target_id:
+                known.update(texts, step["restored"])
+                known.difference_update(step["removed"])
+            else:
+                taken += step["removed"]
+            if version_id == target_id:
+                target, target_texts = data, texts
+
+        content = entry_content(target, entity_name, entity_type)
+        content["observations"] = clean_observations(content["observations"])
+        content, secrets = scrub_entity(content)
+        if content is None:
+            return {"error": f"Version {version} holds a secret, blocked by secret_scrubber"}
+
+        def positions(texts: list[str], wanted: Callable[[str], bool]) -> list[int]:
+            """Where the wanted texts are, each with the context lines made from it."""
+            found, take = [], False
+            for position, text in enumerate(texts):
+                if text in written or not text.startswith("[Context:"):
+                    take = wanted(text)
+                if take:
+                    found.append(position)
+            return found
+
+        rows = cursor.execute(
+            "SELECT id, content FROM observations "
+            "WHERE entity_id = ? AND typeof(content) = 'text' ORDER BY id",
+            (entity_id,),
+        ).fetchall()
+        contents = [cleaned(text) for _, text in rows]
+        leaving = positions(
+            contents, lambda text: not text or (text in written and text not in known)
+        )
+        removed = [contents[position] for position in leaving]
+        staying = {contents[p] for p in set(range(len(rows))).difference(leaving)}
+        former = taken + target_texts
+        returning = [former[p] for p in positions(former, lambda text: text in known)]
+        restored = [t for t in dict.fromkeys(returning) if t and t not in staying]
+        cursor.executemany(
+            "DELETE FROM observations WHERE id = ?",
+            [(rows[position][0],) for position in leaving],
+        )
+        # A row from before the cleaning keeps its place: its context lines follow it.
+        cursor.executemany(
+            "UPDATE observations SET content = ? WHERE id = ?",
+            [
+                (text, row_id)
+                for (row_id, old), text in zip(rows, contents)
+                if text != old.strip()
+            ],
+        )
+        cursor.executemany(
+            "INSERT INTO observations (entity_id, content) VALUES (?, ?)",
+            [(entity_id, text) for text in restored],
+        )
+        new_id = replace_content(
+            conn,
+            entity_id,
+            content,
+            f"Reverted to version {version}",
+            {"to": version, "removed": removed, "restored": restored},
+        )
+        new_version = cursor.execute(
+            "SELECT version_number FROM memory_versions WHERE id = ?", (new_id,)
+        ).fetchone()[0]
+        notes = {
+            "unreadable_versions": unreadable,
+            "secrets_redacted": sorted({secret["pattern"] for secret in secrets}),
+            "hidden": write_gate.hidden_reason(cursor, entity_id),
+        }
+        conn.commit()
+
+    return {
+        "success": True,
+        "entity": entity_name,
+        "reverted_to": version,
+        "new_version": new_version,
+        "branch": branch,
+        "message": f"Successfully reverted to version {version}",
+        **{key: note for key, note in notes.items() if note},
+    }
 
 
 # ORIGINAL TOOLS WITH VERSION CONTROL ADDED
@@ -757,11 +966,15 @@ async def create_entities(
     Args:
         entities: List of entity objects with name, entityType, and observations
         origin: Who is writing: an agent/hook name, or {"agent", "session", "channel"}.
-            Provenance only, never used for authorization. Omitted writes are
-            recorded as agent "unknown" and counted in get_memory_status.
+            Caller-supplied provenance (not cryptographic auth); omitted writes are
+            recorded as agent "unknown" and counted in get_memory_status. Ignored for
+            write enforcement by default (used as advisory fallback only when opt-in
+            ENHANCED_MEMORY_TRUST_LOCK=1 is enabled).
 
     Returns:
-        Results with compression statistics and entity details
+        Results with compression statistics and entity details. `shown_again` in a result:
+        the entry was hidden, and its new text lets every search find it again; says why
+        it was hidden. `hidden`: stored, but search_nodes does not show it; says why.
     """
     try:
         # Delegate to memory-db service for concurrent access. Origin rides on
@@ -794,7 +1007,7 @@ async def create_entities(
             # scoring have nothing to act on for them. Scrub stored copies before
             # enrichment/Qdrant indexing so neither Ollama nor vectors see raw secrets.
             from secret_scrubber import scrub_entity as _scrub_entity
-            from memory_sanitization import strip_injected_memory as _strip_injected
+            from memory_sanitization import clean_observations as _clean_observations
 
             stored_entities = []
             for e in entities:
@@ -803,11 +1016,9 @@ async def create_entities(
                 cleaned_e, _ = _scrub_entity(e)
                 if cleaned_e is None:
                     continue
-                cleaned_obs = [
-                    _strip_injected(o) if isinstance(o, str) else o
-                    for o in cleaned_e.get("observations", [])
-                ]
-                cleaned_e["observations"] = [o for o in cleaned_obs if o != ""]
+                cleaned_e["observations"] = _clean_observations(
+                    cleaned_e.get("observations", [])
+                )
                 stored_entities.append(cleaned_e)
             post_write = _spawn_post_write(stored_entities, new_ids)
             try:
@@ -912,6 +1123,18 @@ async def store_fact_versioned(
                            and evicted from the vector index. History is
                            preserved in sqlite — superseded facts are filtered
                            from current-state retrieval, never deleted.
+                           When the contradicted fact is the entry `name`
+                           itself, its content was replaced in place: nothing
+                           is marked, and the former text stays as a version.
+      CONFLICT_UNRESOLVED -> new fact stored, but the contradicted fact could
+                           not be marked and is still current; `reason` says
+                           why and `conflict_with` names it. So it is when that
+                           fact is the user's own entry (auto_memory/*, user_*).
+      STORED_HIDDEN     -> stored, but search_nodes does not show the entry `name`:
+                           it is in quarantine, or it is archived or replaced and
+                           the text is not new for it. Store the fact under
+                           another name.
+      ERROR             -> not stored, `reason` says why
 
     Args:
         fact: The fact text to store.
@@ -925,13 +1148,12 @@ async def store_fact_versioned(
 
     Returns:
         {"action": ..., "reason": ..., "stored_id": int|None,
-         "superseded": {id, name}|None}
+         "superseded": {id, name}|None}, with `shown_again` as in create_entities
     """
     try:
         import supersession_filter
         import write_gate
         from atommem.tools import decide_fact
-        from memory_paths import open_db
 
         decision = await asyncio.to_thread(
             decide_fact, str(DB_PATH), fact, 60, use_llm, people
@@ -1097,78 +1319,77 @@ async def _enrich_new_entities(entities: list[dict[str, Any]]) -> dict[str, Any]
         enriched_count = 0
         failed_count = 0
 
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
+        with open_db(DB_PATH) as conn:
+            cursor = conn.cursor()
 
-        for entity in entities:
-            try:
-                entity_name = entity.get("name")
-                entity_type = entity.get("entityType", "unknown")
-                observations = entity.get("observations", [])
+            for entity in entities:
+                try:
+                    entity_name = entity.get("name")
+                    entity_type = entity.get("entityType", "unknown")
+                    observations = entity.get("observations", [])
 
-                # Get entity ID
-                cursor.execute("SELECT id FROM entities WHERE name = ?", (entity_name,))
-                result = cursor.fetchone()
-                if not result:
-                    logger.warning(f"Entity '{entity_name}' not found for enrichment")
-                    failed_count += 1
-                    continue
+                    # Get entity ID
+                    cursor.execute("SELECT id FROM entities WHERE name = ?", (entity_name,))
+                    result = cursor.fetchone()
+                    if not result:
+                        logger.warning(f"Entity '{entity_name}' not found for enrichment")
+                        failed_count += 1
+                        continue
 
-                entity_id = result[0]
+                    entity_id = result[0]
 
-                # Generate contextual prefix
-                prefix, input_tokens, output_tokens = await generator.generate_prefix(
-                    entity_name=entity_name,
-                    entity_type=entity_type,
-                    observations=observations,
-                )
-
-                # Get earliest observation timestamp to insert before it
-                cursor.execute(
-                    """
-                    SELECT MIN(created_at) FROM observations WHERE entity_id = ?
-                """,
-                    (entity_id,),
-                )
-                min_created = cursor.fetchone()[0]
-
-                # Use earlier timestamp to ensure prefix is first
-                # Use SQL datetime format (YYYY-MM-DD HH:MM:SS) to match database format
-                if min_created:
-                    # Parse timestamp (handle both ISO and SQL formats)
-                    if "T" in min_created:
-                        dt = datetime.fromisoformat(min_created.replace("Z", "+00:00"))
-                    else:
-                        dt = datetime.strptime(min_created, "%Y-%m-%d %H:%M:%S")
-
-                    # Subtract 1 second and format as SQL datetime
-                    insert_time = (dt - timedelta(seconds=1)).strftime(
-                        "%Y-%m-%d %H:%M:%S"
+                    # Generate contextual prefix
+                    prefix, input_tokens, output_tokens = await generator.generate_prefix(
+                        entity_name=entity_name,
+                        entity_type=entity_type,
+                        observations=observations,
                     )
-                else:
-                    insert_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-                # Insert contextual prefix as first observation
-                cursor.execute(
-                    """
-                    INSERT INTO observations (entity_id, content, created_at)
-                    VALUES (?, ?, ?)
-                """,
-                    (entity_id, prefix, insert_time),
-                )
-                # Commit per entity: the next iteration awaits the model for up
-                # to OLLAMA_TIMEOUT_S, and an open write transaction held across
-                # that wait locks every other writer out of the database.
-                conn.commit()
+                    # Get earliest observation timestamp to insert before it
+                    cursor.execute(
+                        """
+                        SELECT MIN(created_at) FROM observations WHERE entity_id = ?
+                    """,
+                        (entity_id,),
+                    )
+                    min_created = cursor.fetchone()[0]
 
-                enriched_count += 1
+                    # Use earlier timestamp to ensure prefix is first
+                    # Use SQL datetime format (YYYY-MM-DD HH:MM:SS) to match database format
+                    if min_created:
+                        # Parse timestamp (handle both ISO and SQL formats)
+                        if "T" in min_created:
+                            dt = datetime.fromisoformat(min_created.replace("Z", "+00:00"))
+                        else:
+                            dt = datetime.strptime(min_created, "%Y-%m-%d %H:%M:%S")
 
-            except Exception as e:
-                logger.error(f"Error enriching entity '{entity.get('name')}': {e}")
-                failed_count += 1
+                        # Subtract 1 second and format as SQL datetime
+                        insert_time = (dt - timedelta(seconds=1)).strftime(
+                            "%Y-%m-%d %H:%M:%S"
+                        )
+                    else:
+                        insert_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-        conn.commit()
-        conn.close()
+                    # Insert contextual prefix as first observation
+                    cursor.execute(
+                        """
+                        INSERT INTO observations (entity_id, content, created_at)
+                        VALUES (?, ?, ?)
+                    """,
+                        (entity_id, prefix, insert_time),
+                    )
+                    # Commit per entity: the next iteration awaits the model for up
+                    # to OLLAMA_TIMEOUT_S, and an open write transaction held across
+                    # that wait locks every other writer out of the database.
+                    conn.commit()
+
+                    enriched_count += 1
+
+                except Exception as e:
+                    # A refused insert leaves its transaction open: the same wait as above.
+                    conn.rollback()
+                    logger.error(f"Error enriching entity '{entity.get('name')}': {e}")
+                    failed_count += 1
 
         # Get enrichment statistics
         stats = generator.get_stats()
@@ -1219,6 +1440,8 @@ async def _score_and_tier_entities(entities: list[dict[str, Any]]) -> dict[str, 
     - score >= 0.6: episodic (time-bound experiences)
     - score < 0.6: working (temporary, session-scoped)
 
+    An entry in the tier archive or quarantine keeps it: a new tier would bring it back.
+
     Args:
         entities: List of entity dictionaries with observations
 
@@ -1230,52 +1453,54 @@ async def _score_and_tier_entities(entities: list[dict[str, Any]]) -> dict[str, 
     tpu_used = is_tpu_available() if TPU_SCORING_AVAILABLE else False
 
     try:
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
+        with open_db(DB_PATH) as conn:
+            cursor = conn.cursor()
 
-        for entity in entities:
-            try:
-                entity_name = entity.get("name")
-                observations = entity.get("observations", [])
+            for entity in entities:
+                try:
+                    entity_name = entity.get("name")
+                    observations = entity.get("observations", [])
 
-                # Combine observations for scoring
-                combined_text = f"{entity_name}: " + " ".join(
-                    str(obs)
-                    for obs in observations[:5]  # Limit for speed
-                )
+                    # Combine observations for scoring
+                    combined_text = f"{entity_name}: " + " ".join(
+                        str(obs)
+                        for obs in observations[:5]  # Limit for speed
+                    )
 
-                # Score importance via TPU or heuristics
-                importance = score_importance(
-                    combined_text, context="memory", source="direct"
-                )
+                    # Score importance via TPU or heuristics
+                    importance = score_importance(
+                        combined_text, context="memory", source="direct"
+                    )
 
-                # Determine tier based on score
-                if importance >= 0.8:
-                    new_tier = "long_term"
-                elif importance >= 0.6:
-                    new_tier = "episodic"
-                else:
-                    new_tier = "working"
+                    # Determine tier based on score
+                    if importance >= 0.8:
+                        new_tier = "long_term"
+                    elif importance >= 0.6:
+                        new_tier = "episodic"
+                    else:
+                        new_tier = "working"
 
-                # Update entity tier in database
-                cursor.execute(
-                    """
-                    UPDATE entities
-                    SET tier = ?
-                    WHERE name = ?
-                """,
-                    (new_tier, entity_name),
-                )
+                    # Update entity tier in database
+                    cursor.execute(
+                        """
+                        UPDATE entities
+                        SET tier = ?
+                        WHERE name = ?
+                          AND COALESCE(tier, '') NOT IN ('archive', 'quarantine')
+                    """,
+                        (new_tier, entity_name),
+                    )
+                    # Per entity, as in the enrichment: the next one waits for the
+                    # scoring service, and an open write locks out every other writer.
+                    conn.commit()
 
-                if cursor.rowcount > 0:
-                    tier_changes[new_tier] += 1
-                    scored_count += 1
+                    if cursor.rowcount > 0:
+                        tier_changes[new_tier] += 1
+                        scored_count += 1
 
-            except Exception as e:
-                logger.debug(f"Error scoring entity '{entity.get('name')}': {e}")
-
-        conn.commit()
-        conn.close()
+                except Exception as e:
+                    conn.rollback()
+                    logger.debug(f"Error scoring entity '{entity.get('name')}': {e}")
 
         return {
             "scored": scored_count,
@@ -1433,43 +1658,42 @@ async def memory_diff(
     Returns:
         Diff information between versions
     """
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
+    with open_db(DB_PATH) as conn:
+        cursor = conn.cursor()
 
-    cursor.execute(
-        "SELECT id, current_branch FROM entities WHERE name = ?", (entity_name,)
-    )
-    entity = cursor.fetchone()
-    if not entity:
-        return {"error": "Entity not found"}
+        cursor.execute(
+            "SELECT id, current_branch FROM entities WHERE name = ?", (entity_name,)
+        )
+        entity = cursor.fetchone()
+        if not entity:
+            return {"error": "Entity not found"}
 
-    entity_id, branch = entity
+        entity_id, branch = entity
 
-    if version2 is None:
+        if version2 is None:
+            cursor.execute(
+                """
+                SELECT MAX(version_number) FROM memory_versions
+                WHERE entity_id = ? AND branch_name = ?
+            """,
+                (entity_id, branch),
+            )
+            version2 = cursor.fetchone()[0]
+
+        if version1 is None:
+            version1 = max(1, version2 - 1)
+
         cursor.execute(
             """
-            SELECT MAX(version_number) FROM memory_versions
-            WHERE entity_id = ? AND branch_name = ?
+            SELECT compressed_data, version_number, commit_message, created_at
+            FROM memory_versions
+            WHERE entity_id = ? AND version_number IN (?, ?) AND branch_name = ?
+            ORDER BY version_number
         """,
-            (entity_id, branch),
+            (entity_id, version1, version2, branch),
         )
-        version2 = cursor.fetchone()[0]
 
-    if version1 is None:
-        version1 = max(1, version2 - 1)
-
-    cursor.execute(
-        """
-        SELECT compressed_data, version_number, commit_message, created_at
-        FROM memory_versions
-        WHERE entity_id = ? AND version_number IN (?, ?) AND branch_name = ?
-        ORDER BY version_number
-    """,
-        (entity_id, version1, version2, branch),
-    )
-
-    versions = cursor.fetchall()
-    conn.close()
+        versions = cursor.fetchall()
 
     if len(versions) != 2:
         return {"error": "Could not find both versions"}
@@ -1508,65 +1732,21 @@ async def memory_revert(entity_name: str, version: int) -> dict:
     """
     Revert a memory to a specific version.
 
+    The content of that version becomes a new version, so the history stays complete
+    and the revert can be reverted.
+
     Args:
         entity_name: Name of the entity
         version: Version number to revert to
 
     Returns:
-        Result of the revert operation
+        Result of the revert operation, with the number of the new version. When it
+        applies also `hidden` (why search_nodes does not show this entry),
+        `secrets_redacted` (what was removed from the old text) and
+        `unreadable_versions` (a text that only they brought is still found)
     """
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-
-    cursor.execute(
-        "SELECT id, current_branch FROM entities WHERE name = ?", (entity_name,)
-    )
-    entity = cursor.fetchone()
-    if not entity:
-        return {"error": "Entity not found"}
-
-    entity_id, branch = entity
-
-    # Get the version data
-    cursor.execute(
-        """
-        SELECT compressed_data FROM memory_versions
-        WHERE entity_id = ? AND version_number = ? AND branch_name = ?
-    """,
-        (entity_id, version, branch),
-    )
-
-    version_data = cursor.fetchone()
-    if not version_data:
-        conn.close()
-        return {"error": f"Version {version} not found"}
-
-    # Update entity with old data
-    cursor.execute(
-        """
-        UPDATE entities SET
-            compressed_data = ?,
-            last_accessed = CURRENT_TIMESTAMP,
-            current_version = ?
-        WHERE id = ?
-    """,
-        (version_data[0], version, entity_id),
-    )
-
-    # Create a new version entry for the revert
-    data = decompress_data(version_data[0])
-    create_version(entity_id, data, message=f"Reverted to version {version}")
-
-    conn.commit()
-    conn.close()
-
-    return {
-        "success": True,
-        "entity": entity_name,
-        "reverted_to": version,
-        "branch": branch,
-        "message": f"Successfully reverted to version {version}",
-    }
+    # In a thread: a long history takes seconds, and the server answers others meanwhile.
+    return await asyncio.to_thread(revert_entity, entity_name, version)
 
 
 @app.tool()
@@ -1584,61 +1764,59 @@ async def memory_branch(
     Returns:
         Result of the branch creation
     """
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
+    with open_db(DB_PATH) as conn:
+        cursor = conn.cursor()
 
-    cursor.execute(
-        "SELECT id, current_branch, compressed_data FROM entities WHERE name = ?",
-        (entity_name,),
-    )
-    entity = cursor.fetchone()
-    if not entity:
-        return {"error": "Entity not found"}
+        cursor.execute(
+            "SELECT id, current_branch, compressed_data FROM entities WHERE name = ?",
+            (entity_name,),
+        )
+        entity = cursor.fetchone()
+        if not entity:
+            return {"error": "Entity not found"}
 
-    entity_id, base_branch, current_data = entity
+        entity_id, base_branch, current_data = entity
 
-    # Get current version from base branch
-    cursor.execute(
-        """
-        SELECT id FROM memory_versions
-        WHERE entity_id = ? AND branch_name = ? AND is_current = 1
-    """,
-        (entity_id, base_branch),
-    )
+        # Get current version from base branch
+        cursor.execute(
+            """
+            SELECT id FROM memory_versions
+            WHERE entity_id = ? AND branch_name = ? AND is_current = 1
+        """,
+            (entity_id, base_branch),
+        )
 
-    base_version = cursor.fetchone()
-    if not base_version:
-        conn.close()
-        return {"error": "No current version found"}
+        base_version = cursor.fetchone()
+        if not base_version:
+            return {"error": "No current version found"}
 
-    # Create branch record
-    cursor.execute(
-        """
-        INSERT INTO memory_branches (entity_id, branch_name, base_version_id, description)
-        VALUES (?, ?, ?, ?)
-    """,
-        (entity_id, branch_name, base_version[0], description),
-    )
+        # Create branch record
+        cursor.execute(
+            """
+            INSERT INTO memory_branches (entity_id, branch_name, base_version_id, description)
+            VALUES (?, ?, ?, ?)
+        """,
+            (entity_id, branch_name, base_version[0], description),
+        )
 
-    # Copy current version to new branch
-    cursor.execute(
-        """
-        INSERT INTO memory_versions
-        (entity_id, version_number, compressed_data, commit_message,
-         author, is_current, branch_name, parent_version_id)
-        VALUES (?, 1, ?, ?, 'system', 1, ?, ?)
-    """,
-        (
-            entity_id,
-            current_data,
-            f"Branch created from {base_branch}",
-            branch_name,
-            base_version[0],
-        ),
-    )
+        # Copy current version to new branch
+        cursor.execute(
+            """
+            INSERT INTO memory_versions
+            (entity_id, version_number, compressed_data, commit_message,
+             author, is_current, branch_name, parent_version_id)
+            VALUES (?, 1, ?, ?, 'system', 1, ?, ?)
+        """,
+            (
+                entity_id,
+                current_data,
+                f"Branch created from {base_branch}",
+                branch_name,
+                base_version[0],
+            ),
+        )
 
-    conn.commit()
-    conn.close()
+        conn.commit()
 
     return {
         "success": True,
@@ -1678,7 +1856,6 @@ async def detect_memory_conflicts(
     from difflib import SequenceMatcher
 
     import write_gate
-    from memory_paths import open_db
 
     with open_db(DB_PATH) as conn:
         cursor = conn.cursor()
@@ -1694,6 +1871,7 @@ async def detect_memory_conflicts(
         rows = cursor.fetchall()
         truncated = len(rows) > max_entities
         rows = rows[:max_entities]
+        # A note imported from another node has no packed text, only its rows.
         unpacked = {
             row[0]: write_gate.row_texts(cursor, row[0]) for row in rows if not row[2]
         }
@@ -1708,6 +1886,7 @@ async def detect_memory_conflicts(
         if not blob and not unpacked[eid]:
             continue
         try:
+            # The rows in the form that the daemon packs, so that the two can be equal.
             data = (
                 decompress_data(blob)
                 if blob
@@ -1739,17 +1918,16 @@ async def detect_memory_conflicts(
                     }
                 )
 
-    if found:
-        with open_db(DB_PATH) as conn:
-            conn.executemany(
-                """
-                INSERT OR IGNORE INTO memory_conflicts
-                (entity1_id, entity2_id, conflict_type, similarity_score)
-                VALUES (?, ?, 'duplicate', ?)
-            """,
-                found,
-            )
-            conn.commit()
+    with open_db(DB_PATH) as conn:
+        conn.executemany(
+            """
+            INSERT OR IGNORE INTO memory_conflicts
+            (entity1_id, entity2_id, conflict_type, similarity_score)
+            VALUES (?, ?, 'duplicate', ?)
+        """,
+            found,
+        )
+        conn.commit()
 
     return {
         "conflicts_detected": len(conflicts),
@@ -1775,7 +1953,8 @@ async def save_implementation_plan(
     name: str, steps: list[dict], description: str = None
 ) -> dict:
     """
-    Save a structured implementation plan.
+    Save a structured implementation plan. A plan with a known name takes the place of
+    the former one, whose text stays as a version of the entry.
 
     Args:
         name: Plan name
@@ -1783,11 +1962,8 @@ async def save_implementation_plan(
         description: Optional plan description
 
     Returns:
-        Result of the save operation
+        Result of the save operation, with `shown_again` or `hidden` as in create_entities
     """
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-
     # Create entity for the plan
     entity_name = f"plan_{name}"
 
@@ -1795,7 +1971,7 @@ async def save_implementation_plan(
     # (a FunctionTool, not callable — calling it directly raised
     # "'FunctionTool' object is not callable" on every invocation of this
     # tool); .fn is the underlying coroutine.
-    await create_entities.fn(
+    saved = await create_entities.fn(
         [
             {
                 "name": entity_name,
@@ -1806,23 +1982,25 @@ async def save_implementation_plan(
             }
         ]
     )
+    stored = (saved.get("results") or [{}])[0]
+    if stored.get("id") is None:
+        raise RuntimeError(saved.get("error") or f"not stored: {saved}")
 
     # Also save in specialized table
-    cursor.execute("SELECT id FROM entities WHERE name = ?", (entity_name,))
-    entity_id = cursor.fetchone()[0]
+    with open_db(DB_PATH) as conn:
+        conn.execute(
+            """
+            INSERT INTO implementation_plans (name, description, steps, entity_id)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(name) DO UPDATE SET
+                description = excluded.description, steps = excluded.steps,
+                entity_id = excluded.entity_id, updated_at = CURRENT_TIMESTAMP
+        """,
+            (name, description, json.dumps(steps), stored["id"]),
+        )
+        conn.commit()
 
-    cursor.execute(
-        """
-        INSERT INTO implementation_plans (name, description, steps, entity_id)
-        VALUES (?, ?, ?, ?)
-    """,
-        (name, description, json.dumps(steps), entity_id),
-    )
-
-    conn.commit()
-    conn.close()
-
-    return {
+    answer = {
         "success": True,
         "name": name,
         "step_count": len(steps),
@@ -1830,6 +2008,8 @@ async def save_implementation_plan(
         "versioned": True,
         "message": f"Implementation plan '{name}' saved with version control",
     }
+    notes = {key: stored[key] for key in ("shown_again", "hidden") if key in stored}
+    return {**answer, **notes}
 
 
 @app.tool()
@@ -2809,26 +2989,25 @@ if __name__ == "__main__":
 
     # Run OmniMEM MAU migration (add modality + raw_data_pointer columns)
     try:
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
-        # Check if columns already exist before migrating
-        cursor.execute("PRAGMA table_info(entities)")
-        existing_cols = {row[1] for row in cursor.fetchall()}
-        if "modality" not in existing_cols:
-            migration_path = (
-                Path(__file__).parent / "migrations" / "005_omnimem_mau_fields.sql"
-            )
-            if migration_path.exists():
-                cursor.executescript(migration_path.read_text())
-                conn.commit()
-                logger.info(
-                    "✅ OmniMEM MAU migration applied (modality + raw_data_pointer columns)"
+        with open_db(DB_PATH) as conn:
+            cursor = conn.cursor()
+            # Check if columns already exist before migrating
+            cursor.execute("PRAGMA table_info(entities)")
+            existing_cols = {row[1] for row in cursor.fetchall()}
+            if "modality" not in existing_cols:
+                migration_path = (
+                    Path(__file__).parent / "migrations" / "005_omnimem_mau_fields.sql"
                 )
+                if migration_path.exists():
+                    cursor.executescript(migration_path.read_text())
+                    conn.commit()
+                    logger.info(
+                        "✅ OmniMEM MAU migration applied (modality + raw_data_pointer columns)"
+                    )
+                else:
+                    logger.warning("⚠️  OmniMEM MAU migration file not found")
             else:
-                logger.warning("⚠️  OmniMEM MAU migration file not found")
-        else:
-            logger.info("✅ OmniMEM MAU fields already present")
-        conn.close()
+                logger.info("✅ OmniMEM MAU fields already present")
     except Exception as e:
         logger.warning(f"⚠️  OmniMEM MAU migration skipped: {e}")
 

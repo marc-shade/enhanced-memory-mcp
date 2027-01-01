@@ -548,7 +548,9 @@ class MemoryDatabase:
         channel), request-wide; an entity's own `origin` key overrides it.
         Absent origin is recorded as agent='unknown'. A NEW entity of a gated
         type (write_gate) that is a near-duplicate of a live same-family entity
-        is absorbed into it, not stored; see results["absorbed"].
+        is absorbed into it, not stored; see results["absorbed"]. A different text
+        shows a hidden entity again: `shown_again` says why it was hidden. A stored
+        entity that search_nodes still does not show has the reason under `hidden`.
 
         Opt-in source trust lock (user 3 > tool 2 > assistant 1, default OFF via
         `ENHANCED_MEMORY_TRUST_LOCK=0`): `trust_rank` is derived from
@@ -589,7 +591,12 @@ class MemoryDatabase:
         }
 
         try:
+            # Nobody may hide an entry between the look at its marks and the write.
+            conn.commit()
+            cursor.execute("BEGIN IMMEDIATE")
             for entity in entities:
+                counts = results["created"], results["updated"]
+                cursor.execute("SAVEPOINT one_entity")
                 try:
                     scrubbed_entity, secret_hits = secret_scrubber.scrub_entity(entity)
                     if secret_hits:
@@ -622,15 +629,9 @@ class MemoryDatabase:
 
                     name = entity.get("name")
                     entity_type = entity.get("entityType", "general")
-                    raw_observations = entity.get("observations", [])
-                    observations = []
-                    for _obs in raw_observations:
-                        if isinstance(_obs, str):
-                            _cleaned_obs = memory_sanitization.strip_injected_memory(_obs)
-                            if _cleaned_obs:
-                                observations.append(_cleaned_obs)
-                        else:
-                            observations.append(_obs)
+                    observations = memory_sanitization.clean_observations(
+                        entity.get("observations", [])
+                    )
                     ent_origin = write_gate.normalize_origin(
                         entity.get("origin", origin)
                     )
@@ -726,8 +727,7 @@ class MemoryDatabase:
                             continue
 
                         effective_trust = max(
-                            write_gate.rank_to_keep(existing_trust, existing[3]),
-                            incoming_trust,
+                            write_gate.rank_to_keep(existing_trust, existing[3]), incoming_trust
                         )
                         shown_again = write_gate.comes_back(
                             cursor, existing[0], observations
@@ -876,10 +876,18 @@ class MemoryDatabase:
 
                 except Exception as e:
                     logger.error(f"Failed to create entity: {e}")
+                    if not conn.in_transaction:
+                        raise  # SQLite undid the whole call, for example on a full disk
+                    # Half stored, it would be an old text when it is written again.
+                    cursor.execute("ROLLBACK TO one_entity")
+                    results["created"], results["updated"] = counts
                     results["failed"] += 1
                     results["errors"].append(
                         {"name": entity.get("name"), "error": str(e)}
                     )
+                finally:
+                    if conn.in_transaction:
+                        cursor.execute("RELEASE one_entity")
 
             results["count"] = results["created"] + results["updated"]
             # A partial write is not a success. Any failure makes the whole call
@@ -1623,6 +1631,9 @@ class MemoryDatabase:
             # rank first (bm25), then legacy name/type matches. Falls back to
             # name/type-only when the FTS table is absent (older DB) or the
             # query breaks FTS syntax (quotes strip most operator issues).
+            #
+            # One snapshot for the filters and for the text of a note: a note that
+            # turns private between two reads must not show its new text.
             cursor.execute("BEGIN")
             if not hasattr(self, "_has_obs_fts"):
                 self._has_obs_fts = bool(
@@ -1722,7 +1733,8 @@ class MemoryDatabase:
                 ) = row
 
                 # Notes imported from another node have their text only in the
-                # observations table. The packed text wins where there is one.
+                # observations table. The packed text wins where there is one: the
+                # rows also keep texts that a later write replaced.
                 if compressed_data:
                     entity_data = self._decompress_data(compressed_data)
                 else:

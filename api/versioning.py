@@ -6,7 +6,7 @@ Git-like versioning for memory entities
 from typing import Dict, List, Any, Optional
 import sqlite3
 from pathlib import Path
-from memory_paths import get_db_path
+from memory_paths import get_db_path, open_db
 
 DB_PATH = get_db_path()
 
@@ -31,38 +31,36 @@ def diff(
         changes = len(diff_data['diff'].splitlines())
         return {"lines_changed": changes}
     """
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
+    with open_db(DB_PATH) as conn:
+        cursor = conn.cursor()
 
-    # Get entity ID and current version
-    cursor.execute(
-        "SELECT id, current_version FROM entities WHERE name = ?", (entity_name,)
-    )
-    row = cursor.fetchone()
-    if not row:
-        conn.close()
-        raise ValueError(f"Entity not found: {entity_name}")
+        # Get entity ID and current version
+        cursor.execute(
+            "SELECT id, current_version FROM entities WHERE name = ?", (entity_name,)
+        )
+        row = cursor.fetchone()
+        if not row:
+            raise ValueError(f"Entity not found: {entity_name}")
 
-    entity_id, current = row
+        entity_id, current = row
 
-    # Default versions
-    if version2 is None:
-        version2 = current
-    if version1 is None:
-        version1 = current - 1 if current > 1 else current
+        # Default versions
+        if version2 is None:
+            version2 = current
+        if version1 is None:
+            version1 = current - 1 if current > 1 else current
 
-    # Get diff from version 2
-    cursor.execute(
-        """
-        SELECT diff_from_previous, commit_message, created_at, author
-        FROM memory_versions
-        WHERE entity_id = ? AND version_number = ?
-    """,
-        (entity_id, version2),
-    )
+        # Get diff from version 2
+        cursor.execute(
+            """
+            SELECT diff_from_previous, commit_message, created_at, author
+            FROM memory_versions
+            WHERE entity_id = ? AND version_number = ?
+        """,
+            (entity_id, version2),
+        )
 
-    diff_data = cursor.fetchone()
-    conn.close()
+        diff_data = cursor.fetchone()
 
     if not diff_data:
         return {"error": f"Version {version2} not found"}
@@ -97,59 +95,17 @@ def revert(entity_name: str, version: int) -> Dict[str, Any]:
 
     sys.path.insert(0, str(Path(__file__).parent.parent))
 
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
+    from server import revert_entity
 
-    # Get entity ID
-    cursor.execute("SELECT id FROM entities WHERE name = ?", (entity_name,))
-    row = cursor.fetchone()
-    if not row:
-        conn.close()
-        raise ValueError(f"Entity not found: {entity_name}")
+    # any_branch: branch() below switches an entry to a branch that has no version yet,
+    # and the way back from such an experiment is a version of the branch it came from.
+    result = revert_entity(entity_name, version, DB_PATH, any_branch=True)
+    if "error" in result:
+        raise ValueError(f"{result['error']}: {entity_name}")
 
-    entity_id = row[0]
-
-    # Get old version data
-    cursor.execute(
-        """
-        SELECT compressed_data
-        FROM memory_versions
-        WHERE entity_id = ? AND version_number = ?
-    """,
-        (entity_id, version),
-    )
-
-    old_data = cursor.fetchone()
-    if not old_data:
-        conn.close()
-        raise ValueError(f"Version {version} not found")
-
-    # Decompress old data
-    from server import decompress_data
-
-    data = decompress_data(old_data[0])
-
-    # Create new version with reverted data
-    from server import create_version
-
-    new_version_id = create_version(
-        entity_id, data, f"Reverted to version {version}", "system"
-    )
-
-    cursor.execute(
-        "SELECT version_number FROM memory_versions WHERE id = ?", (new_version_id,)
-    )
-    new_version = cursor.fetchone()[0]
-
-    conn.commit()
-    conn.close()
-
-    return {
-        "reverted": True,
-        "entity": entity_name,
-        "reverted_to": version,
-        "new_version": new_version,
-    }
+    # With it go the notes on the entry: hidden, secrets_redacted, unreadable_versions.
+    told = {k: v for k, v in result.items() if k not in ("success", "branch", "message")}
+    return {"reverted": True, **told}
 
 
 def branch(
@@ -170,58 +126,55 @@ def branch(
         result = branch("project-alpha", "experiment-1", "Testing new approach")
         # Returns: {"branch_id": 12, "base_version": 7}
     """
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
+    with open_db(DB_PATH) as conn:
+        cursor = conn.cursor()
 
-    # Get entity ID and current version
-    cursor.execute(
-        "SELECT id, current_version FROM entities WHERE name = ?", (entity_name,)
-    )
-    row = cursor.fetchone()
-    if not row:
-        conn.close()
-        raise ValueError(f"Entity not found: {entity_name}")
+        # Get entity ID and current version
+        cursor.execute(
+            "SELECT id, current_version FROM entities WHERE name = ?", (entity_name,)
+        )
+        row = cursor.fetchone()
+        if not row:
+            raise ValueError(f"Entity not found: {entity_name}")
 
-    entity_id, current_version = row
+        entity_id, current_version = row
 
-    # Get current version ID
-    cursor.execute(
-        """
-        SELECT id FROM memory_versions
-        WHERE entity_id = ? AND version_number = ? AND is_current = 1
-    """,
-        (entity_id, current_version),
-    )
+        # Get current version ID
+        cursor.execute(
+            """
+            SELECT id FROM memory_versions
+            WHERE entity_id = ? AND version_number = ? AND is_current = 1
+        """,
+            (entity_id, current_version),
+        )
 
-    version_row = cursor.fetchone()
-    if not version_row:
-        conn.close()
-        raise ValueError("Current version not found")
+        version_row = cursor.fetchone()
+        if not version_row:
+            raise ValueError("Current version not found")
 
-    base_version_id = version_row[0]
+        base_version_id = version_row[0]
 
-    # Create branch
-    cursor.execute(
-        """
-        INSERT INTO memory_branches
-        (entity_id, branch_name, base_version_id, description)
-        VALUES (?, ?, ?, ?)
-    """,
-        (entity_id, branch_name, base_version_id, description),
-    )
+        # Create branch
+        cursor.execute(
+            """
+            INSERT INTO memory_branches
+            (entity_id, branch_name, base_version_id, description)
+            VALUES (?, ?, ?, ?)
+        """,
+            (entity_id, branch_name, base_version_id, description),
+        )
 
-    branch_id = cursor.lastrowid
+        branch_id = cursor.lastrowid
 
-    # Update entity to use new branch
-    cursor.execute(
-        """
-        UPDATE entities SET current_branch = ? WHERE id = ?
-    """,
-        (branch_name, entity_id),
-    )
+        # Update entity to use new branch
+        cursor.execute(
+            """
+            UPDATE entities SET current_branch = ? WHERE id = ?
+        """,
+            (branch_name, entity_id),
+        )
 
-    conn.commit()
-    conn.close()
+        conn.commit()
 
     return {
         "branch_id": branch_id,
@@ -249,44 +202,42 @@ def history(entity_name: str, limit: int = 10) -> List[Dict[str, Any]]:
         recent = [v for v in versions if is_recent(v['timestamp'])]
         return {"recent_changes": len(recent)}
     """
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
+    with open_db(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
 
-    # Get entity ID
-    cursor.execute("SELECT id FROM entities WHERE name = ?", (entity_name,))
-    row = cursor.fetchone()
-    if not row:
-        conn.close()
-        raise ValueError(f"Entity not found: {entity_name}")
+        # Get entity ID
+        cursor.execute("SELECT id FROM entities WHERE name = ?", (entity_name,))
+        row = cursor.fetchone()
+        if not row:
+            raise ValueError(f"Entity not found: {entity_name}")
 
-    entity_id = row["id"]
+        entity_id = row["id"]
 
-    # Get version history
-    cursor.execute(
-        """
-        SELECT version_number, commit_message, author, created_at, branch_name
-        FROM memory_versions
-        WHERE entity_id = ?
-        ORDER BY version_number DESC
-        LIMIT ?
-    """,
-        (entity_id, limit),
-    )
-
-    versions = []
-    for row in cursor.fetchall():
-        versions.append(
-            {
-                "version": row["version_number"],
-                "message": row["commit_message"],
-                "author": row["author"],
-                "timestamp": row["created_at"],
-                "branch": row["branch_name"],
-            }
+        # Get version history
+        cursor.execute(
+            """
+            SELECT version_number, commit_message, author, created_at, branch_name
+            FROM memory_versions
+            WHERE entity_id = ?
+            ORDER BY version_number DESC
+            LIMIT ?
+        """,
+            (entity_id, limit),
         )
 
-    conn.close()
+        versions = []
+        for row in cursor.fetchall():
+            versions.append(
+                {
+                    "version": row["version_number"],
+                    "message": row["commit_message"],
+                    "author": row["author"],
+                    "timestamp": row["created_at"],
+                    "branch": row["branch_name"],
+                }
+            )
+
     return versions
 
 
@@ -309,45 +260,45 @@ def commit(entity_name: str, message: str, author: str = "agent") -> Dict[str, A
     import sys
 
     sys.path.insert(0, str(Path(__file__).parent.parent))
-
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-
-    # Get entity ID
-    cursor.execute("SELECT id FROM entities WHERE name = ?", (entity_name,))
-    row = cursor.fetchone()
-    if not row:
-        conn.close()
-        raise ValueError(f"Entity not found: {entity_name}")
-
-    entity_id = row[0]
-
-    # Get current observations
-    cursor.execute(
-        """
-        SELECT content FROM observations
-        WHERE entity_id = ?
-        ORDER BY created_at
-    """,
-        (entity_id,),
-    )
-
-    observations = [row[0] for row in cursor.fetchall()]
-
-    # Create version
+    # In a new process this takes seconds, so not while other writers wait.
     from server import create_version
 
-    version_id = create_version(
-        entity_id, {"observations": observations}, message, author
-    )
+    with open_db(DB_PATH) as conn:
+        cursor = conn.cursor()
+        # Another writer must not take the version number between its reading and use.
+        cursor.execute("BEGIN IMMEDIATE")
 
-    cursor.execute(
-        "SELECT version_number FROM memory_versions WHERE id = ?", (version_id,)
-    )
-    version_number = cursor.fetchone()[0]
+        # Get entity ID
+        cursor.execute("SELECT id FROM entities WHERE name = ?", (entity_name,))
+        row = cursor.fetchone()
+        if not row:
+            raise ValueError(f"Entity not found: {entity_name}")
 
-    conn.commit()
-    conn.close()
+        entity_id = row[0]
+
+        # Get current observations
+        cursor.execute(
+            """
+            SELECT content FROM observations
+            WHERE entity_id = ?
+            ORDER BY created_at
+        """,
+            (entity_id,),
+        )
+
+        observations = [row[0] for row in cursor.fetchall()]
+
+        # Create version
+        version_id = create_version(
+            entity_id, {"observations": observations}, message, author, conn
+        )
+
+        cursor.execute(
+            "SELECT version_number FROM memory_versions WHERE id = ?", (version_id,)
+        )
+        version_number = cursor.fetchone()[0]
+
+        conn.commit()
 
     return {
         "commit_id": version_id,

@@ -16,7 +16,7 @@ import json
 import logging
 from datetime import datetime
 from typing import Dict, List, Any, Optional
-from memory_paths import get_memory_paths
+from memory_paths import get_memory_paths, open_db
 
 logger = logging.getLogger("metacognition")
 
@@ -241,65 +241,64 @@ class MetaCognition:
         context: Optional[Dict[str, Any]] = None
     ):
         """Track usage and effectiveness of reasoning strategy"""
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
+        with open_db(DB_PATH) as conn:
+            cursor = conn.cursor()
 
-        # Check if strategy exists
-        cursor.execute(
-            'SELECT strategy_id, times_used, success_count, failure_count, average_confidence FROM reasoning_strategies WHERE agent_id = ? AND strategy_name = ?',
-            (agent_id, strategy_name)
-        )
-
-        row = cursor.fetchone()
-
-        if row:
-            # Update existing
-            strategy_id, times_used, success_count, failure_count, avg_conf = row
-
-            new_success = success_count + (1 if success else 0)
-            new_failure = failure_count + (0 if success else 1)
-            new_times = times_used + 1
-            new_avg_conf = ((avg_conf * times_used) + confidence) / new_times
-
+            # Check if strategy exists
             cursor.execute(
-                '''
-                UPDATE reasoning_strategies
-                SET
-                    times_used = ?,
-                    success_count = ?,
-                    failure_count = ?,
-                    average_confidence = ?,
-                    last_used = CURRENT_TIMESTAMP,
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE strategy_id = ?
-                ''',
-                (new_times, new_success, new_failure, new_avg_conf, strategy_id)
+                'SELECT strategy_id, times_used, success_count, failure_count, average_confidence FROM reasoning_strategies WHERE agent_id = ? AND strategy_name = ?',
+                (agent_id, strategy_name)
             )
 
-            if success:
+            row = cursor.fetchone()
+
+            if row:
+                # Update existing
+                strategy_id, times_used, success_count, failure_count, avg_conf = row
+
+                new_success = success_count + (1 if success else 0)
+                new_failure = failure_count + (0 if success else 1)
+                new_times = times_used + 1
+                new_avg_conf = ((avg_conf * times_used) + confidence) / new_times
+
                 cursor.execute(
-                    'UPDATE reasoning_strategies SET last_success = CURRENT_TIMESTAMP WHERE strategy_id = ?',
-                    (strategy_id,)
+                    '''
+                    UPDATE reasoning_strategies
+                    SET
+                        times_used = ?,
+                        success_count = ?,
+                        failure_count = ?,
+                        average_confidence = ?,
+                        last_used = CURRENT_TIMESTAMP,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE strategy_id = ?
+                    ''',
+                    (new_times, new_success, new_failure, new_avg_conf, strategy_id)
                 )
-        else:
-            # Create new strategy
-            cursor.execute(
-                '''
-                INSERT INTO reasoning_strategies (
-                    agent_id, strategy_name, strategy_type,
-                    times_used, success_count, failure_count,
-                    average_confidence, last_used
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-                ''',
-                (
-                    agent_id, strategy_name, strategy_type,
-                    1, (1 if success else 0), (0 if success else 1),
-                    confidence
-                )
-            )
 
-        conn.commit()
-        conn.close()
+                if success:
+                    cursor.execute(
+                        'UPDATE reasoning_strategies SET last_success = CURRENT_TIMESTAMP WHERE strategy_id = ?',
+                        (strategy_id,)
+                    )
+            else:
+                # Create new strategy
+                cursor.execute(
+                    '''
+                    INSERT INTO reasoning_strategies (
+                        agent_id, strategy_name, strategy_type,
+                        times_used, success_count, failure_count,
+                        average_confidence, last_used
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    ''',
+                    (
+                        agent_id, strategy_name, strategy_type,
+                        1, (1 if success else 0), (0 if success else 1),
+                        confidence
+                    )
+                )
+
+            conn.commit()
 
         logger.info(f"Tracked reasoning strategy '{strategy_name}': "
                    f"success={success}, confidence={confidence:.2f}")

@@ -21,6 +21,9 @@ from __future__ import annotations
 import sqlite3
 from typing import Any, Dict, List, Optional
 
+import payload_codec
+import write_gate
+
 from .atomic_facts import AtomicFactExtractor
 from .fact_verification import FactVerifier, VerifyConfig
 from .idf_keyword_graph import IDFKeywordGraph, jaccard_similarity
@@ -31,26 +34,47 @@ from .temporal_profile import TemporalProfileStore
 _DEFAULT_ENTITY_SCAN = 800  # mirror detect_memory_conflicts' bounded scan
 
 
+def _shown_text(payload: Any) -> str:
+    """What search_nodes shows of an entry, or "" when its payload cannot be read.
+    The rows also keep the texts that a later write to the entry replaced."""
+    try:
+        texts = payload_codec.payload_texts(payload_codec.decode_payload(payload))
+    except Exception:
+        return ""
+    return " ".join(write_gate.own_texts(texts))
+
+
 def _load_entity_items(
     db_path: str, limit: int = _DEFAULT_ENTITY_SCAN
 ) -> List[Dict[str, Any]]:
-    """Load the newest `limit` entities with concatenated observation text and
-    derived keywords. Read-only."""
+    """Load the `limit` entities that were written last, with the text that the search
+    shows and keywords derived from it. Read-only."""
     conn = sqlite3.connect(db_path, timeout=30.0)
     conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute(
             """
+            -- By the last write: a new text can show an old entry again. Programs that
+            -- write straight into the table make no version.
+            WITH newest AS (
+                SELECT e.id AS id, datetime(COALESCE(
+                           (SELECT v.created_at FROM memory_versions v
+                            WHERE v.entity_id = e.id ORDER BY v.id DESC LIMIT 1),
+                           e.created_at)) AS written
+                FROM entities e
+                -- Suppression predicate added 2026-08-11; this read was
+                -- unfiltered while the primary search paths suppressed.
+                WHERE e.archived_at IS NULL AND e.superseded_by IS NULL
+                  AND COALESCE(e.tier,'') != 'quarantine'
+                ORDER BY written DESC, e.id DESC
+                LIMIT ?
+            )
             SELECT e.id AS id, e.name AS name, e.entity_type AS etype,
+                   e.compressed_data AS payload,
                    (SELECT GROUP_CONCAT(o.content, ' ')
                       FROM observations o WHERE o.entity_id = e.id) AS obs
-            FROM entities e
-            -- Suppression predicate added 2026-08-11; this read was
-            -- unfiltered while the primary search paths suppressed.
-            WHERE e.archived_at IS NULL AND e.superseded_by IS NULL
-              AND COALESCE(e.tier,'') != 'quarantine'
-            ORDER BY e.id DESC
-            LIMIT ?
+            FROM newest JOIN entities e ON e.id = newest.id
+            ORDER BY newest.written DESC, e.id DESC
             """,
             (limit,),
         ).fetchall()
@@ -65,10 +89,11 @@ def _load_entity_items(
         # the entity name and keeping the "[Context: ...]" enrichment suffix
         # dragged an exact duplicate's cosine to 0.81 (< 0.95 duplicate
         # threshold), so IGNORE never fired (verified live 2026-07-02).
-        # Keywords still derive from name+obs to keep pre-filter recall.
+        # Keywords derive from the name and the same text: the rows begin with what a
+        # later write replaced, and its words would take the place of the present ones.
         clean_obs = obs.rsplit(" [Context:", 1)[0].strip()
-        text = clean_obs if clean_obs else name
-        kws = extract_keywords(f"{name}. {obs}".strip(), max_keywords=8)
+        text = _shown_text(r["payload"]) or clean_obs or name
+        kws = extract_keywords(f"{name}. {text}", max_keywords=8)
         items.append(
             {
                 "id": str(r["id"]),
@@ -208,7 +233,7 @@ def register_atommem_tools(app, db_path: str) -> None:
         """IDF-weighted keyword-graph recall (AtomMem Δ2): seed by query keywords,
         run Personalized PageRank over IDF-weighted entity-keyword edges, return
         associatively-related entities (surfaces connections a flat keyword match
-        misses). Read-only over the newest `max_entities` entities.
+        misses). Read-only over the `max_entities` entities written last.
 
         Returns:
             {"results": [{id, name, entity_type, graph_score, keywords}],
