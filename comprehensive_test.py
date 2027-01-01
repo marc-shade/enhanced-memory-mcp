@@ -172,6 +172,12 @@ class Sandbox:
         # same place so nothing resolves a second database behind our back.
         env["MEMORY_DB_PATH"] = str(self.db_path)
         env["MEMORY_DIR"] = str(self.db_path.parent)
+        # A vector point has the id of its entity, so the first entities of this fresh
+        # database would replace points 1, 2, 3 ... of the index on this computer. Write to
+        # no index, unless the caller configured the deployment and names one. The started
+        # server still connects to localhost:6333 (shadow_vector.py, neural_memory_fabric.py).
+        if not (self.from_env and env.get("MEMORY_QDRANT_URL")):
+            env["MEMORY_QDRANT_URL"] = "http://127.0.0.1:1"
         return env
 
 
