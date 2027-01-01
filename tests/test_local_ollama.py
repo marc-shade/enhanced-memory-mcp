@@ -354,6 +354,20 @@ def test_the_command_line_prints_the_answer_only(fakes):
     assert server.chats[0]["messages"] == [{"role": "user", "content": "--budget"}]  # a text, not an option
 
 
+def test_the_command_line_switches_the_thinking_phase_off(fakes):
+    """A thinking phase can take longer than the whole budget of a caller, and then no answer comes."""
+    (server,) = fakes({})
+    assert run_client([server.url], ["run", LOCAL, "ping"]).returncode == 0
+    assert server.chats[0]["think"] is False
+
+
+def test_the_library_call_leaves_the_thinking_phase_to_the_server(fakes):
+    (server,) = fakes({})
+    ask(server)
+    ask(server, think=True)
+    assert "think" not in server.chats[0] and server.chats[1]["think"] is True
+
+
 def test_the_command_line_fails_when_nothing_answers(fakes):
     (server,) = fakes({"chat": (400, "no such option")})
     for endpoint, text in (("https://ollama.com", "not a local endpoint"), ("http://127.0.0.1:1", "ConnectionRefusedError"),

@@ -29,7 +29,7 @@ Rules, for every request that this file sends (model lists and chats alike):
     reply["content"], reply["endpoint"]
 
     python3 local_ollama.py                                 # each endpoint and its local models
-    python3 local_ollama.py [--budget S] run MODEL PROMPT   # one call
+    python3 local_ollama.py [--budget S] run MODEL PROMPT   # one call, without a thinking phase
 
 Gaps / not covered: whether a model is remote is read from the server's own list. The socket
 timeout limits each read, not a whole reply, so a server that sends a reply very slowly can run
@@ -246,11 +246,13 @@ class LocalOllama:
         system: Optional[str] = None,
         options: Optional[Dict] = None,
         timeout: float = 600.0,
+        think: Optional[bool] = None,
     ) -> Dict:
         """One chat call; returns {"content", "model", "endpoint", "reply"}.
 
-        `timeout` is the budget of the whole call, over all endpoints. Raises ValueError when no
-        endpoint answered, OllamaRequestError when a server refused the request itself.
+        `timeout` is the budget of the whole call, over all endpoints. `think` switches the thinking
+        phase of a model on or off; None leaves it to the server. Raises ValueError when no endpoint
+        answered, OllamaRequestError when a server refused the request itself.
         """
         if is_cloud_tag(model):
             raise ValueError(f"'{model}' is a cloud tag; only local models are used")
@@ -280,6 +282,8 @@ class LocalOllama:
             payload = {"model": name, "messages": messages, "stream": False}
             if options:
                 payload["options"] = options
+            if think is not None:
+                payload["think"] = think
             try:
                 reply = _post_json(f"{endpoint}/api/chat", payload, left)
                 content = _reply_content(reply)
@@ -311,7 +315,8 @@ def main(argv: List[str]) -> int:
             print(usage, file=sys.stderr)
             return 2
         try:
-            print(client.chat_reply(argv[1], argv[2], timeout=budget)["content"])
+            # A thinking phase can use up the whole budget before the first word of the answer.
+            print(client.chat_reply(argv[1], argv[2], timeout=budget, think=False)["content"])
         except (ValueError, OllamaRequestError) as error:
             print(f"error: {error}", file=sys.stderr)
             return 1
