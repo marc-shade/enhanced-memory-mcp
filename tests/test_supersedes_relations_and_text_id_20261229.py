@@ -3,13 +3,12 @@
 Verifies:
 1. `_validity_by_name` resolves `superseded_by_name` when `entities.superseded_by` holds
    either an integer entity ID or a string entity name (12 live rows use string names).
-2. Explicit curated `relations.relation_type = 'supersedes'` edges (excluding noisy
-   `context = 'graph_enrichment_nightly'` heuristics, self-loops, and dead sources)
-   suppress the superseded target across lexical (`search_nodes`) and vector/hybrid
-   (`_load_suppression_set`, `_load_live_among_ids`, `semantic_recall_json`) paths,
-   without stealing `limit` slots.
+2. An entry that the relation tool replaced (supersession_filter.replace_entry) is
+   suppressed across lexical (`search_nodes`) and vector/hybrid (`_load_suppression_set`,
+   `_load_live_among_ids`, `semantic_recall_json`) paths, without stealing `limit` slots.
+   Rows of the type `supersedes` that something else wrote hide nothing.
 3. `include_superseded=True` surfaces `superseded_by` and `superseded_by_name` for
-   curated `supersedes` relations and TEXT `superseded_by` columns.
+   replaced entries and TEXT `superseded_by` columns.
 """
 
 from __future__ import annotations
