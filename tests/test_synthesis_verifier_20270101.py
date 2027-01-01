@@ -135,6 +135,20 @@ def test_a_number_too_long_to_compute_with_is_refused_and_does_not_raise():
         assert not verdict.ok and verdict.reason and verdict.problems == ()
 
 
+def test_such_a_number_in_a_list_that_shares_its_unit_does_not_raise_either():
+    """The unit stands only behind the last number, so the amounts of the others are made from it."""
+    long, short = f"The pauses are {'9' * 5_000}, 4 and 8 seconds.", "The pauses are 4 and 8 seconds."
+    for verdict in (
+        check_grounding(long, [short]),
+        check_grounding(short, [long]),
+        check_freshness(short, [(long, 0), (short, 1)]),
+        check_freshness(long, [(short, 0), (short, 1)]),
+        check_merge(long, [short]),
+        check_merge(short, [long]),
+    ):
+        assert not verdict.ok and verdict.reason and verdict.problems == ()
+
+
 # ----------------------------------------------------------------------------- texts that only give names --
 
 NAMES = ["AquaNet on port 9999", "Never restart Greenhouse-4. Does it take 30 minutes? See /srv/prod, --force and 2026-02-01."]

@@ -128,12 +128,14 @@ def test_the_restriction_is_there_before_the_pass_writes_anything(store, newer):
 @pytest.mark.parametrize(
     "says, before, after",
     [
-        (None, None, "cluster"),
-        (None, "private", "private"),  # an operator set it, and the file does not object
-        ("cluster", "private", "cluster"),
+        (None, None, None),
+        (None, "private", "private"),
+        ("cluster", "private", "private"),
+        ("public", "cluster", "cluster"),
+        ("private", "cluster", "private"),
     ],
 )
-def test_an_entry_that_keeps_its_newer_text_is_tagged_like_any_other(
+def test_an_entry_that_keeps_its_newer_text_is_never_opened_by_its_file(
     store, newer, says, before, after  # noqa: F811
 ):
     store.sql("DELETE FROM entity_visibility")

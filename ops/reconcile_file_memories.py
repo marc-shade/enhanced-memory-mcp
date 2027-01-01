@@ -26,10 +26,11 @@ of this tooling, `memory_scope.updated_at`) is neither retired nor marked as rep
 it is reported as `kept_new_text`.
 
 The `visibility` of a file holds for its entity, also when this pass leaves the text of
-the entity alone. An entity reported as `kept_new_text` takes it like any other. Two kinds
-take only `private` from their file: an entity that is replaced or becomes it (a search
-with include_superseded still finds it, and a mark that could not be set leaves it live),
-and one that came from a file but got another type from a program. So does an archived one:
+the entity alone. Three kinds take only `private` from their file: one reported as
+`kept_new_text` (its text is not that of the file, so the file cannot open it), one that is
+replaced or becomes it (a search with include_superseded still finds it, and a mark that
+could not be set leaves it live), and one that came from a file but got another type from a
+program. So does an archived one:
 a new text or a promotion brings it back at once, and the graph tools show an entity in
 tier 'archive' that has no archived_at. A quarantined entity is in no search, and no
 program takes it out: it takes the visibility when it is back.
@@ -472,7 +473,7 @@ def build_plan(desired: dict[str, Desired], dups: list[str], db: DbState) -> Pla
                 p.kept_new_text.append(name)
             else:
                 p.supersede.append([name, successor])
-            plan_visibility(d, row, only_restrict=not keeps_text)
+            plan_visibility(d, row, only_restrict=True)
             continue
         if not row["entity_type"].startswith("auto_memory"):
             p.name_conflicts.append(name)

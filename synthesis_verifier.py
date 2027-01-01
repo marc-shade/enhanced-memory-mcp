@@ -498,6 +498,7 @@ def _share_units(sentence: list[_Clause]) -> None:
             elif t.fact.value[1]:
                 unit = t.fact.value[1]
             elif unit:
+                _amount((t.fact.value[0], unit))  # a number too long to compute with is refused here, as part of reading
                 clause.tokens[i] = replace(t, fact=replace(t.fact, shared=unit))
 
 
