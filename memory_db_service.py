@@ -113,6 +113,11 @@ _OF_STORED_TEXTS = (
 )
 
 
+def _of_memory_file(entity_type: Any) -> bool:
+    """Whether the job for the memory files (ops/reconcile_file_memories.py) owns this type."""
+    return str(entity_type).startswith("auto_memory")
+
+
 class MemoryDatabase:
     """Central memory database with concurrent access support"""
 
@@ -568,8 +573,11 @@ class MemoryDatabase:
         result counts the rows that went, and its absence tells the caller of an older
         service that none went. "always" replaces. "if_new" does not touch a hidden entity
         that had these texts before, because it can hold a newer text: the entity is then
-        in results["kept"], not in results["results"]. Only the job for the memory files
-        (ops/reconcile_file_memories.py) uses the key.
+        in results["kept"], not in results["results"]. The key is for the job for the memory
+        files (ops/reconcile_file_memories.py). Any caller can send it, so it holds only for
+        the entities of memory files (type `auto_memory...`), where the next pass of the job
+        writes the text of the file again. For another type it fails, and an entity that a
+        program gave another type, or that is in quarantine, is in results["kept"].
 
         Opt-in source trust lock (user 3 > tool 2 > assistant 1, default OFF via
         `ENHANCED_MEMORY_TRUST_LOCK=0`): `trust_rank` is derived from
@@ -664,6 +672,8 @@ class MemoryDatabase:
                     replace = entity.get("replace_observations")
                     if replace not in (None, "always", "if_new"):
                         raise ValueError(f"unknown replace_observations: {replace!r}")
+                    if replace and not _of_memory_file(entity_type):
+                        raise ValueError("replace_observations is only for entities of memory files")
                     modality = entity.get("modality", "text")
                     raw_data_pointer = entity.get("raw_data_pointer")
 
@@ -755,30 +765,20 @@ class MemoryDatabase:
                         shown_again = write_gate.comes_back(
                             cursor, existing[0], observations
                         )
-                        if replace == "if_new" and not shown_again:
-                            hidden = write_gate.hidden_reason(cursor, existing[0])
-                            if hidden:
-                                results.setdefault("kept", []).append(
-                                    {
-                                        "name": name,
-                                        "id": existing[0],
-                                        "reason": f"{hidden}, and it had this text before",
-                                    }
-                                )
-                                continue
+                        keeps = None
+                        if replace and not _of_memory_file(existing[3]):
+                            keeps = f"its type is {existing[3]!r} now, so it is not the file's any more"
                         elif replace == "always":
-                            tier_row = cursor.execute(
-                                "SELECT tier FROM entities WHERE id = ?", (existing[0],)
-                            ).fetchone()
-                            if tier_row and tier_row[0] == "quarantine":
-                                results.setdefault("kept", []).append(
-                                    {
-                                        "name": name,
-                                        "id": existing[0],
-                                        "reason": "not shown by search_nodes: in quarantine",
-                                    }
-                                )
-                                continue
+                            if "in quarantine" in write_gate.hiding_marks(cursor, existing[0]):
+                                keeps = "it is in quarantine"
+                        elif replace and not shown_again:
+                            hidden = write_gate.hidden_reason(cursor, existing[0])
+                            keeps = hidden and f"{hidden}, and it had this text before"
+                        if keeps:
+                            results.setdefault("kept", []).append(
+                                {"name": name, "id": existing[0], "reason": keeps}
+                            )
+                            continue
                         # Update existing entity
                         cursor.execute(
                             """

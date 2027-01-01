@@ -74,7 +74,8 @@ The plan can be old when its write comes. So the service looks once more, under 
 lock: a hidden entity that had the text of its file before keeps its present text, and
 the job reports it as `kept_at_write`. For a live entity the file wins, also over a text
 that a program wrote a moment ago, as it would in the next pass. --revive is an order to
-write the text of the file, and is not checked.
+write the text of the file, and is not checked. An entity that went into quarantine or got
+another type from a program since the plan was made is left alone in each case.
 
 A service that is older than this job only adds the texts. The job then takes the former
 observations away itself, in one transaction after the write, and reports the names under
@@ -754,22 +755,25 @@ def apply_plan(
         for i in range(0, len(upserts), BATCH):
             batch = upserts[i : i + BATCH]
             now = _entities_now(conn, batch)
-            quarantined = {n for n in batch if n in now and now[n]["tier"] == "quarantine"}
+            not_ours = {}  # since the plan was made
+            for n, row in sorted(now.items()):
+                if row["tier"] == "quarantine":
+                    not_ours[n] = "in quarantine"
+                elif not row["entity_type"].startswith("auto_memory"):
+                    not_ours[n] = f"a program gave it the type {row['entity_type']!r}"
             # The service checks this under its lock. One that is older than this job does not.
             kept = nothing_new(
                 conn,
-                {n: desired[n] for n in batch if n not in to_revive and n not in quarantined},
+                {n: desired[n] for n in batch if n not in to_revive and n not in not_ours},
                 DbState(now, {}, set()),
             )
-            for n in sorted(quarantined):
-                out.setdefault("kept_at_write", []).append(
-                    {"name": n, "reason": "in quarantine"}
-                )
+            for n, reason in not_ours.items():
+                out.setdefault("kept_at_write", []).append({"name": n, "reason": reason})
             for n in sorted(kept):
                 out.setdefault("kept_at_write", []).append(
                     {"name": n, "reason": "hidden, and its file says nothing new any more"}
                 )
-            names = [n for n in batch if n not in kept and n not in quarantined]
+            names = [n for n in batch if n not in kept and n not in not_ours]
             if not names:
                 continue
             payload = [

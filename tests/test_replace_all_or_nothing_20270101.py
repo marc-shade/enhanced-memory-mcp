@@ -568,9 +568,9 @@ def test_an_unknown_wish_is_refused_and_changes_nothing(store, value):  # noqa: 
 
 def test_the_answer_names_what_was_kept_also_beside_a_failure(store, service, monkeypatch):  # noqa: F811
     for text in ("text F", "newer text G"):
-        store.write("e", text)
+        store.write("e", text, kind=CURATED)
     hide(store, "archived")
-    entity = {"name": "e", "entityType": "note", "observations": ["text F"]}
+    entity = {"name": "e", "entityType": CURATED, "observations": ["text F"]}
     entity["replace_observations"] = "if_new"
     write, spawn, enriched = server.create_entities.fn, server._spawn_post_write, []
 
