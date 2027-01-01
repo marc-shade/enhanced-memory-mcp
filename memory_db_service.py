@@ -766,6 +766,19 @@ class MemoryDatabase:
                                     }
                                 )
                                 continue
+                        elif replace == "always":
+                            tier_row = cursor.execute(
+                                "SELECT tier FROM entities WHERE id = ?", (existing[0],)
+                            ).fetchone()
+                            if tier_row and tier_row[0] == "quarantine":
+                                results.setdefault("kept", []).append(
+                                    {
+                                        "name": name,
+                                        "id": existing[0],
+                                        "reason": "not shown by search_nodes: in quarantine",
+                                    }
+                                )
+                                continue
                         # Update existing entity
                         cursor.execute(
                             """

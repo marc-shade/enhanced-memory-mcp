@@ -754,17 +754,22 @@ def apply_plan(
         for i in range(0, len(upserts), BATCH):
             batch = upserts[i : i + BATCH]
             now = _entities_now(conn, batch)
+            quarantined = {n for n in batch if n in now and now[n]["tier"] == "quarantine"}
             # The service checks this under its lock. One that is older than this job does not.
             kept = nothing_new(
                 conn,
-                {n: desired[n] for n in batch if n not in to_revive},
+                {n: desired[n] for n in batch if n not in to_revive and n not in quarantined},
                 DbState(now, {}, set()),
             )
+            for n in sorted(quarantined):
+                out.setdefault("kept_at_write", []).append(
+                    {"name": n, "reason": "in quarantine"}
+                )
             for n in sorted(kept):
                 out.setdefault("kept_at_write", []).append(
                     {"name": n, "reason": "hidden, and its file says nothing new any more"}
                 )
-            names = [n for n in batch if n not in kept]
+            names = [n for n in batch if n not in kept and n not in quarantined]
             if not names:
                 continue
             payload = [
@@ -819,12 +824,15 @@ def apply_plan(
                 conn.commit()
                 confirmed.add(n)
                 out["written"] += 1
+        revived_names: set[str] = set()
         for n in sorted(to_revive & confirmed):
             cur = conn.execute(
                 "UPDATE entities SET archived_at = NULL, tier = 'reference', "
                 "vector_indexed_at = NULL WHERE id = ? AND COALESCE(tier, '') != 'quarantine'",
                 (db.entities[n]["id"],),
             )
+            if cur.rowcount:
+                revived_names.add(n)
             out["revived"] += cur.rowcount
         conn.commit()
         for n in plan.retire:
@@ -853,7 +861,7 @@ def apply_plan(
             if v != "private" and n in desired and (n in confirmed or n not in upserts)
         }
         for n in upserts:
-            if n in confirmed:
+            if n in confirmed and (n not in to_revive or n in revived_names):
                 row = db.entities.get(n)
                 cur_vis = db.visibilities.get(row["id"]) if (row and db.has_visibility_table) else None
                 post_vis[n] = (_effective_visibility(desired[n], cur_vis), desired[n].visibility is not None)
