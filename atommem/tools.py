@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional
 
 import payload_codec
 import write_gate
+from synthesis_verifier import guard_enabled
 
 from .atomic_facts import AtomicFactExtractor
 from .fact_verification import FactVerifier, VerifyConfig
@@ -153,7 +154,8 @@ def decide_fact(
     ]
 
     llm = get_llm() if use_llm else None
-    verifier = FactVerifier(embed_fn=embedder.embed, llm=llm, config=VerifyConfig())
+    config = VerifyConfig(check_residual=guard_enabled())
+    verifier = FactVerifier(embed_fn=embedder.embed, llm=llm, config=config)
     new_fact = {"fact": fact, "keywords": new_kw, "people": people or []}
     decision = verifier.verify(new_fact, existing)
 

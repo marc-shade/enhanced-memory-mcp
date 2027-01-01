@@ -32,11 +32,13 @@ import json
 import os
 import re
 import sqlite3
+import textwrap
 from pathlib import Path
 from typing import Any, Optional
 
 from memory_sanitization import strip_injected_memory
 from secret_scrubber import scrub_text
+from synthesis_verifier import check_freshness, check_grounding, guard_enabled, moment
 
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9/_-]{0,127}$")
 _SECTION_ID_RE = re.compile(r"[^a-z0-9]+")
@@ -1341,6 +1343,50 @@ def _ollama_synthesize_delta_bullet(
     return f"- **{ent_name}** ({today}): {clean}"
 
 
+def _moment(stamp: Any) -> Optional[float]:
+    try:
+        return moment(stamp)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _day(stamp: Optional[float]) -> str:
+    return _dt.datetime.fromtimestamp(stamp, _dt.timezone.utc).strftime("%Y-%m-%d %H:%M") if stamp is not None else ""
+
+
+def _first_line(text: str) -> str:
+    """The first line, cut between words: half a number would be a wrong one."""
+    return textwrap.shorten(next(iter(text.splitlines()), ""), 240, placeholder=" ...")
+
+
+def _checked_line(
+    text: str, page_title: str, page_question: str, ent: dict[str, Any]
+) -> tuple[str, Optional[str]]:
+    """What the page says about an entity, and why the model's sentence was refused (None when it was not).
+
+    The model saw only the first observation, so its sentence is checked against that one. When the check
+    refuses it, or there is none, the observation's own first line stands there. Whether a later observation
+    replaced any of it is not judged: unless the line says all that the later ones say, it gets its date, and
+    the newest observation stands beside it.
+    """
+    if not ent["history"]:
+        return ent["summary"], "there is no observation to check it against" if text else None
+    (record, written), *others = ent["history"]
+    verdict = check_grounding(text, [page_title, page_question, ent["name"], record]) if text else None
+    line = text if verdict and verdict.ok else _first_line(record)
+    reason = verdict.reason if verdict else None
+    since = _moment(written)
+    dated = [(_moment(stamp), other) for other, stamp in others]
+    later = [(when, other) for when, other in dated if None in (when, since) or when > since]  # no date: may be later
+    if not later or check_freshness(line, [(record, 0), *((other, 1) for _, other in later)]).ok:
+        return line, reason
+    when, newest = max(enumerate(later), key=lambda n: (n[1][0] is not None, n[1][0] or 0.0, n[0]))[1]
+    count = "newer note" if len(later) == 1 else f"{len(later)} newer notes, the last"
+    of_day = f" of {_day(when)}" if when is not None else ", undated"
+    as_of = f"as of {_day(since)}" if since is not None else "undated"
+    return f"{line} ({as_of}; {count}{of_day}: {_first_line(newest)})", reason
+
+
 def refresh_living_pages(
     db_path: str | Path,
     *,
@@ -1375,7 +1421,14 @@ def refresh_living_pages(
     3. Advances `last_entity_id` to the highest scanned entity ID when `dry_run=False`,
        except when `use_semantic=True` failed transiently with unscored pending entities
        and 0 ops planned (watermark preserved so entities are not silently skipped).
+
+    While EM_SYNTHESIS_GUARD is on (see synthesis_verifier), a bullet that the model wrote is
+    published only if its values and negations agree with the observation it was written from;
+    otherwise that observation's first line takes its place. When the entity has later
+    observations that say something else, the bullet gets its date, and the newest observation
+    stands beside it. The result lists refused bullets under `llm_bullets_rejected`.
     """
+    guard = use_llm and not dry_run and guard_enabled()
     audit = check_living_page_retractions(db_path, slug=slug, pending_limit=pending_limit)
     if not audit.get("success"):
         return audit
@@ -1510,6 +1563,25 @@ def refresh_living_pages(
                         if oid_i not in obs_by_id and isinstance(content, str):
                             obs_by_id[oid_i] = content
 
+                histories: dict[int, list[tuple[str, Any]]] = {}
+                if has_obs and guard:
+                    cur = conn.execute(
+                        """
+                        SELECT * FROM observations
+                        WHERE entity_id IN (SELECT value FROM json_each(?))
+                        ORDER BY id ASC
+                        """,
+                        (ids_json,),
+                    )
+                    columns = [d[0] for d in cur.description]
+                    for values in cur:
+                        row = dict(zip(columns, values))
+                        # A "[Context: ...]" line was written by a model as well, so it proves nothing.
+                        if isinstance(row["content"], str) and not row["content"].lstrip().startswith("[Context:"):
+                            histories.setdefault(int(row["entity_id"]), []).append(
+                                (_sanitize_markdown(row["content"]), row.get("created_at"))
+                            )
+
                 for eid, ename, etype in ent_rows:
                     eid_i = int(eid)
                     ename_s = str(ename)
@@ -1518,7 +1590,8 @@ def refresh_living_pages(
                     if ename_s in cfgi_names:
                         continue
                     obs = obs_by_id.get(eid_i, "")
-                    if _REFRESH_CFGI_RE.search(f"{ename_s} {obs}"):
+                    history = histories.get(eid_i, [])
+                    if any(_REFRESH_CFGI_RE.search(t) for t in (f"{ename_s} {obs}", *(t for t, _ in history))):
                         continue
                     cleaned_obs = _sanitize_markdown(obs)
                     info[ename_s] = {
@@ -1526,6 +1599,7 @@ def refresh_living_pages(
                         "name": ename_s,
                         "entity_type": str(etype or ""),
                         "summary": cleaned_obs.splitlines()[0][:240] if cleaned_obs else "",
+                        "history": history,
                     }
             return info
 
@@ -1595,6 +1669,7 @@ def refresh_living_pages(
     total_retracted_planned = 0
     total_new_planned = 0
     llm_bullets_used = 0
+    llm_bullets_rejected: list[dict[str, Any]] = []
 
     for rep in audit.get("reports") or []:
         p_slug = rep["slug"]
@@ -1745,6 +1820,17 @@ def refresh_living_pages(
                     )
                     if bullet:
                         llm_bullets_used += 1
+                    if guard:
+                        text = bullet.partition(f"({today}): ")[2] if bullet else ""
+                        line, reason = _checked_line(
+                            text, str(doc.get("title") or p_slug), str(doc.get("question") or ""), ent
+                        )
+                        if reason:
+                            llm_bullets_used -= 1
+                            llm_bullets_rejected.append(
+                                {"slug": p_slug, "entity": ent["name"], "text": text, "reason": reason}
+                            )
+                        bullet, ent = None, {**ent, "summary": line}
                 if not bullet:
                     bullet = (
                         f"- **{ent['name']}** ({today}): {ent['summary']}"
@@ -1843,7 +1929,7 @@ def refresh_living_pages(
             page_results.append({"slug": p_slug, "status": "unchanged", "last_entity_id": cur_wm})
 
     candidates = total_retracted_planned + total_new_planned
-    return {
+    result = {
         "success": True,
         "dry_run": bool(dry_run),
         "pages_checked": len(page_results),
@@ -1857,3 +1943,6 @@ def refresh_living_pages(
         "llm_bullets_used": llm_bullets_used,
         "pages": page_results,
     }
+    if guard:
+        result["llm_bullets_rejected"] = llm_bullets_rejected
+    return result

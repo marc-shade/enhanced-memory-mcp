@@ -26,6 +26,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
+from synthesis_verifier import check_merge
+
 from .idf_keyword_graph import cosine_similarity, hybrid_similarity, normalize_people
 from .llm_cli import HeadlessLLM
 
@@ -40,6 +42,8 @@ class VerifyConfig:
     alpha: float = 0.7  # hybrid: embedding weight
     beta: float = 0.3  # hybrid: keyword weight
     enable_residual: bool = True
+    # Store the LLM's residual, or nothing, only if no part of the fact gets lost (EM_SYNTHESIS_GUARD).
+    check_residual: bool = False
 
 
 _CONFLICT_SYSTEM = """You detect logical conflicts between facts.
@@ -58,6 +62,17 @@ def _people_compatible(a: Sequence[str], b: Sequence[str]) -> bool:
     """Reject only when both people sets are non-empty and disjoint."""
     sa, sb = set(normalize_people(a)), set(normalize_people(b))
     return (not sa) or (not sb) or bool(sa & sb)
+
+
+def _why_refused(new_text: str, residual: str, known: List[str]) -> Optional[str]:
+    """What the residual adds, or what residual and known facts together lack of the new fact; None if neither.
+
+    Strict: other words for the same thing count as missing. The new fact is then stored whole, which is harmless.
+    """
+    verdict = check_merge(new_text, [residual]) if residual else None
+    if verdict is None or verdict.ok:
+        verdict = check_merge("\n\n".join([*known, residual]), [new_text])  # blank lines: no fact goes on in the next
+    return verdict.reason
 
 
 def _ensure_embedding(fact: Dict[str, Any], embed_fn: EmbedFn) -> Sequence[float]:
@@ -146,17 +161,22 @@ class FactVerifier:
         # ---- Step 3: residual / create ------------------------------------- #
         store_text = new_text
         is_residual = False
+        refused = None
         if (
             cfg.enable_residual
             and top
             and self.llm is not None
             and self.llm.available()
         ):
-            residual = self._llm_residual(
-                new_text, [f.get("fact") or f.get("content") or "" for f in top]
-            )
+            known = [f.get("fact") or f.get("content") or "" for f in top]
+            residual = self._llm_residual(new_text, known)
             if residual is not None:
-                if not residual.get("is_novel", True):
+                entailed = not residual.get("is_novel", True)
+                r = "" if entailed else (residual.get("residual") or "").strip()
+                trimmed = bool(r) and r.lower() != new_text.strip().lower()
+                if cfg.check_residual and (entailed or trimmed):
+                    refused = _why_refused(new_text, r, known)
+                if entailed and refused is None:
                     return {
                         "action": "IGNORE",
                         "reason": "fully entailed by existing facts (no residual novelty)",
@@ -164,14 +184,15 @@ class FactVerifier:
                         "store_text": new_text,
                         "is_residual": False,
                     }
-                r = (residual.get("residual") or "").strip()
-                if r and r.lower() != new_text.strip().lower():
+                if trimmed and refused is None:
                     store_text = r
                     is_residual = True
 
         return {
             "action": "CREATE",
-            "reason": "novel fact" + (" (residual-trimmed)" if is_residual else ""),
+            "reason": "novel fact"
+            + (" (residual-trimmed)" if is_residual else "")
+            + (f" (stored whole; the LLM's version was refused: {refused})" if refused else ""),
             "conflict_fact": None,
             "store_text": store_text,
             "is_residual": is_residual,
