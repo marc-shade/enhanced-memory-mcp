@@ -17,6 +17,13 @@ One idempotent pass:
 Entities with no link to a file (not in memory_scope, not in .sync_state.json)
 and whose name is not in the tree are reported as `unmatched` and NEVER retired.
 
+A new text wins, whoever writes it. An
+archived or replaced entity whose file says something else than the entity is written
+like any update, and the server shows it again when the text is new for it. An entity
+that holds a newer text than its file ever gave it (a version later than the last write
+of this tooling, `memory_scope.updated_at`) is neither retired nor marked as replaced:
+it is reported as `kept_new_text`.
+
 Entities another node shared through the replica pull are reported as
 `pulled_kept` and NEVER retired. The proof is a row in replica_pull_origin_v2
 keyed by the entity's id: the pull writes it in the same transaction as the
@@ -63,8 +70,8 @@ Gaps / not covered: --apply was never run against the live stack by the author
 re-create sequence, and re-indexing are exercised only against fakes and temp
 DBs. Retired entities keep their Qdrant point (the recall gate checks the DB,
 but a vector query still returns the point; eviction is not done here).
-Entities archived by other jobs while their file exists are reported as
-`stale_archived` and only revived with --revive. The hook's own direct writes
+Entities archived by other jobs while their file exists and says the same are reported
+as `stale_archived` and only revived with --revive. The hook's own direct writes
 and .sync_state.json are untouched: until the hook's promotion step is retired
 it can overwrite content this tool wrote through the server (without re-index).
 Observation comparison ignores "[Context:" observations only; a server-side
@@ -130,6 +137,7 @@ class Plan:
     visibility_update: list[list[str]] = field(default_factory=list)  # [name, target_visibility]
     invalid_visibility: list[list[str]] = field(default_factory=list)  # [name, raw_value]
     pulled_kept: list[str] = field(default_factory=list)  # pulled from another node, no file: kept live
+    kept_new_text: list[str] = field(default_factory=list)  # a program wrote after the file did
     unchanged: int = 0
     curated: int = 0
 
@@ -280,6 +288,7 @@ class DbState:
     visibilities: dict[int, str] = field(default_factory=dict)  # entity id -> visibility
     has_visibility_table: bool = False
     pulled_ids: set[int] = field(default_factory=set)  # entity ids the replica pull imported
+    newer_than_file: set[str] = field(default_factory=set)  # names with a version after the file's
 
 
 def ro_connect(path: Path) -> sqlite3.Connection:
@@ -307,6 +316,19 @@ def load_db(conn: sqlite3.Connection, root: Path) -> DbState:
         linked |= {r[0] for r in conn.execute("SELECT entity_name FROM memory_scope")}
     except sqlite3.OperationalError:
         pass  # table absent: no scope links
+    newer: set[str] = set()
+    try:
+        newer = {
+            r[0]
+            for r in conn.execute(
+                "SELECT s.entity_name FROM memory_scope s JOIN entities e ON e.name = s.entity_name "
+                "WHERE EXISTS (SELECT 1 FROM memory_versions v WHERE v.entity_id = e.id "
+                "AND datetime(v.created_at) > datetime(s.updated_at))"
+            )
+        }
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc):  # absent: nothing says that a program wrote
+            raise
     state_file = root / ".sync_state.json"
     try:
         state = json.loads(state_file.read_text(encoding="utf-8"))
@@ -337,7 +359,7 @@ def load_db(conn: sqlite3.Connection, root: Path) -> DbState:
     pulled: set[int] = set()
     if has_pull_table:
         pulled = {int(r[0]) for r in conn.execute("SELECT entity_id FROM replica_pull_origin_v2")}
-    return DbState(ents, obs, linked, visibilities, has_vis_table, pulled)
+    return DbState(ents, obs, linked, visibilities, has_vis_table, pulled, newer)
 
 
 def _is_live(row: dict[str, Any]) -> bool:
@@ -392,6 +414,8 @@ def build_plan(desired: dict[str, Desired], dups: list[str], db: DbState) -> Pla
                 and row["superseded_by"] == target["id"]
             ):
                 p.unchanged += 1
+            elif row["superseded_by"] is None and name in db.newer_than_file:
+                p.kept_new_text.append(name)
             else:
                 p.supersede.append([name, successor])
             continue
@@ -401,15 +425,14 @@ def build_plan(desired: dict[str, Desired], dups: list[str], db: DbState) -> Pla
         if row["tier"] == "quarantine":
             p.quarantined.append(name)
             continue
-        if row["superseded_by"] is not None:
+        same_text = _comparable(db.observations.get(row["id"], [])) == _dedupe(d.observations)
+        if row["superseded_by"] is not None and same_text:
             p.name_conflicts.append(name)
             continue
-        if not _is_live(row):
+        if not _is_live(row) and same_text:
             p.stale_archived.append(name)
             continue
-        same = row["entity_type"] == d.entity_type and _comparable(
-            db.observations.get(row["id"], [])
-        ) == _dedupe(d.observations)
+        same = row["entity_type"] == d.entity_type and same_text
         cur_vis = db.visibilities.get(row["id"]) if db.has_visibility_table else None
         target_vis = _effective_visibility(d, cur_vis)
         if not db.has_visibility_table or cur_vis != target_vis:
@@ -430,7 +453,10 @@ def build_plan(desired: dict[str, Desired], dups: list[str], db: DbState) -> Pla
         p.curated += 1
         if name in desired:
             continue
-        (p.retire if name in db.linked_names else p.unmatched).append(name)
+        if name not in db.linked_names:
+            p.unmatched.append(name)
+        else:
+            (p.kept_new_text if name in db.newer_than_file else p.retire).append(name)
     return p
 
 
@@ -758,6 +784,7 @@ def run(
             "visibility_update": len(plan.visibility_update),
             "invalid_visibility": len(plan.invalid_visibility),
             "pulled_kept": len(plan.pulled_kept),
+            "kept_new_text": len(plan.kept_new_text),
             "unchanged": plan.unchanged,
         },
         "retire_threshold": limit,
@@ -775,6 +802,7 @@ def run(
         "visibility_update": plan.visibility_update,
         "invalid_visibility": plan.invalid_visibility,
         "pulled_kept": plan.pulled_kept,
+        "kept_new_text": plan.kept_new_text,
     }
     if not apply:
         return report, 0
