@@ -38,13 +38,16 @@ What is reported.
   contradicts     the text affirms what a source negates, or the other way round. "Disabled", "off" and
                   "forbidden" are read as "not enabled". Two negations cancel out. A ban with a condition
                   ("not X unless Y") is only compared with a statement that has the same condition. A condition
-                  may be reversed as well: "if the disk is mounted, X" for "if the disk is not mounted, X".
-  outdated        a word or value that only older records have, or one of the newest record that is missing.
+                  may be reversed as well: "if the disk is mounted, X" for "if the disk is not mounted, X". A "not"
+                  about something else hides nothing: "the pump must not restart" does not back "the relay must not".
+  outdated        a word or value that only older records have, or one of the newest record that is missing; or a
+                  statement that the newest record turns round, also when it only adds a limit to it ("not at night").
   dropped         a value, or a clause, of a source that is not in the merged text.
 
 Constants.
   UNKNOWN_WORDS = 3   With 1 or 2, ordinary paraphrases are refused.
   COVERED = 2/3       Share of the negated words that must be affirmed for a contradiction.
+  MOST_NAMED = 8      Words that are remembered of the subject of a clause, for the "it" in the next one.
   LONGEST, MOST_PAIRS The time grows with the characters and with the pairs of clauses that are compared. Within
                       these limits the slowest of eleven shapes of input took 1.1 s and 64 MB. Words with the same
                       first four letters are compared one by one: 4,000 different ones in a clause took 6 s.
@@ -60,6 +63,10 @@ Measured on 2026-12-27.
   On 2027-01-01 the rules for units, exact numbers, case, switches behind a label and conditions became stricter. The
   sentences above were not judged again. Of 341,248 checks of a text from tests/synthesis_cases.py against the
   records there, 28 came out different, all for a number with a unit that the record has only without one.
+  The same day the freshness began to compare statement by statement. Of 88 true sentences with a "not" nearby, 70
+  were accepted before and the same 70 after that, and of 46 outdated ones 33 before and none after. They were
+  written by hand for this, and none of them changed a rule. The 70 and the 46 are in
+  tests/test_turned_statements_20270101.py.
 
 Gaps / not covered: this reads words, it does not understand them. Pass although false, if made of the
 records' own words and values: exchanged values ("8 daily and 14 weekly" for "14 daily and 8 weekly") and
@@ -69,8 +76,10 @@ of one or two ordinary words ("weekly" for "daily"). Refused although true: a nu
 a name from general knowledge ("Node.js" for "npm"), a short form of a commit hash, a list of values that the
 sources give one by one. A switch in a table ("| Telemetry | off |") is not read. The merge does not report what
 the merged text adds, such as a unit. What only the `name_texts` have passes when it is a name or an ordinary
-word. The strict checks take other words for the same thing as a difference. They compare the words of a sentence,
-not their order. The stems are crude: "station" and "state" are one word. English only.
+word. "Login: yes" and "Login: no" are read alike. A new "only" or "until" in the newest record is overlooked when
+an older one has the word in any sentence. What "it" stands for is guessed from the clause before. The strict
+checks take other words for the same thing as a difference. They compare the words of a sentence, not their order.
+The stems are crude: "station" and "state" are one word. English only.
 """
 
 from __future__ import annotations
@@ -88,6 +97,7 @@ UNKNOWN_WORDS = 3
 COVERED = 2 / 3
 LONGEST = 200_000
 MOST_PAIRS = 200_000
+MOST_NAMED = 8
 
 
 def guard_enabled() -> bool:
@@ -152,6 +162,10 @@ _CLAUSE_OPENERS = _words(
 # A clause that starts like this names a condition or a purpose; it does not say that this is the case.
 _CONDITIONS = _words("if when whenever while once after to")
 _EXCEPTIONS = _words("unless until before except")
+# These stand for something that was named before, the second row only at the beginning of a clause.
+_PRONOUNS = _words("it they them he him she")
+_PRONOUNS_FIRST = _PRONOUNS | _words("its their his her this these")
+_ARTICLES = _words("a an the")
 _ALLOWED = _words("enable activate allow permit accept")
 _DENIED = _words("disable deactivate forbid forbidden prohibit ban block deny refuse reject")
 _SWITCHED = _BE | _words("turn turned switch switched stay stays remain remains keep kept it default")
@@ -188,16 +202,32 @@ def _same_word(a: str, b: str) -> bool:
     return a == b or (a[:4] == b[:4] and (a.startswith(b) or b.startswith(a)) and (a + b).isalpha())
 
 
-def _common(terms: Iterable[str], others: Iterable[str]) -> list[str]:
+def _by_beginning(words: Iterable[str]) -> dict[str, set[str]]:
     near: dict[str, set[str]] = {}  # only words with the same first four letters can be the same word
-    for other in others:
-        near.setdefault(other[:4], set()).add(other)
+    for word in words:
+        near.setdefault(word[:4], set()).add(word)
+    return near
+
+
+def _among(terms: Iterable[str], near: dict[str, set[str]]) -> list[str]:
     return [t for t in terms if (own := near.get(t[:4])) and (t in own or any(_same_word(t, o) for o in own))]
+
+
+def _those(near: dict[str, set[str]], words: Iterable[str]) -> frozenset[str]:
+    """What _among(terms, _by_beginning(words)) finds, when `near` holds the terms; quick when the words are few."""
+    beginnings = ((w, near.get(w[:4], ())) for w in words)
+    return frozenset(t for w, own in beginnings for t in ((w,) if w in own else own) if _same_word(t, w))
+
+
+def _common(terms: Iterable[str], others: Iterable[str]) -> list[str]:
+    return _among(terms, _by_beginning(others))
 
 
 _ENABLED = _stem("enable")
 _STATES = {_stem(w): 1 for w in _ALLOWED} | {_stem(w): -1 for w in _DENIED}
 _LIGHT = {_ENABLED, *map(_stem, _words("use run get make work go need"))}  # say too little to tell statements apart
+# "The API lacks a login" says the same as "the API has no login", but without a word that is read as a "not".
+_LACKS = frozenset(map(_stem, _words("lack missing absent fail stop cease avoid prevent skip ignore")))
 
 _UNITS: dict[str, tuple[str, int]] = {  # kind of unit, and how many of the smallest unit of that kind it is
     name: (family, factor)
@@ -263,6 +293,8 @@ class _Clause:
     shown: str
     asked: bool = False  # it belongs to a question
     negated: list[str] = field(default_factory=list)  # the terms that its negation covers; empty without one
+    turned: frozenset[str] = frozenset()  # what its negation is about: "restart" in "X must not restart at night"
+    named: frozenset[str] = frozenset()  # what it is about, but only says with "it", or in the clauses beside it
     bounds: frozenset[str] = frozenset()  # "more than", "below" and the like
     terms: frozenset[str] = frozenset()
 
@@ -485,7 +517,58 @@ def _clause(tokens: list[_Token], shown: str) -> _Clause:
     if count % 2:
         covered = [t.term for t in out[first:] if t.term]
         clause.negated = terms if passive or (whole and len(covered) < 2) else covered
+        # "restarting X is not allowed" is about the first word, "X is not allowed to restart" about the one behind
+        begins = passive or not covered or covered[0] == _ENABLED and all(t.word != "to" for t in out[first:])
+        firsts = covered[:1] + [t for t in covered if t not in _LIGHT][:1]
+        clause.turned = frozenset(firsts + terms[:1] if begins else firsts)
     return clause
+
+
+def _name_subjects(sentences: list[list[_Clause]]) -> None:
+    """Note at each clause what it is about without saying so itself: "it must not restart", "..., and must not
+    restart", "the relay and the pump must not restart".
+
+    A subject is not told from a verb here: it is taken to be the first words of a clause, up to a small word."""
+    named: list[str] = []
+    for sentence in sentences:
+        beside: list[str] = []  # the phrases before a statement: "the relay" before "and the pump must not restart"
+        statement = None
+        for clause in sentence:
+            start = next(i for i, t in enumerate(clause.tokens) if t.term)
+            early = [t.word for t in clause.tokens[:start] if t.word not in _CLAUSE_OPENERS]
+            own: list[str] = []
+            for t in clause.tokens[start:]:
+                if t.term and len(own) < MOST_NAMED:
+                    own.append(t.term)
+                elif t.word not in _ARTICLES:
+                    break
+            if not clause.condition and _is_phrase(clause, early):
+                beside = [*beside[-MOST_NAMED:], *own]
+                named = [*named[-MOST_NAMED:], *own]
+                if statement and len(statement.named) < 2 * MOST_NAMED:
+                    statement.named |= frozenset(own)
+                continue
+            opens = early[0] if early and clause is not sentence[0] else ""
+            if opens in ("do", "don't") or opens == "never" and not clause.tokens[start].word.endswith(("s", "ed")):
+                opens = ""  # "..., and never restart the pump" is an order of its own
+            without = opens in _AUXILIARY or _is_negator(opens) or not _PRONOUNS_FIRST.isdisjoint(early)
+            refers = without or any(t.word in _PRONOUNS for t in clause.tokens)
+            clause.named = frozenset([*beside, *(named if refers else [])])
+            if not without:
+                # "restart it", "if the disk is full" and "on Sundays" do not change what the text is about
+                stays = refers or clause.condition or len(clause.terms) < 2
+                named = [*(named[-MOST_NAMED:] if stays else beside), *own]
+            beside, statement = [], clause
+
+
+def _is_phrase(clause: _Clause, early: list[str]) -> bool:
+    """Whether the clause is only a thing, such as "and the pump". `early`: its words before the first term."""
+    words = [t.word for t in clause.tokens if t.term]
+    if not _ARTICLES.issuperset(early) or any(
+        t.word in _AUXILIARY or t.word in _PRONOUNS or _is_negator(t.word) for t in clause.tokens
+    ):
+        return False
+    return len(words) == 1 or bool(early) and not any(w.endswith(("s", "ed")) for w in words)  # "the pump restarts"
 
 
 def _share_units(sentence: list[_Clause]) -> None:
@@ -581,6 +664,7 @@ def _read(text: str) -> _Text:
             close(m.end(), colon=True)
             first = True
     close(len(source), True)
+    _name_subjects(out.sentences)
     out.letters = "".join(letters)
     return out
 
@@ -772,35 +856,117 @@ def _reversed(ban: _Claim, claim: _Claim) -> bool:
     return 2 * known >= min(len(extra), len(beside))
 
 
-def _contradictions(candidate: _Text, sources: list[_Text]) -> Iterator[dict[str, str]]:
+def _to_compare(candidate: _Text, sources: list[_Text], whole: bool) -> tuple[list[_Claim], list[_Claim]]:
+    """The claims of both sides, or none when nothing is negated; ValueError when they are too many."""
     mine = _claims(candidate, whole=False)
-    theirs = [claim for source in sources for claim in _claims(source, whole=True)]
-    if not any(part.negated for claim in (*mine, *theirs) for part in (claim.clause, *claim.conditions)):
-        return
-    pairs = len(mine) * len(theirs)
+    theirs = [claim for source in sources for claim in _claims(source, whole)]
+    if not any(part.turned for claim in (*mine, *theirs) for part in (claim.clause, *claim.conditions)):
+        return [], []
+    pairs = sum(1 + len(c.conditions) for c in mine) * sum(1 + len(c.conditions) for c in theirs)
     if pairs > MOST_PAIRS:
         raise ValueError(f"{pairs} pairs of clauses are too many to compare (the limit is {MOST_PAIRS})")
+    return mine, theirs
+
+
+def _contradictions(candidate: _Text, sources: list[_Text]) -> Iterator[dict[str, str]]:
+    mine, theirs = _to_compare(candidate, sources, whole=True)
     for claim in mine:
         negated = bool(claim.clause.negated)
-        said = claim.clause.negated or claim.clause.terms
+        said, terms = claim.clause.negated or claim.clause.terms, claim.clause.terms
         alike = [o for o in theirs if bool(o.clause.negated) == negated]
         # what another record, or another sentence, says as the text does is no contradiction
         backed = [o for o in alike if _all_in(said, o.clause.negated or o.clause.terms)]
-        if not backed:
+        # unless that one is about something else, and another statement turns the whole claim round
+        if not any(o.clause.tokens and _all_in(terms, o.clause.terms | o.clause.named) for o in backed):
             for other in theirs:
-                if bool(other.clause.negated) != negated and (
-                    _reversed(claim, other) if negated else _reversed(other, claim)
+                if (
+                    bool(other.clause.negated) != negated
+                    and (not backed or other.clause.tokens and _all_in(terms, other.clause.terms))
+                    and (_reversed(claim, other) if negated else _reversed(other, claim))
                 ):
                     yield _problem("contradicts", claim.clause.shown, f"the source says: {other.clause.shown}")
                     break
-        for condition in claim.conditions:
-            if any(_same_condition(condition, o) for o in backed):
+        for condition, opposite in _reversed_conditions(claim, alike, backed):
+            yield _problem("contradicts", condition.shown, f"the source says: {opposite.shown}")
+
+
+def _reversed_conditions(claim: _Claim, alike: list[_Claim], backed: list[_Claim]) -> Iterator[tuple[_Clause, _Clause]]:
+    """Each condition of `claim` that another claim turns round, and how that one says it."""
+    for condition in claim.conditions:
+        if any(_same_condition(condition, o) for o in backed):
+            continue
+        for other in alike:
+            opposite = _opposite_condition(condition, other)
+            if opposite and _same_statement(claim.clause.terms, other.clause.terms):
+                yield condition, opposite
+                break
+
+
+def _agree(claim: _Claim, other: _Claim, known: frozenset[str], within: bool) -> bool:
+    """Whether two claims agree, or may agree, although only one has a "not": "X if Y" and "not X unless Y", "up to 5"
+    and "not above 5", "lacks" and "has no". `known`: the words of `claim` that the record of `other` has somewhere.
+    `within`: it has all the words of `other`."""
+    mine, theirs = claim.clause, other.clause
+    if mine.bounds != theirs.bounds and (mine.bounds or within):
+        return True
+    if _LACKS & (mine.terms - known if theirs.turned else theirs.terms - mine.terms):
+        return True
+    return any(
+        (a.condition == b.condition) != (bool(a.negated) == bool(b.negated)) and _same_statement(a.terms, b.terms)
+        for a in claim.conditions
+        for b in other.conditions
+    )
+
+
+def _turned_round(candidate: _Text, newest: _Text) -> Iterator[dict[str, str]]:
+    """What the text affirms and the newest record negates, or the other way round, statement by statement.
+
+    Stricter than _contradictions: "restart X" and "do not restart X at night" are not the same either. And a "not"
+    that the record has in a statement about something else counts for nothing: when one of its statements turns a
+    claim round, another one only backs the claim with as many of its words.
+    """
+    mine, theirs = _to_compare(candidate, [newest], whole=False)
+    indexed = [(other, _by_beginning(other.clause.terms)) for other in theirs]
+    everything = _by_beginning(t for other in theirs for part in (other.clause, *other.conditions) for t in part.terms)
+    for claim in mine:
+        terms = claim.clause.terms | claim.clause.named
+        near = _by_beginning(terms)
+        alike: list[tuple[_Claim, frozenset[str]]] = []
+        others: list[tuple[_Claim, frozenset[str], frozenset[str]]] = []
+        backing: set[tuple[frozenset[str], frozenset[str], bool]] = set()
+        for other, index in indexed:  # which words of the claim does it say itself, and which does its "it" stand for?
+            few = len(other.clause.terms) <= len(terms)
+            own = _those(near, other.clause.terms) if few else frozenset(_among(terms, index))
+            named = _those(near, other.clause.named)
+            if bool(other.clause.turned) != bool(claim.clause.turned):
+                others.append((other, own, named))
+            else:
+                alike.append((other, own))
+                backing.add((own, named, len(own) >= len(other.clause.terms)))
+        known = frozenset(_among(terms, everything))
+        by_it = frozenset().union(*(named for _, named, _ in backing))
+        most: dict[tuple[frozenset[str], frozenset[str]], int] = {}
+        for other, own, named in others:
+            about = own & claim.clause.turned or _those(near, other.clause.turned) & claim.clause.terms
+            shared = own | (named - about)
+            unsaid = frozenset({_ENABLED}) - own  # "allowed to" in only one of the two is no word in common
+            within = len(own) >= len(other.clause.terms - unsaid if len(other.clause.terms) > 2 else other.clause.terms)
+            if not about or not (len(shared) > 1 or within or shared == terms) or _agree(claim, other, known, within):
                 continue
-            for other in alike:
-                opposite = _opposite_condition(condition, other)
-                if opposite and _same_statement(claim.clause.terms, other.clause.terms):
-                    yield _problem("contradicts", condition.shown, f"the source says: {opposite.shown}")
-                    break
+            key = about & by_it, unsaid
+            if key not in most:
+                most[key] = max((len((o | (n - about)) - unsaid) for o, n, _ in backing), default=0)
+            if most[key] >= len(known - unsaid if within else shared):
+                continue
+            rest = known - unsaid - shared  # "not during the day, but at night"
+            if rest and not within and any(rest <= o and inside for o, _, inside in backing):
+                continue
+            yield _problem("outdated", claim.clause.shown, f"the newest record says: {other.clause.shown}")
+            break
+        said = frozenset(claim.clause.negated or claim.clause.terms)
+        backed = [other for other, own in alike if said <= own]
+        for condition, opposite in _reversed_conditions(claim, [other for other, _ in alike], backed):
+            yield _problem("outdated", condition.shown, f"the newest record says: {opposite.shown}")
 
 
 # -------------------------------------------------------------------------- interface --
@@ -830,14 +996,16 @@ def _listed(name: str, items: Any, may_be_empty: bool = False) -> list[Any]:
     return items
 
 
-def _read_input(name: str, text: Any, sources_name: str, sources: Any) -> tuple[_Text, list[_Text]]:
-    """The text to check and its sources; ValueError with the reason when they cannot be judged."""
+def _read_input(name: str, text: Any, sources_name: str, sources: Any, more: int = 0) -> tuple[_Text, list[_Text]]:
+    """The text to check and its sources; ValueError with the reason when they cannot be judged.
+
+    `more` is the number of characters that the caller reads besides these."""
     if not isinstance(text, str):
         raise ValueError(f"{name} is not a text")
     sources = _listed(sources_name, sources)
     if not all(isinstance(s, str) for s in sources):
         raise ValueError(f"{sources_name} holds something that is not a text")
-    if (size := len(text) + sum(map(len, sources))) > LONGEST:
+    if (size := len(text) + sum(map(len, sources)) + more) > LONGEST:
         raise ValueError(f"{size} characters are too many to check (the limit is {LONGEST})")
     read, *read_sources = map(_read, (text, *sources))
     if not read.sentences:
@@ -852,13 +1020,15 @@ def check_grounding(candidate_text: str, source_texts: Sequence[str], name_texts
 
     `name_texts`, such as the title of a page, may hold the names and the ordinary words that the sources lack.
     They prove no number, unit, time, date, address, path, flag or version, and a "not" in them counts for nothing.
+    Their characters count as well: a caller must cut them when they may be long.
     """
     try:
-        candidate, sources = _read_input("candidate_text", candidate_text, "source_texts", source_texts)
-        problems = list(_contradictions(candidate, sources))
         name_texts = _listed("name_texts", name_texts, may_be_empty=True)
         if not all(isinstance(text, str) for text in name_texts):
             raise ValueError("name_texts holds something that is not a text")
+        length = sum(map(len, name_texts))
+        candidate, sources = _read_input("candidate_text", candidate_text, "source_texts", source_texts, length)
+        problems = list(_contradictions(candidate, sources))
         names_read = [_read(text) for text in name_texts]
     except ValueError as exc:
         return Verdict(False, str(exc))
@@ -882,8 +1052,9 @@ def check_freshness(candidate_text: str, timestamped_sources: Sequence[tuple[str
     """Whether the candidate can be shown to say what the newest record says.
 
     It must hold every value and word that the newest record has and an older one lacks, and none that only older
-    records have. This does not judge which word replaced which: a true text in other words is not ok either, so
-    a caller should add the dates instead of dropping the text.
+    records have. And no statement of the newest record may negate what the text affirms, or the other way round.
+    This does not judge which word replaced which: a true text in other words is not ok either, so a caller should
+    add the dates instead of dropping the text.
 
     Timestamps may be ISO texts, datetimes, dates or numbers. When every one is None, the order of the
     sequence counts, oldest first. Records with equal timestamps were written together and count as one.
@@ -895,17 +1066,19 @@ def check_freshness(candidate_text: str, timestamped_sources: Sequence[tuple[str
         texts, stamps = zip(*pairs)
         candidate, sources = _read_input("candidate_text", candidate_text, "timestamped_sources", texts)
         moments = list(range(len(pairs))) if all(s is None for s in stamps) else [moment(s) for s in stamps]
+        dated: dict[float, _Text] = {}
+        for when, source in zip(moments, sources):
+            if source.sentences:
+                dated.setdefault(when, _Text()).sentences.extend(source.sentences)
+        last = dated.pop(max(dated))
+        turned = list(_turned_round(candidate, last)) if dated else []
     except (ValueError, OverflowError) as exc:
         return Verdict(False, str(exc))
     everything = _Index(c for source in sources for c in source.clauses())
     if not any(everything.has(t) for c in candidate.clauses() for t in c.tokens if t.term):
         return Verdict(False, "candidate_text has nothing in common with timestamped_sources")
-    dated: dict[float, list[_Clause]] = {}
-    for when, source in zip(moments, sources):
-        if source.sentences:
-            dated.setdefault(when, []).extend(source.clauses())
-    newest = dated.pop(max(dated))
-    before = [_Index(clauses) for clauses in dated.values()]
+    newest = last.clauses()
+    before = [_Index(text.clauses()) for text in dated.values()]
     if not before:
         return Verdict(True)
     now, text = _Index(newest), _Index(candidate.clauses())
@@ -922,7 +1095,7 @@ def check_freshness(candidate_text: str, timestamped_sources: Sequence[tuple[str
     mine, theirs = ([term for term in row if term in rows[1 - i]] for i, row in enumerate(rows))
     if mine != theirs:  # "Marit has the key and Jonas the antenna", and later the other way round
         problems.append(_problem("outdated", candidate_text.strip(), "the newest record has its words in another order"))
-    return _verdict(problems)
+    return _verdict(problems + turned)
 
 
 def check_merge(merged_text: str, source_texts: Sequence[str], superseded: Collection[int] = ()) -> Verdict:
