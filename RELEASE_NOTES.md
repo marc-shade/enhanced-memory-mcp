@@ -28,14 +28,20 @@ call language models.
   writers at the same time cannot take the same number. Connections are closed
   on every path.
 - One entry that fails inside a `create_entities` call leaves nothing half
-  stored; the other entries of the call are kept.
+  stored; the other entries of the call are kept, and the answer does not count
+  the texts of the entry that failed.
+- `memory_revert` keeps a text that is older than the recorded history, also after
+  a revert to a snapshot of the version API.
+- The `[Context: ...]` line is not added when a revert or a new file took the text
+  away while the model worked. `contextual_enrichment` then counts it as `skipped`.
 - The `atommem` graph tools read the text that a search shows, not texts that a
   later write replaced, and take the entries that were written last.
 - The descriptions of `create_entities` and `store_fact_versioned` name all the
   answers that a caller can get (`shown_again`, `hidden`, `STORED_HIDDEN`).
 - `ops/reconcile_file_memories.py`: a new text wins, whoever wrote it. An entry
   with a newer text than its file is reported as `kept_new_text` and is neither
-  retired nor replaced, and a hidden entry whose file changed is updated.
+  retired nor replaced. A hidden entry is updated only when its file says
+  something that the entry never said, so an old file cannot replace a newer text.
 - The pattern entries of the consolidation get a text that a search can find.
   `ops/fill_pattern_texts.py` adds it to entries that were made without one
   (`look` only counts, `apply` makes a copy of the store first, `undo` takes the
